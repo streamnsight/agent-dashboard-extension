@@ -221,12 +221,13 @@ Graph validation takes `O(tasks + dependency links)` time and space per publish.
 - The packaged runner discovered the saved test thread from a separate native Codex App Server. Its Unassigned card exposed the original history and appeared once in the global plan after a runner restart.
 - In isolated VS Code, a standalone shell turn on a native Codex daemon was already active when the runner started. The correct project showed one active card and four available slots. Clicking the card launched the native Codex terminal with the original socket and thread ID. The original output appeared in Review and the global plan kept one entry after restart.
 - The installed Codex App Server accepted the generated discovery hook configuration in a fresh profile, including the SessionEnd hook.
+- The installed Codex CLI also ran outside the dashboard with the generated hooks, an isolated profile, and a loopback model endpoint. The prompt hook created one In Progress card in the registered project. The completion hook moved that same external session to Review and released its slot.
 - The official Codex extension `26.1123.101703` opened the exact saved conversation in the right sidebar while its original App Server was running a standalone shell turn. The original server completed the turn. The same-server terminal is the verified live navigation path.
 - The VS Code Extension Development Host opened the Global Board with zero and one Explorer roots, the Project Board from the project and worktree windows, and the same runner after closing and reopening VS Code.
 - The installed VSIX passed workbench checks in an isolated VS Code profile. The board rejected invalid plans and stale previews, published the refreshed revision, showed test evidence, opened a native diff from the worker's checkout, accepted the integrated commit, and showed the Done count in a collapsed swimlane. The test used a simulated worker.
 - The Global Board showed history for the imported fixture and launched `claude attach` with its original session ID. The Planning Chat shortcut started a fixture session in the registered project folder and reopened the same session from the project window.
 - Upgrading from 0.1.0 to 0.1.1 and then from 0.1.1 to 0.1.2 loaded the bundled runner for each upgrade with accepted work, settings, and the single imported card intact.
-- Approval and clarification handling with a ChatGPT-hosted model, live control from the native right sidebar, and cross-client discovery beyond the local daemon remain open. Live Claude Code validation is deferred until a signed-in installation is available.
+- Approval and clarification handling with a ChatGPT-hosted model, live control from the native right sidebar, and discovery from the Codex editor extension and desktop app remain open. Live Claude Code validation is deferred until a signed-in installation is available.
 
 ## End-to-end validation
 
