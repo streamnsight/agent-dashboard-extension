@@ -455,15 +455,23 @@ class Dashboard {
           if (title) await this.runner.call('rename', { taskKey: task.key, title });
         }
         break;
-      case 'settings':
-        if (msg.settings.dispatchEnabled && !connection.state?.settings.dispatchEnabled) {
+      case 'settings': {
+        const current = (await this.runner.call('board', { projectId: connection.projectId })).settings;
+        const allowsCredits = msg.settings.allowCodexWorkspaceCredits ?? current.allowCodexWorkspaceCredits;
+        const enablingCredits = allowsCredits && !current.allowCodexWorkspaceCredits;
+        const enablingDispatch = msg.settings.dispatchEnabled && !current.dispatchEnabled;
+        if (enablingCredits || enablingDispatch) {
+          const billing = allowsCredits
+            ? 'Codex will use your ChatGPT workspace billing for all projects. Unattended tasks can draw from shared workspace credits when the workspace allows it.'
+            : 'Check billing for the agents your tasks use. For Codex, verify that automatic reload is off and there are no spendable usage credits. For Claude Code, verify that Usage credits are off.';
+          const action = enablingCredits ? 'Allow Workspace Credits' : 'Enable Dispatch';
           const confirm = await vscode.window.showInformationMessage(
-            'Check billing for the agents your tasks use. For Codex, verify that automatic reload is off and there are no spendable usage credits. For Claude Code, verify that Usage credits are off.',
-            { modal: true }, 'Enable Dispatch');
-          if (!confirm) { await this.post(connection, { type: 'notice', message: 'Dispatch paused.' }); break; }
+            billing, { modal: true }, action);
+          if (!confirm) { await this.post(connection, { type: 'notice', message: 'Kept previous settings.' }); break; }
         }
         await this.runner.call('settings', { settings: msg.settings });
         break;
+      }
     }
     this.refreshAll();
   }

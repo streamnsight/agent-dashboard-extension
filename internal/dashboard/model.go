@@ -17,8 +17,13 @@ const (
 )
 
 type Settings struct {
-	MaxConcurrent   int  `json:"maxConcurrent"`
-	DispatchEnabled bool `json:"dispatchEnabled"`
+	MaxConcurrent              int   `json:"maxConcurrent"`
+	DispatchEnabled            bool  `json:"dispatchEnabled"`
+	AllowCodexWorkspaceCredits *bool `json:"allowCodexWorkspaceCredits"`
+}
+
+func (s Settings) codexWorkspaceCreditsAllowed() bool {
+	return s.AllowCodexWorkspaceCredits != nil && *s.AllowCodexWorkspaceCredits
 }
 
 type Project struct {

@@ -13,7 +13,7 @@ import (
 	"time"
 )
 
-const Version = "0.1.17"
+const Version = "0.1.18"
 
 const (
 	phasePreparing = "preparing"
@@ -37,7 +37,12 @@ type Engine struct {
 func NewEngine(store *Store, paths ProviderConfig) *Engine {
 	e := &Engine{store: store, notify: make(chan struct{}, 1)}
 	paths.Signal = e.Signal
-	e.providers = map[string]Provider{CodexAgent: newCodex(paths), ClaudeAgent: newClaude(paths.Claude)}
+	codex := newCodex(paths)
+	codex.allowWorkspaceCredits = func(ctx context.Context) bool {
+		state, err := store.Read(ctx)
+		return err == nil && state.Settings.codexWorkspaceCreditsAllowed()
+	}
+	e.providers = map[string]Provider{CodexAgent: codex, ClaudeAgent: newClaude(paths.Claude)}
 	return e
 }
 
@@ -365,6 +370,16 @@ func (e *Engine) Settings(ctx context.Context, value Settings) error {
 		return errors.New("Max Concurrent Agents must be a positive whole number")
 	}
 	err := e.store.Change(ctx, func(state *State) error {
+		if value.AllowCodexWorkspaceCredits == nil {
+			value.AllowCodexWorkspaceCredits = state.Settings.AllowCodexWorkspaceCredits
+		}
+		if value.codexWorkspaceCreditsAllowed() != state.Settings.codexWorkspaceCreditsAllowed() {
+			health := state.Providers[CodexAgent]
+			if health.HoldUntil < nowMillis() {
+				health.Ready, health.Reason = false, "Checking Codex usage settings"
+				state.Providers[CodexAgent] = health
+			}
+		}
 		state.Settings = value
 		return nil
 	})

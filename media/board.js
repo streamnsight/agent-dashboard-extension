@@ -223,11 +223,23 @@ function renderSettings() {
   const check = node('label', 'check');
   const enabled = node('input'); enabled.type = 'checkbox'; enabled.checked = state.settings.dispatchEnabled;
   check.append(enabled, document.createTextNode('Enable automatic dispatch'));
+  const supportsCredits = Object.hasOwn(state.settings, 'allowCodexWorkspaceCredits');
+  const credits = node('input');
+  credits.type = 'checkbox';
+  credits.checked = state.settings.allowCodexWorkspaceCredits === true;
+  const creditsLabel = node('label', 'check');
+  creditsLabel.append(credits, document.createTextNode('Allow Codex to use workspace credits'));
   const save = node('button', 'primary', 'Save Settings');
-  form.append(label, node('p', 'subtle', 'The limit applies across all project windows.'), check, save);
+  form.append(label, node('p', 'subtle', 'The limit applies across all project windows.'), check);
+  if (supportsCredits) {
+    form.append(creditsLabel, node('p', 'subtle', 'Codex uses your ChatGPT sign-in across projects. Runs can draw from shared workspace credits when allowed by your workspace.'));
+  }
+  form.append(save);
   form.addEventListener('submit', event => {
     event.preventDefault();
-    send('settings', { settings: { maxConcurrent: Number(number.value), dispatchEnabled: enabled.checked } });
+    const settings = { maxConcurrent: Number(number.value), dispatchEnabled: enabled.checked };
+    if (supportsCredits) settings.allowCodexWorkspaceCredits = credits.checked;
+    send('settings', { settings });
     closeDrawer();
   });
   body.append(form);

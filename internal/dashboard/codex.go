@@ -33,20 +33,21 @@ type codexEvents struct {
 }
 
 type Codex struct {
-	binary     string
-	socket     string
-	dataDir    string
-	signal     func()
-	connectMu  sync.Mutex
-	client     *rpcSocket
-	subscribed map[string]bool // Subscriptions on client, guarded by connectMu.
-	version    string
-	quotaMu    sync.Mutex
-	quotaAt    time.Time
-	quota      ProviderHealth
-	eventsMu   sync.Mutex
-	events     map[string]*codexEvents
-	replyMu    sync.Mutex
+	binary                string
+	socket                string
+	dataDir               string
+	signal                func()
+	connectMu             sync.Mutex
+	client                *rpcSocket
+	subscribed            map[string]bool // Subscriptions on client, guarded by connectMu.
+	version               string
+	quotaMu               sync.Mutex
+	quotaAt               time.Time
+	quota                 codexQuota
+	allowWorkspaceCredits func(context.Context) bool
+	eventsMu              sync.Mutex
+	events                map[string]*codexEvents
+	replyMu               sync.Mutex
 }
 
 const codexDaemonLauncher = "codex-daemon"
@@ -183,22 +184,21 @@ func (c *Codex) Check(ctx context.Context, _ string) ProviderHealth {
 		return health
 	}
 	c.quotaMu.Lock()
-	if time.Since(c.quotaAt) < 25*time.Second {
-		cached := c.quota
+	quota, fresh := c.quota, time.Since(c.quotaAt) < 25*time.Second
+	c.quotaMu.Unlock()
+	if !fresh {
+		quota = codexQuota{}
+		if err := client.call(ctx, "account/rateLimits/read", nil, &quota); err != nil {
+			health.Reason = "Codex usage could not be verified"
+			return health
+		}
+		c.quotaMu.Lock()
+		c.quotaAt, c.quota = time.Now(), quota
 		c.quotaMu.Unlock()
-		return cached
 	}
-	c.quotaMu.Unlock()
-	var result codexQuota
-	if err := client.call(ctx, "account/rateLimits/read", nil, &result); err != nil {
-		health.Reason = "Included Codex usage could not be verified"
-	} else {
-		health.Reason = result.holdReason()
-		health.Ready = health.Reason == ""
-	}
-	c.quotaMu.Lock()
-	c.quotaAt, c.quota = time.Now(), health
-	c.quotaMu.Unlock()
+	allowCredits := c.allowWorkspaceCredits != nil && c.allowWorkspaceCredits(ctx)
+	health.Reason = quota.holdReason(allowCredits)
+	health.Ready = health.Reason == ""
 	return health
 }
 
@@ -209,24 +209,31 @@ type codexLimit struct {
 type codexQuota struct {
 	Allowed *bool `json:"ordinaryUsageAllowed"`
 	Limit   *struct {
-		Primary             *codexLimit `json:"primary"`
-		Secondary           *codexLimit `json:"secondary"`
-		SpendControlReached bool        `json:"spendControlReached"`
-		Credits             *struct {
+		Primary              *codexLimit `json:"primary"`
+		Secondary            *codexLimit `json:"secondary"`
+		SpendControlReached  bool        `json:"spendControlReached"`
+		RateLimitReachedType string      `json:"rateLimitReachedType"`
+		Credits              *struct {
 			HasCredits bool `json:"hasCredits"`
 			Unlimited  bool `json:"unlimited"`
 		} `json:"credits"`
 	} `json:"rateLimits"`
 }
 
-func (q codexQuota) holdReason() string {
+func (q codexQuota) holdReason(allowWorkspaceCredits bool) string {
 	if q.Limit == nil {
-		return "Included Codex usage could not be verified"
+		return "Codex usage could not be verified"
+	}
+	if q.Limit.SpendControlReached || q.Limit.RateLimitReachedType != "" {
+		return "Codex reported a usage or spending limit"
 	}
 	if credit := q.Limit.Credits; credit != nil && (credit.HasCredits || credit.Unlimited) {
-		return "Codex has spendable usage credits; dispatch requires included usage only"
+		if allowWorkspaceCredits {
+			return ""
+		}
+		return "Codex can use shared workspace credits. Runner Settings currently require included usage only."
 	}
-	if (q.Allowed != nil && !*q.Allowed) || q.Limit.SpendControlReached ||
+	if (q.Allowed != nil && !*q.Allowed) ||
 		(q.Limit.Primary != nil && q.Limit.Primary.UsedPercent >= 100) || (q.Limit.Secondary != nil && q.Limit.Secondary.UsedPercent >= 100) {
 		return "Codex subscription usage limit reached"
 	}
@@ -425,6 +432,9 @@ func (c *Codex) Start(ctx context.Context, launch Launch, bind func(Session) err
 }
 
 func (c *Codex) startTurn(ctx context.Context, client *rpcSocket, session Session, text string) error {
+	if health := c.Check(ctx, session.CWD); !health.Ready {
+		return &HoldError{Kind: "subscription", Reason: health.Reason}
+	}
 	params := map[string]any{"threadId": session.ID, "cwd": session.CWD, "input": []map[string]any{
 		{"type": "text", "text": text, "textElements": []any{}},
 	}}

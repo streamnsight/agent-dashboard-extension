@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -179,7 +180,7 @@ func TestProviderSubscriptionAndClaudeInventory(t *testing.T) {
 	must(t, json.Unmarshal([]byte(`{"rateLimits":{"credits":{"hasCredits":true}}}`), &credits))
 	must(t, json.Unmarshal([]byte(`{"rateLimits":{"secondary":{"usedPercent":100}}}`), &exhausted))
 	must(t, json.Unmarshal([]byte(`{"ordinaryUsageAllowed":true,"rateLimits":{"primary":{"usedPercent":12}}}`), &available))
-	if credits.holdReason() == "" || exhausted.holdReason() == "" || available.holdReason() != "" {
+	if credits.holdReason(false) == "" || exhausted.holdReason(false) == "" || available.holdReason(false) != "" {
 		t.Fatal("unexpected included usage verification")
 	}
 	var row claudeSession
@@ -187,6 +188,128 @@ func TestProviderSubscriptionAndClaudeInventory(t *testing.T) {
 	session := row.session()
 	if session.ID != "full-native-id" || session.Token != "short-id" || session.Status != SessionWaiting || session.Reason != "permission prompt" {
 		t.Fatalf("incorrect Claude Agent View session: %+v", session)
+	}
+}
+
+func TestCodexWorkspaceCreditLimits(t *testing.T) {
+	for _, test := range []struct {
+		name, response string
+		allowed        bool
+		ready          bool
+	}{
+		{"credits held by default", `{"ordinaryUsageAllowed":null,"rateLimits":{"credits":{"hasCredits":true,"unlimited":true}}}`, false, false},
+		{"authorized workspace credits", `{"ordinaryUsageAllowed":null,"rateLimits":{"credits":{"hasCredits":true,"unlimited":true}}}`, true, true},
+		{"workspace limit", `{"rateLimits":{"credits":{"hasCredits":true},"spendControlReached":true}}`, true, false},
+		{"reported limit", `{"rateLimits":{"credits":{"hasCredits":true},"rateLimitReachedType":"workspace_member_usage_limit_reached"}}`, true, false},
+		{"included allowance exhausted", `{"ordinaryUsageAllowed":false,"rateLimits":{"credits":{"hasCredits":true},"primary":{"usedPercent":100}}}`, true, true},
+		{"no credits or quota data", `{"rateLimits":{}}`, true, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var quota codexQuota
+			must(t, json.Unmarshal([]byte(test.response), &quota))
+			if reason := quota.holdReason(test.allowed); (reason == "") != test.ready {
+				t.Fatalf("ready = %t, reason = %q", reason == "", reason)
+			}
+		})
+	}
+}
+
+func TestCodexDispatchWithWorkspaceCreditOptIn(t *testing.T) {
+	ctx := context.Background()
+	store, root := testStore(t)
+	project := registerTestProject(t, store, filepath.Join(root, "app"), CodexAgent)
+	write(t, filepath.Join(project.Path, "PLAN.md"), "## Tasks\n"+taskMarkdown("APP-01", "none", "codex")+
+		taskMarkdown("APP-02", "none", "codex")+taskMarkdown("APP-03", "APP-01", "codex"))
+	publishTestPlan(t, store, project)
+	socketDir, err := os.MkdirTemp("/tmp", "ade-billing-")
+	must(t, err)
+	t.Cleanup(func() { _ = os.RemoveAll(socketDir) })
+	t.Setenv("CODEX_HOME", socketDir)
+	listener, err := net.Listen("unix", filepath.Join(socketDir, "codex.sock"))
+	must(t, err)
+	defer listener.Close()
+	var turns atomic.Int32
+	var apiKey atomic.Bool
+	upgrader := websocket.Upgrader{}
+	server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		connection, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer connection.Close()
+		for {
+			var message rpcMessage
+			if connection.ReadJSON(&message) != nil {
+				return
+			}
+			if len(message.ID) == 0 {
+				continue
+			}
+			result := json.RawMessage(`{}`)
+			switch message.Method {
+			case "account/read":
+				result = json.RawMessage(`{"account":{"type":"chatgpt","planType":"business"}}`)
+				if apiKey.Load() {
+					result = json.RawMessage(`{"account":{"type":"apikey"}}`)
+				}
+			case "account/rateLimits/read":
+				result = json.RawMessage(`{"ordinaryUsageAllowed":null,"rateLimits":{"primary":null,"secondary":null,"credits":{"hasCredits":true,"unlimited":true},"spendControlReached":false}}`)
+			case "thread/start":
+				result = json.RawMessage(`{"thread":{"id":"fixture-worker"}}`)
+			case "turn/start":
+				turns.Add(1)
+			}
+			if connection.WriteJSON(map[string]any{"id": message.ID, "result": result}) != nil {
+				return
+			}
+		}
+	})}
+	go func() { _ = server.Serve(listener) }()
+	defer server.Close()
+	engine := NewEngine(store, ProviderConfig{DataDir: store.dataDir, SocketDir: socketDir})
+	delete(engine.providers, ClaudeAgent)
+	codex := engine.providers[CodexAgent].(*Codex)
+	codex.version = "fixture"
+	defer func() {
+		if codex.client != nil {
+			_ = codex.client.conn.Close()
+		}
+	}()
+	first := projectTaskKey(project.ID, "APP-01")
+	second := projectTaskKey(project.ID, "APP-02")
+	dependent := projectTaskKey(project.ID, "APP-03")
+
+	must(t, engine.Settings(ctx, Settings{MaxConcurrent: 1, DispatchEnabled: true}))
+	runCycle(t, engine)
+	if state := readState(t, store); state.Providers[CodexAgent].Ready || len(state.Runs) != 0 || turns.Load() != 0 {
+		t.Fatal("the included-only policy started a worker on the Business credit fixture")
+	}
+
+	allowed := true
+	must(t, engine.Settings(ctx, Settings{MaxConcurrent: 1, DispatchEnabled: true, AllowCodexWorkspaceCredits: &allowed}))
+	runCycle(t, engine)
+	runCycle(t, engine)
+	board, err := engine.Board(ctx, project.ID)
+	must(t, err)
+	if turns.Load() != 1 || board.Tasks[first].Status != InProgress ||
+		board.Blocked[second] != "Ready · waiting for a slot" || board.Blocked[dependent] != "Waiting for APP-01" {
+		t.Fatalf("authorization should start one eligible task and preserve the queue limits: turns=%d blocked=%v", turns.Load(), board.Blocked)
+	}
+
+	must(t, engine.Settings(ctx, Settings{MaxConcurrent: 1, DispatchEnabled: true}))
+	if !readState(t, store).Settings.codexWorkspaceCreditsAllowed() {
+		t.Fatal("an older client updating concurrency should preserve the saved billing choice")
+	}
+	apiKey.Store(true)
+	if codex.Check(ctx, "").Ready {
+		t.Fatal("workspace credits must still require a ChatGPT sign-in")
+	}
+	apiKey.Store(false)
+	allowed = false
+	must(t, engine.Settings(ctx, Settings{MaxConcurrent: 2, DispatchEnabled: true, AllowCodexWorkspaceCredits: &allowed}))
+	runCycle(t, engine)
+	if state := readState(t, store); state.Providers[CodexAgent].Ready || state.Tasks[second].RunID != "" || turns.Load() != 1 {
+		t.Fatal("removing authorization should hold new work even with a free slot")
 	}
 }
 
