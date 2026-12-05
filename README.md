@@ -46,4 +46,4 @@ Use `npm run test:runner -- -run 'TestPlanValidation|TestPublishRequiresExactVal
 
 For a release, run `npm run package` to write `dist/agent-dashboard-darwin-arm64.vsix`. Pass its path to `npm run test:vscode --` to exercise the installed extension through the full workflow. Pass two VSIX paths in release order to verify that the upgrade retains existing state. The launcher command also accepts one VSIX path.
 
-The VS Code tests use isolated profiles. The full workflow uses disposable repositories and a simulated worker. Set `VSCODE_EXECUTABLE_PATH` to use a different VS Code installation. Signed-in agent validation is tracked in [PLAN.md](PLAN.md).
+The VS Code tests use isolated profiles. The full workflow uses disposable repositories and a simulated worker. Set `VSCODE_EXECUTABLE_PATH` to use a different VS Code installation. Signed-in agent validation is tracked in `PLAN.md`.
