@@ -5,7 +5,7 @@ Agent Dashboard tracks local Codex and Claude Code work in VS Code. The Global B
 ## Install the Apple silicon pilot
 
 1. In VS Code, run **Extensions: Install from VSIX** and choose `agent-dashboard-darwin-arm64.vsix`.
-2. Use [Codex](https://learn.chatgpt.com/docs/cli), [Claude Code](https://code.claude.com/docs/en/setup), or both. The runner can use the Codex executable bundled with the official VS Code extension on Apple silicon. Sign in to Codex with ChatGPT or to Claude Code with your Claude subscription. Set the executable path in VS Code Settings if the runner can't find your agent.
+2. Use Codex, Claude Code, or both. On Apple silicon, the runner can use the Codex executable bundled with the official VS Code extension or the ChatGPT desktop app in `/Applications`. Sign in to Codex with ChatGPT or to Claude Code with your Claude subscription. Set the executable path in VS Code Settings if the runner can't find your agent. [Codex CLI](https://learn.chatgpt.com/docs/cli) · [Claude Code setup](https://code.claude.com/docs/en/setup)
 3. Click the **Agent Dashboard** icon in the left Activity Bar, then click **Open Board** to show the Kanban board in the center editor. Click **Start Runner** if prompted. You can also open the board from the status bar or run **Agent Dashboard: Open Board** from the Command Palette. Run **Agent Dashboard: Open Master Workspace** for a separate window with all projects.
 4. Click **New Project Plan**, select a repository or create a folder, and choose your agent. Use **Planning Chat** to return to the saved conversation. The master workspace can display any folders you add to its Explorer.
 
@@ -28,6 +28,8 @@ Click a card to open its existing session. Codex runs owned by the runner use Co
 ## Local discovery and storage
 
 Claude Code discovery uses its Agent View inventory. The dashboard reads saved Codex threads and checks any running local Codex daemon for live sessions. A card discovered on that daemon opens the original session in the Codex terminal beside the board. **Agent Dashboard: Set Up Codex Discovery** generates optional lifecycle hooks for Codex clients that use another server. Merge the entries into your hooks configuration and review and trust the commands in Codex. In the VS Code window where a Codex chat started, clicking the card can reopen that live chat in the sidebar. Available history is shown with an unknown status when live activity cannot be confirmed. [Codex hooks configuration](https://learn.chatgpt.com/docs/hooks#where-codex-looks-for-hooks)
+
+When discovery hooks observe a chat from the Codex desktop app, clicking its card opens that chat in the app. [Codex desktop thread links](https://learn.chatgpt.com/docs/app/commands#chats)
 
 `~/Library/Application Support/Agent Dashboard/` holds `dashboard.sqlite`, `Dashboard.code-workspace`, `GLOBAL_PLAN.md`, runner binaries and logs, and task worktrees. Project draft files live in their selected project folders. Codex and Claude Code use their native credentials and session files.
 

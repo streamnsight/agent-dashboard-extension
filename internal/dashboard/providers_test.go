@@ -147,7 +147,7 @@ func TestProviderSubscriptionAndClaudeInventory(t *testing.T) {
 	}
 }
 
-func TestCodexReadsEditorOriginOfActiveHookSessionMissingFromList(t *testing.T) {
+func TestCodexReadsOriginOfActiveHookSessionsMissingFromList(t *testing.T) {
 	ctx := context.Background()
 	store, _ := testStore(t)
 	root, err := os.MkdirTemp("/tmp", "dashboard-editor-")
@@ -162,10 +162,15 @@ func TestCodexReadsEditorOriginOfActiveHookSessionMissingFromList(t *testing.T) 
 		case "thread/list":
 			return `{"data":[]}`
 		case "thread/read":
-			if eventThread(message.Params) != "editor-session" {
+			switch eventThread(message.Params) {
+			case "editor-session":
+				return `{"thread":{"id":"editor-session","source":"vscode","originator":"codex_vscode","status":{"type":"notLoaded"}}}`
+			case "desktop-session":
+				return `{"thread":{"id":"desktop-session","source":"vscode","originator":"Codex Desktop","status":{"type":"notLoaded"}}}`
+			default:
 				t.Errorf("read unexpected thread %s", message.Params)
+				return "{}"
 			}
-			return `{"thread":{"id":"editor-session","source":"vscode","status":{"type":"notLoaded"}}}`
 		case "account/read":
 			return `{"account":null}`
 		default:
@@ -181,14 +186,17 @@ func TestCodexReadsEditorOriginOfActiveHookSessionMissingFromList(t *testing.T) 
 	}()
 	engine := &Engine{store: store, providers: map[string]Provider{CodexAgent: provider}}
 	must(t, SaveHook(store.dataDir, []byte(`{"session_id":"editor-session","hook_event_name":"UserPromptSubmit","prompt":"Editor work"}`)))
+	must(t, SaveHook(store.dataDir, []byte(`{"session_id":"desktop-session","hook_event_name":"UserPromptSubmit","prompt":"Desktop work"}`)))
 	engine.reconcile(ctx)
 	state := readState(t, store)
-	session := state.Sessions["codex:editor-session"]
-	if session == nil || session.Launcher != "codex-vscode" || session.Status != SessionActive || !session.FromHook {
-		t.Fatalf("expected the editor route and live hook status, got %+v", session)
-	}
-	if task := state.Tasks["external:codex:editor-session"]; task == nil || task.Status != InProgress {
-		t.Fatalf("expected an active card for the external editor session, got %+v", task)
+	for id, launcher := range map[string]string{"editor-session": "codex-vscode", "desktop-session": "codex-desktop"} {
+		session := state.Sessions["codex:"+id]
+		if session == nil || session.Launcher != launcher || session.Status != SessionActive || !session.FromHook {
+			t.Fatalf("expected %s and live hook status, got %+v", launcher, session)
+		}
+		if task := state.Tasks["external:codex:"+id]; task == nil || task.Status != InProgress {
+			t.Fatalf("expected an active card for %s, got %+v", id, task)
+		}
 	}
 }
 

@@ -211,14 +211,15 @@ func (q codexQuota) holdReason() string {
 }
 
 type codexThread struct {
-	ID        string          `json:"id"`
-	Name      string          `json:"name"`
-	Preview   string          `json:"preview"`
-	CWD       string          `json:"cwd"`
-	Source    json.RawMessage `json:"source"`
-	CreatedAt int64           `json:"createdAt"`
-	UpdatedAt int64           `json:"updatedAt"`
-	Status    struct {
+	ID         string          `json:"id"`
+	Name       string          `json:"name"`
+	Preview    string          `json:"preview"`
+	CWD        string          `json:"cwd"`
+	Source     json.RawMessage `json:"source"`
+	Originator string          `json:"originator"`
+	CreatedAt  int64           `json:"createdAt"`
+	UpdatedAt  int64           `json:"updatedAt"`
+	Status     struct {
 		Type  string   `json:"type"`
 		Flags []string `json:"activeFlags"`
 	} `json:"status"`
@@ -241,9 +242,12 @@ func (c *Codex) threadSession(thread codexThread, known Session) Session {
 	if !result.Owned {
 		var source string
 		_ = json.Unmarshal(thread.Source, &source)
-		if source == "vscode" {
+		switch {
+		case thread.Originator == "Codex Desktop":
+			result.Launcher = "codex-desktop"
+		case source == "vscode":
 			result.Launcher = "codex-vscode"
-		} else if source == "cli" || source == "exec" || result.Launcher == codexDaemonLauncher {
+		case source == "cli" || source == "exec" || result.Launcher == codexDaemonLauncher:
 			result.Launcher = "codex-cli"
 		}
 	}

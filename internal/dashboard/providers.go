@@ -93,6 +93,7 @@ func defaultExecutable(agent, configured string) string {
 		slices.Sort(bundled)
 		slices.Reverse(bundled)
 		common = append(common, bundled...)
+		common = append(common, "/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex")
 	}
 	for _, candidate := range common {
 		if info, err := os.Stat(candidate); err == nil && !info.IsDir() && info.Mode().Perm()&0o111 != 0 {

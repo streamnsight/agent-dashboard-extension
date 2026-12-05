@@ -34,6 +34,10 @@ class Sessions {
         const uri = vscode.Uri.parse(`${vscode.env.uriScheme}://openai.chatgpt/local/${encodeURIComponent(session.id)}`);
         if (await vscode.env.openExternal(await vscode.env.asExternalUri(uri))) return true;
       }
+      if (!options.terminal && session.launcher === 'codex-desktop') {
+        const uri = vscode.Uri.parse(`codex://threads/${encodeURIComponent(session.id)}`);
+        if (await vscode.env.openExternal(uri)) return true;
+      }
       // Commencing a second client for an outside live Codex CLI thread can contend with the original.
       if (session.status === 'active' || session.status === 'waiting') return false;
       if (options.terminal || ['done', 'failed', 'idle'].includes(session.status)) {

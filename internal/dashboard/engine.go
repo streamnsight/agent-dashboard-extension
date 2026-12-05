@@ -13,7 +13,7 @@ import (
 	"time"
 )
 
-const Version = "0.1.8"
+const Version = "0.1.9"
 
 const (
 	phasePreparing = "preparing"
