@@ -4,13 +4,21 @@ const fs = require('node:fs/promises');
 const path = require('node:path');
 const net = require('node:net');
 const { execFileSync } = require('node:child_process');
+const { parseArgs } = require('node:util');
 const { runTests, resolveCliPathFromVSCodeExecutablePath } = require('@vscode/test-electron');
 const { Runner } = require('../extension/runner');
 
 async function main() {
+  const { values: { launcher }, positionals } = parseArgs({
+    options: { launcher: { type: 'boolean' } },
+    allowPositionals: true
+  });
+  if (positionals.length > (launcher ? 1 : 2)) {
+    throw new Error('Usage: test/run-vscode.js [--launcher] [initial.vsix] [update.vsix for full workflow]');
+  }
+  const [initialPackage, updatePackage] = positionals.map(filename => path.resolve(filename));
   const root = await fs.mkdtemp('/tmp/agent-dashboard-vscode-');
   const sourcePath = path.resolve(__dirname, '..');
-  const [initialPackage, updatePackage] = process.argv.slice(2).map(filename => path.resolve(filename));
   const extensionDevelopmentPath = initialPackage ? path.join(root, 'test-driver') : sourcePath;
   const extensionTestsPath = path.join(__dirname, 'vscode.js');
   const dataDir = path.join(root, 'state');
@@ -30,14 +38,6 @@ async function main() {
   try {
     await fs.mkdir(dataDir, { recursive: true });
     await fs.writeFile(master, '{"folders":[]}');
-    await fs.copyFile(path.join(__dirname, 'fixtures', 'claude.js'), claude);
-    await fs.chmod(claude, 0o700);
-    const unassigned = path.join(root, 'unassigned');
-    await fs.mkdir(unassigned);
-    await fs.writeFile(claudeState, JSON.stringify([{
-      id: 'outside', sessionId: 'outside-fixture', name: 'Outside test session', cwd: unassigned,
-      kind: 'background', state: 'working', startedAt: Date.now()
-    }]));
     if (initialPackage) {
       await fs.mkdir(extensionDevelopmentPath);
       await fs.writeFile(path.join(extensionDevelopmentPath, 'package.json'), JSON.stringify({
@@ -46,17 +46,17 @@ async function main() {
       await fs.writeFile(path.join(extensionDevelopmentPath, 'index.js'), 'exports.activate = () => {};\n');
       install(initialPackage);
     }
-    for (const directory of [first, second]) {
-      await fs.mkdir(directory, { recursive: true });
-      git(directory, ['init', '-b', 'main']);
-      git(directory, ['config', 'user.name', 'Dashboard test']);
-      git(directory, ['config', 'user.email', 'dashboard-test@example.invalid']);
-      git(directory, ['-c', 'commit.gpgsign=false', 'commit', '--allow-empty', '-m', 'Initialize project']);
+    if (launcher) {
+      await fs.mkdir(first);
+      await fs.writeFile(path.join(first, 'PLAN.md'), '# Launcher smoke test\n');
+    } else {
+      await prepareWorkflow();
     }
-    git(first, ['worktree', 'add', '-b', 'test/worktree', worktree]);
+    const windows = launcher ? [['launcher', master]] :
+      [['master', master], ['project', first], ['worktree', worktree], ['masterWithFolder', master]];
     const common = { AGENT_DASHBOARD_DATA_DIR: dataDir, AGENT_DASHBOARD_TEST_FIRST: first, AGENT_DASHBOARD_TEST_SECOND: second,
       AGENT_DASHBOARD_TEST_CLAUDE_STATE: claudeState };
-    for (const [scope, folder] of [['master', master], ['project', first], ['worktree', worktree], ['masterWithFolder', master]]) {
+    for (const [scope, folder] of windows) {
       console.log(`Testing VS Code ${scope} window`);
       const userData = path.join(root, `profile-${scope}`);
       await fs.mkdir(path.join(userData, 'User'), { recursive: true });
@@ -77,7 +77,7 @@ async function main() {
       }
       const launchArgs = [folder, '--user-data-dir', userData, '--extensions-dir', extensions, '--skip-welcome', '--disable-workspace-trust'];
       const env = { ...common, AGENT_DASHBOARD_TEST_SCOPE: scope, AGENT_DASHBOARD_TEST_UPDATED_VERSION: updatedVersion };
-      if (scope === 'master' || scope === 'project') {
+      if (scope === 'launcher' || scope === 'master' || scope === 'project') {
         const port = await loopbackPort();
         launchArgs.push('--remote-debugging-address=127.0.0.1', `--remote-debugging-port=${port}`);
         env.AGENT_DASHBOARD_TEST_UI_PORT = String(port);
@@ -90,6 +90,25 @@ async function main() {
     else process.env.AGENT_DASHBOARD_DATA_DIR = prior;
     if (electronAsNode !== undefined) process.env.ELECTRON_RUN_AS_NODE = electronAsNode;
     await fs.rm(root, { recursive: true, force: true });
+  }
+
+  async function prepareWorkflow() {
+    await fs.copyFile(path.join(__dirname, 'fixtures', 'claude.js'), claude);
+    await fs.chmod(claude, 0o700);
+    const unassigned = path.join(root, 'unassigned');
+    await fs.mkdir(unassigned);
+    await fs.writeFile(claudeState, JSON.stringify([{
+      id: 'outside', sessionId: 'outside-fixture', name: 'Outside test session', cwd: unassigned,
+      kind: 'background', state: 'working', startedAt: Date.now()
+    }]));
+    for (const directory of [first, second]) {
+      await fs.mkdir(directory, { recursive: true });
+      git(directory, ['init', '-b', 'main']);
+      git(directory, ['config', 'user.name', 'Dashboard test']);
+      git(directory, ['config', 'user.email', 'dashboard-test@example.invalid']);
+      git(directory, ['-c', 'commit.gpgsign=false', 'commit', '--allow-empty', '-m', 'Initialize project']);
+    }
+    git(first, ['worktree', 'add', '-b', 'test/worktree', worktree]);
   }
 
   function install(filename) {

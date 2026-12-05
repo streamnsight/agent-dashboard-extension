@@ -13,8 +13,11 @@
   "files": ["extension/**", "media/**", "templates/**", "dist/agent-dashboard-runner", "README.md", "PLAN.md", "THIRD_PARTY_NOTICES.txt"],
   "scripts": {
     "build": "node scripts/build.js",
-    "test": "go test ./... && node --test test/unit/*.test.js",
+    "test": "npm run test:runner && npm run test:extension",
+    "test:runner": "go test ./...",
+    "test:extension": "node --test test/unit/*.test.js",
     "test:vscode": "node test/run-vscode.js",
+    "test:vscode:launcher": "node test/run-vscode.js --launcher",
     "package": "npm run build && vsce package --target darwin-arm64 --out dist/agent-dashboard-darwin-arm64.vsix --no-dependencies --allow-missing-repository"
   },
   "devDependencies": {

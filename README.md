@@ -33,14 +33,17 @@ Claude Code discovery uses its Agent View inventory. The dashboard reads saved C
 
 ## Build and test
 
-Use Go 1.23 or newer, Apple command-line developer tools, and Node.js 22 or newer.
+Use Go 1.23 or newer, Apple command-line developer tools, and Node.js 22 or newer. Install dependencies with `npm ci`, then choose tests based on the change.
 
-```sh
-npm ci
-npm test
-npm run build
-npm run test:vscode
-npm run package
-```
+| Change | Command | Coverage |
+| --- | --- | --- |
+| Runner, plan parsing, scheduling, or agent adapters | `npm run test:runner` | Go tests for plan validation, queue and review state, Git worktrees, and agent protocol fixtures. |
+| Extension utilities | `npm run test:extension` | Node unit tests without VS Code or a runner. |
+| Board launchers | `npm run test:vscode:launcher` | One VS Code window checks the Activity Bar and status bar with the runner stopped. |
+| Board workflow or extension-to-runner integration | `npm run build`, then `npm run test:vscode` | The full publish, review, and reconnect workflow across master, project, and worktree windows. |
 
-The VS Code tests use isolated profiles, disposable repositories, and a simulated worker. Playwright checks the actual board controls through VS Code's renderer. Set `VSCODE_EXECUTABLE_PATH` to use a different VS Code installation. The VSIX is written to `dist/agent-dashboard-darwin-arm64.vsix`. Pass a VSIX path to `npm run test:vscode --` to verify its install in a fresh profile. Pass two paths in release order to verify an upgrade.
+Use `npm run test:runner -- -run 'TestPlanValidation|TestPublishRequiresExactValidRevision'` to run only the plan and publish tests. `npm test` runs the Go and Node suites together.
+
+For a release, run `npm run package` to write `dist/agent-dashboard-darwin-arm64.vsix`. Pass its path to `npm run test:vscode --` to exercise the installed extension through the full workflow. Pass two VSIX paths in release order to verify that the upgrade retains existing state. The launcher command also accepts one VSIX path.
+
+The VS Code tests use isolated profiles. The full workflow uses disposable repositories and a simulated worker. Set `VSCODE_EXECUTABLE_PATH` to use a different VS Code installation. Signed-in agent validation is tracked in [PLAN.md](PLAN.md).

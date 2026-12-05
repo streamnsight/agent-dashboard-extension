@@ -5,15 +5,20 @@ const fs = require('node:fs/promises');
 const path = require('node:path');
 const vscode = require('vscode');
 const { Runner } = require('../extension/runner');
-const { verifyWorkbench, verifyPlanningReopen, until } = require('./workbench');
+const { verifyLauncherSmoke, verifyWorkbench, verifyPlanningReopen, until } = require('./workbench');
 
 async function run() {
   const extension = vscode.extensions.getExtension('local-agent-tools.agent-dashboard');
-  assert.ok(extension, 'the development extension is available');
+  assert.ok(extension, 'the Dashboard extension is available');
   const dashboard = await extension.activate();
-  const runner = dashboard?.runner || new Runner(extension.extensionPath, () => ({}));
   const scope = process.env.AGENT_DASHBOARD_TEST_SCOPE;
   const first = process.env.AGENT_DASHBOARD_TEST_FIRST;
+  if (scope === 'launcher') {
+    await verifyLauncherSmoke(path.join(first, 'PLAN.md'));
+    console.log('Agent Dashboard launcher passed');
+    return;
+  }
+  const runner = dashboard?.runner || new Runner(extension.extensionPath, () => ({}));
   const second = process.env.AGENT_DASHBOARD_TEST_SECOND;
   if (scope === 'master') {
     assert.equal(vscode.workspace.workspaceFolders?.length ?? 0, 0);

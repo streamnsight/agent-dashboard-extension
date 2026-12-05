@@ -9,6 +9,32 @@ const vscode = require('vscode');
 
 const draft = '# Test project\n\n## Tasks\n\n### TEST-01 Sample task\n\nDraft text.\n\n#### Acceptance criteria\n\n- The test passes.\n';
 
+async function verifyLauncherSmoke(plan) {
+  const browser = await connectWorkbench();
+  try {
+    const { page } = await findBoard(browser);
+    await vscode.commands.executeCommand('workbench.action.closeActiveEditor');
+    await verifyBoardLaunchers(page, await vscode.workspace.openTextDocument(plan));
+    const { frame } = await findBoard(browser);
+    await frame.getByRole('button', { name: 'Start Runner', exact: true }).waitFor();
+  } finally {
+    await browser.close();
+  }
+}
+
+async function verifyBoardLaunchers(page, document) {
+  await vscode.window.showTextDocument(document);
+  await page.locator('[id="workbench.parts.statusbar"]').getByText('Agent Dashboard', { exact: true }).click();
+  await until(() => vscode.window.tabGroups.activeTabGroup.activeTab?.label === 'Global Board');
+  await vscode.window.showTextDocument(document);
+  const activityBar = page.locator('[id="workbench.parts.activitybar"]');
+  await activityBar.getByRole('tab', { name: /^Agent Dashboard\b/ }).click();
+  const sidebar = page.locator('[id="workbench.parts.sidebar"]');
+  await sidebar.getByRole('button', { name: 'Open Board', exact: true }).click();
+  await until(() => vscode.window.tabGroups.activeTabGroup.activeTab?.label === 'Global Board');
+  assert.equal(vscode.window.tabGroups.activeTabGroup.viewColumn, vscode.ViewColumn.One);
+}
+
 async function verifyWorkbench(runner, first, second, verifyLauncher) {
   const site = await runner.call('register', { path: first, agent: 'claude' });
   const tool = await runner.call('register', { path: second, agent: 'codex' });
@@ -19,16 +45,7 @@ async function verifyWorkbench(runner, first, second, verifyLauncher) {
   try {
     if (verifyLauncher) {
       const { page } = await findBoard(browser);
-      await vscode.window.showTextDocument(await vscode.workspace.openTextDocument(firstPlan));
-      await page.locator('[id="workbench.parts.statusbar"]').getByText('Agent Dashboard', { exact: true }).click();
-      await until(() => vscode.window.tabGroups.activeTabGroup.activeTab?.label === 'Global Board');
-      await vscode.window.showTextDocument(await vscode.workspace.openTextDocument(firstPlan));
-      const activityBar = page.locator('[id="workbench.parts.activitybar"]');
-      await activityBar.getByRole('tab', { name: /^Agent Dashboard\b/ }).click();
-      const sidebar = page.locator('[id="workbench.parts.sidebar"]');
-      await sidebar.getByRole('button', { name: 'Open Board', exact: true }).click();
-      await until(() => vscode.window.tabGroups.activeTabGroup.activeTab?.label === 'Global Board');
-      assert.equal(vscode.window.tabGroups.activeTabGroup.viewColumn, vscode.ViewColumn.One);
+      await verifyBoardLaunchers(page, await vscode.workspace.openTextDocument(firstPlan));
     } else {
       await vscode.commands.executeCommand('agentDashboard.openBoard');
     }
@@ -196,4 +213,4 @@ async function until(condition, message = 'the real VS Code webview did not load
   assert.fail(message);
 }
 
-module.exports = { verifyWorkbench, verifyPlanningReopen, until };
+module.exports = { verifyLauncherSmoke, verifyWorkbench, verifyPlanningReopen, until };
