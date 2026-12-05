@@ -19,7 +19,7 @@ async function run() {
     assert.equal(vscode.workspace.workspaceFolders?.length ?? 0, 0);
     const runtime = await vscode.commands.executeCommand('agentDashboard.startRunner');
     assert.equal(runtime.version, extension.packageJSON.version);
-    await verifyWorkbench(runner, first, second);
+    await verifyWorkbench(runner, first, second, extension.packageJSON.version === require('../package.json').version);
     assert.match(await fs.readFile(path.join(runtime.dataDir, 'GLOBAL_PLAN.md'), 'utf8'), /Outside test session/);
   } else if (process.env.AGENT_DASHBOARD_TEST_UPDATED_VERSION) {
     assert.equal(extension.packageJSON.version, process.env.AGENT_DASHBOARD_TEST_UPDATED_VERSION);

@@ -9,7 +9,7 @@ const vscode = require('vscode');
 
 const draft = '# Test project\n\n## Tasks\n\n### TEST-01 Sample task\n\nDraft text.\n\n#### Acceptance criteria\n\n- The test passes.\n';
 
-async function verifyWorkbench(runner, first, second) {
+async function verifyWorkbench(runner, first, second, verifyLauncher) {
   const site = await runner.call('register', { path: first, agent: 'claude' });
   const tool = await runner.call('register', { path: second, agent: 'codex' });
   const firstPlan = path.join(first, 'PLAN.md');
@@ -17,7 +17,14 @@ async function verifyWorkbench(runner, first, second) {
   await fs.writeFile(path.join(second, 'PLAN.md'), draft);
   const browser = await connectWorkbench();
   try {
-    await vscode.commands.executeCommand('agentDashboard.openBoard');
+    if (verifyLauncher) {
+      const { page } = await findBoard(browser);
+      await vscode.window.showTextDocument(await vscode.workspace.openTextDocument(firstPlan));
+      await page.locator('[id="workbench.parts.statusbar"]').getByText('Agent Dashboard', { exact: true }).click();
+      await until(() => vscode.window.tabGroups.activeTabGroup.activeTab?.label === 'Global Board');
+    } else {
+      await vscode.commands.executeCommand('agentDashboard.openBoard');
+    }
     let { page, frame } = await findBoard(browser);
     let preview = await checkPlan(frame, site.name);
     await preview.getByText('Resolve these issues before publishing').waitFor();

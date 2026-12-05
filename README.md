@@ -6,7 +6,7 @@ Agent Dashboard tracks local Codex and Claude Code work in VS Code. The Global B
 
 1. In VS Code, run **Extensions: Install from VSIX** and choose `agent-dashboard-darwin-arm64.vsix`.
 2. Use [Codex](https://learn.chatgpt.com/docs/cli), [Claude Code](https://code.claude.com/docs/en/setup), or both. The runner can use the Codex executable bundled with the official VS Code extension on Apple silicon. Sign in to Codex with ChatGPT or to Claude Code with your Claude subscription. Set the executable path in VS Code Settings if the runner can't find your agent.
-3. Run **Agent Dashboard: Open Master Workspace**, then click **Start Runner** on the board.
+3. Click **Agent Dashboard** in the VS Code status bar to open the Kanban board, then click **Start Runner** if prompted. You can also run **Agent Dashboard: Open Board** from the Command Palette. Run **Agent Dashboard: Open Master Workspace** for a separate window with all projects.
 4. Click **New Project Plan**, select a repository or create a folder, and choose your agent. Use **Planning Chat** to return to the saved conversation. The master workspace can display any folders you add to its Explorer.
 
 The runner starts as a separate local process and keeps dispatching while VS Code is closed and the Mac is awake. Use **Agent Dashboard: Stop Runner** to stop the scheduler. You can view a project board by running **Agent Dashboard: Open Board** in that project's folder or worktree.

@@ -28,6 +28,13 @@ function activate(context) {
   for (const [name, action] of Object.entries(commands)) {
     context.subscriptions.push(vscode.commands.registerCommand(`agentDashboard.${name}`, () => controller.guard(action)));
   }
+  const launcher = vscode.window.createStatusBarItem('agentDashboard.boardLauncher', vscode.StatusBarAlignment.Left, 10);
+  launcher.name = 'Agent Dashboard';
+  launcher.text = 'Agent Dashboard';
+  launcher.tooltip = 'Open the Agent Dashboard Kanban board';
+  launcher.command = 'agentDashboard.openBoard';
+  context.subscriptions.push(launcher);
+  launcher.show();
   context.subscriptions.push(vscode.window.registerWebviewPanelSerializer(panelType, {
     deserializeWebviewPanel: (panel, state) => controller.bind(panel, typeof state?.projectId === 'string' ? state.projectId : '')
   }));
