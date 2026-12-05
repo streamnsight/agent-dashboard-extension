@@ -147,6 +147,51 @@ func TestProviderSubscriptionAndClaudeInventory(t *testing.T) {
 	}
 }
 
+func TestCodexReadsEditorOriginOfActiveHookSessionMissingFromList(t *testing.T) {
+	ctx := context.Background()
+	store, _ := testStore(t)
+	root, err := os.MkdirTemp("/tmp", "dashboard-editor-")
+	must(t, err)
+	t.Cleanup(func() { _ = os.RemoveAll(root) })
+	t.Setenv("CODEX_HOME", root)
+	socket := filepath.Join(root, "codex.sock")
+	serveCodexFixture(t, socket, func(message rpcMessage) string {
+		switch message.Method {
+		case "initialize":
+			return "{}"
+		case "thread/list":
+			return `{"data":[]}`
+		case "thread/read":
+			if eventThread(message.Params) != "editor-session" {
+				t.Errorf("read unexpected thread %s", message.Params)
+			}
+			return `{"thread":{"id":"editor-session","source":"vscode","status":{"type":"notLoaded"}}}`
+		case "account/read":
+			return `{"account":null}`
+		default:
+			t.Errorf("unexpected Codex request %q", message.Method)
+			return "{}"
+		}
+	})
+	provider := &Codex{socket: socket, version: "fixture"}
+	defer func() {
+		if provider.client != nil {
+			_ = provider.client.conn.Close()
+		}
+	}()
+	engine := &Engine{store: store, providers: map[string]Provider{CodexAgent: provider}}
+	must(t, SaveHook(store.dataDir, []byte(`{"session_id":"editor-session","hook_event_name":"UserPromptSubmit","prompt":"Editor work"}`)))
+	engine.reconcile(ctx)
+	state := readState(t, store)
+	session := state.Sessions["codex:editor-session"]
+	if session == nil || session.Launcher != "codex-vscode" || session.Status != SessionActive || !session.FromHook {
+		t.Fatalf("expected the editor route and live hook status, got %+v", session)
+	}
+	if task := state.Tasks["external:codex:editor-session"]; task == nil || task.Status != InProgress {
+		t.Fatalf("expected an active card for the external editor session, got %+v", task)
+	}
+}
+
 func TestCodexDaemonInventoryUsesLiveStateWithoutTakingOwnership(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()

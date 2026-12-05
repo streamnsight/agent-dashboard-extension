@@ -247,7 +247,7 @@ func (c *Codex) threadSession(thread codexThread, known Session) Session {
 			result.Launcher = "codex-cli"
 		}
 	}
-	result.Status, result.Reason = SessionUnknown, ""
+	result.Status, result.Reason, result.FromHook = SessionUnknown, "", false
 	switch thread.Status.Type {
 	case "active":
 		result.Status = SessionActive
@@ -336,9 +336,10 @@ func (c *Codex) Inventory(ctx context.Context, tracked []Session) ([]Session, er
 		}
 	}
 	for _, session := range tracked {
-		if !session.Owned || seen[session.ID] {
+		if seen[session.ID] || (!session.Owned && (!session.FromHook || !fresh(session.Updated))) {
 			continue
 		}
+		// An editor's live thread may still be missing from the saved-thread list.
 		if details, err := c.readThread(ctx, client, session, false); err == nil {
 			result = append(result, details.Session)
 		}
