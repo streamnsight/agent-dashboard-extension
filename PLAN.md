@@ -1,0 +1,239 @@
+# Local coding agent dashboard
+
+**Draft for review**
+
+Build a Kanban board in VS Code for planning, dispatching, and reviewing work across projects. A local runner keeps eligible tasks moving while VS Code is closed. The board also finds work you start directly in Codex or Claude Code, adds it to the global plan, and links to the existing session.
+
+## Who it serves
+
+| Role | User story |
+| --- | --- |
+| Planner | I can start a plan in a folder I choose, return to that project's planning chat as new work comes up, and publish its Markdown tasks with visible prerequisites. |
+| Project owner | I can oversee all projects and agent activity in one board, then open a focused board alongside a project's files. |
+| Developer | I can start an agent in my terminal or editor and find its task on the board without entering it again. |
+| Reviewer | I can open a card, inspect the session and the files in its worktree, answer a question, or validate the result and release dependent work. |
+
+## Product scope
+
+The proposed MVP is a single-user macOS setup with multiple local Git repositories and Codex and Claude Code using your existing subscriptions. Projects can live in different folders anywhere on the Mac. Open a **Global Board** for oversight and a **Project Board** when working in one project's VS Code window. **Max Concurrent Agents** defaults to **5** across all projects. The runner uses its project registry to keep working while the editor is closed and the Mac is awake.
+
+On the Global Board, each project has a collapsible swimlane with **TODO**, **In Progress**, **Review**, and **Done** columns. A collapsed lane still shows its column counts. TODO cards show waiting prerequisites by ID or indicate that they are ready and waiting for a slot. The global header shows confirmed active sessions, including work started outside the board, and the runner's dispatch capacity.
+
+Each card shows run status and provides access to its Git diff and available test results. Clicking it focuses the existing session in the agent's native UI wherever the launcher supports it. A new run uses the project's default agent unless the task specifies one. Follow-ups continue with that run's agent and session.
+
+Later versions can add a browser dashboard, a remote runner for work while the Mac is off, shared review, and issue tracker integration. Cross-project dependencies that require artifact transfer and additional coding agents can follow once the local workflow is proven.
+
+## Design choice
+
+| Approach | Benefit | Cost |
+| --- | --- | --- |
+| VS Code extension only | One install and a quick prototype. | Queue execution is tied to the extension host's lifetime. |
+| **VS Code extension with a local runner** | Editor-native board plus a queue that runs independently of the editor. The runner can serve another UI later. | Adds a local process and requires reconnect and recovery handling. |
+| Standalone web dashboard with a runner | Works across editors and provides a route to shared access. | Adds a separate UI and delivery path from the start. |
+
+Use the extension and local runner. The extension renders the board and provides navigation to agent sessions. The runner owns scheduling, Git worktrees, review state, and discovery. SQLite stores task state and run records. Symphony's polling, dispatch, and recovery flow is a reference for the runner. [VS Code Webview API](https://code.visualstudio.com/api/extension-guides/webview) · [Symphony specification](https://github.com/openai/symphony/blob/main/SPEC.md)
+
+```mermaid
+flowchart LR
+    Plan["Project PLAN.md"] -->|Publish| Runner["Local runner"]
+    Board["Global and Project Boards"] <-->|Task state and review| Runner
+    Runner <--> State[("SQLite")]
+    Runner <-->|Dispatch and session events| Agents["Codex and Claude Code"]
+    External["Sessions started outside the board"] -->|Discovery| Runner
+    Runner --> Global["Global plan"]
+```
+
+### Concurrency
+
+The runner fills every available slot with ready work. Set **Max Concurrent Agents** in the extension and save the effective value in the runner so the same limit applies across VS Code windows and after the editor closes. The ceiling limits new starts when several sessions are using subscription quota or running builds and tests on the same Mac.
+
+Count confirmed active top-level sessions, including discovered sessions, when deciding whether to start another task. Show sessions waiting for input separately in the header. If manual starts, review replies, or a lower setting put the count over the ceiling, let those sessions continue and hold further automatic starts until a slot opens. TODO cards can show **Ready · waiting for a slot**.
+
+### Global and project boards
+
+Use `Dashboard.code-workspace` as the master workspace. It can start with an empty Explorer. The **Global Board** has every registered project and the **Unassigned** swimlane. The **Project Board** shows one project's tasks, planning chat, counts, and review actions. Both are views of the same task records and use the same runner and dispatch limit. A review in either view updates the same card. [VS Code workspaces, including saved workspaces without folders](https://code.visualstudio.com/docs/editing/workspaces/workspaces)
+
+**Open Board** uses the window context. Match the saved `workspace.workspaceFile` URI to the master workspace to open the Global Board, regardless of which folders are in its Explorer. In a single-folder window, resolve the folder against the runner's registered project paths and known worktrees to open the Project Board. Other windows default to the Global Board. **Open Global Board** is available from any window so you can check activity across projects in the current window. [VS Code workspace API](https://code.visualstudio.com/api/references/vscode-api#workspace)
+
+### Session navigation
+
+Open each board as a center editor tab. In a project window, the **Explorer** on the left is rooted at the project or worktree you opened. Clicking a card focuses its existing conversation in the **right-hand Secondary Side Bar** where the native extension supports it. [VS Code Webview API](https://code.visualstudio.com/api/extension-guides/webview) · [VS Code layout](https://code.visualstudio.com/docs/configure/custom-layout#_secondary-side-bar)
+
+A **managed** session was started by the runner, which tracks its lifecycle and worktree. An **imported** session was started elsewhere, and the runner observes it through the source agent. Both use the same **Open Session** action. For a live session, preserve the client that owns it or attach to the same running backend. A saved transcript can provide history when the running session's client cannot be reached. [VS Code external session ownership](https://code.visualstudio.com/docs/agents/run/sessions/manage-sessions#_view-sessions-from-other-applications)
+
+| Agent | Native window and live fallback |
+| --- | --- |
+| Codex | The installed extension has a candidate local-thread route. The published command list documents how to focus the sidebar but does not specify a public command to select a thread by ID. Test the native route with a runner-owned thread. If it cannot attach live, use the Codex terminal UI beside the board, connected to the runner's App Server over a local Unix socket, and verify that it can answer a pending request. [Codex extension commands](https://learn.chatgpt.com/docs/developer-commands#extension-commands) · [Codex terminal connection](https://learn.chatgpt.com/docs/app-server#connect-the-cli-terminal-ui) |
+| Claude Code | The native VS Code extension documents a session-ID link and a sidebar preference. Test opening a worktree session from the Global Board and from its project or worktree window. For a running background job, `claude attach` is the documented live path. Use it in a VS Code terminal beside the board when the native pane cannot attach to the live job. [Claude VS Code session links](https://code.claude.com/docs/en/vs-code#launch-a-vs-code-tab-from-other-tools) · [Claude background sessions](https://code.claude.com/docs/en/agent-view#manage-sessions-from-the-shell) · [VS Code terminal editors](https://code.visualstudio.com/docs/terminal/basics#_terminals-in-editor-area) |
+
+If a managed Codex approval stays with the runner's App Server connection, show the pending request on the card and send the decision through that connection. If opening a Claude session requires its folder in the active workspace, use its project or worktree window for that link. Verify the requested session opens before routing review there. [App Server approvals](https://learn.chatgpt.com/docs/app-server#approvals) · [Claude VS Code session links](https://code.claude.com/docs/en/vs-code#launch-a-vs-code-tab-from-other-tools)
+
+### Project planning and file access
+
+Give each registered project one pinned **Planning Chat**, accessible from its swimlane and its Project Board. Start it in the project's folder with Codex or Claude Code, or pin an existing session for that project. Save the agent and native session ID with the project so the shortcut returns to the same conversation across windows and restarts. You can replace the pinned session and pick up from the project's `PLAN.md`. Other chats with access to the project can also contribute to that draft. Verify project-scoped launch and reopen from both board views for each agent. When needed, use the project window or show the saved session name for selection in the native picker.
+
+**New Project Plan** in the Global Board prompts you to select an existing folder or choose a parent folder and name for a new one. It registers that path, opens the existing `PLAN.md` or creates a draft from the template, and opens the project's planning chat. Selecting a registered project returns to its plan and chat. You can draft in a new folder immediately. The runner can dispatch code tasks once the repository has an integration branch and you explicitly publish the plan. [VS Code folder picker and workspace API](https://code.visualstudio.com/api/references/vscode-api)
+
+When creating a project in the master workspace, offer **Add to Master Explorer**, off by default. The master workspace can reference the project's absolute path and display it as an Explorer root. You can also use VS Code's **File > Add Folder to Workspace** in the master window later. The runner registry determines which projects appear on the board. The workspace folder list determines which files appear in the master Explorer. [VS Code multi-root workspace paths and Explorer](https://code.visualstudio.com/docs/editing/workspaces/multi-root-workspaces)
+
+| Where you click | What opens |
+| --- | --- |
+| Project name in a swimlane | Its `PLAN.md` in the editor. |
+| **Open Project Window** in a swimlane | The registered project folder in a dedicated VS Code window with its Explorer and Source Control. Run **Open Board** there when you want its Project Board. |
+| **View Changes** on a card | Files and diffs from the agent's actual Git worktree, available from the board with any recorded test evidence. |
+| **Open Worktree** on a card | The task's checkout in its own VS Code window, with its files, Source Control, and terminals rooted there. Show this action when the worktree exists. |
+| **Open Board** in the Command Palette | The Project Board in a project or worktree window, or the Global Board in the master workspace and other windows. |
+| **Open Global Board** in the Command Palette | The Global Board in the current window. |
+| **Open Master Workspace** in the Command Palette | The saved master workspace for a dedicated Global Board window. |
+
+A file opened from **View Changes** uses the worktree path for that run, so you see the changes on the task's branch from either board. [VS Code file, diff, and folder commands](https://code.visualstudio.com/api/references/commands) · [Git worktrees](https://git-scm.com/docs/git-worktree)
+
+### Agent integration and subscription usage
+
+Use each vendor's installed tool and native login flow. The runner starts work in the task's worktree, observes status, and opens the existing session for review. It records the agent, native session ID, worktree, and task revision for each run.
+
+- **Codex.** Launch the built-in App Server from the installed `codex` executable under the local ChatGPT sign-in. Use it for live events and review responses. Check the active account through `account/read`. Pin a tested Codex version for the pilot because the App Server command is experimental. [Codex authentication](https://learn.chatgpt.com/docs/auth) · [App Server authentication](https://learn.chatgpt.com/docs/app-server#auth-endpoints) · [App Server support status](https://learn.chatgpt.com/docs/mcp-server#use-the-codex-app-server)
+- **Claude Code.** Run the installed `claude` binary under your Claude subscription. Dispatch with `claude --bg`, track status and wait reasons with `claude agents --json`, and open the session with `claude attach` in a VS Code terminal. Anthropic documents that Agent View background sessions draw from your subscription quota. Verify background launch and workspace trust on the pilot's worktrees. [Claude Code Agent View](https://code.claude.com/docs/en/agent-view) · [Claude Code authentication](https://code.claude.com/docs/en/authentication)
+
+Require verified subscription authentication for automatic dispatch and keep runs queued when login needs attention or the provider reports a quota limit. Accept only the native subscription sign-ins for runner-managed work, including when an environment or profile supplies a different credential. Check the effective credentials in the worktree and background process during the pilot. [Claude Code CLI reference](https://code.claude.com/docs/en/cli-reference) · [App Server account methods](https://learn.chatgpt.com/docs/app-server#auth-endpoints)
+
+Check the accounts' paid usage settings before unattended dispatch. Claude lets you disable Usage credits. Codex can draw from existing ChatGPT usage credits after its included allowance runs out, even with automatic reload off. For included-allowance-only validation, use Claude with Usage credits disabled and verify that Codex has automatic reload off and zero spendable usage credits. [Claude usage credits](https://support.claude.com/en/articles/12429409-manage-usage-credits-for-paid-claude-plans) · [ChatGPT usage credits](https://help.openai.com/en/articles/12642688-using-credits-for-flexible-usage-in-chatgpt-personal-plans)
+
+## Installation and storage
+
+Ship one `darwin-arm64` `.vsix` for the pilot. It bundles the VS Code extension and the local runner executable. Use **Extensions: Install from VSIX** or `code --install-extension <file>.vsix`. VS Code puts the package in its normal per-user extension directory, `~/.vscode/extensions/` by default. [Install from VSIX](https://code.visualstudio.com/docs/configure/extensions/extension-marketplace#_install-from-a-vsix) · [Platform-specific extensions](https://code.visualstudio.com/api/working-with-extensions/publishing-extension#platformspecific-extensions)
+
+On first use, **Start Runner** places the bundled executable in the app's data directory and starts it as an independent user process. Opening another VS Code window reconnects to that runner. **Stop Runner** lets you shut it down explicitly. Launch at login can be an opt-in later. The pilot uses the installed Codex and Claude Code binaries and their own sign-in and session storage. Enabling optional discovery hooks is a separate setup action.
+
+The runner's data directory on macOS is `~/Library/Application Support/Agent Dashboard/`. Keep it separate from the versioned extension package so an extension update can reuse the same data. [macOS application support directory](https://developer.apple.com/library/archive/documentation/FileManagement/Conceptual/FileSystemProgrammingGuide/MacOSXDirectories/MacOSXDirectories.html)
+
+| Item | Location and ownership |
+| --- | --- |
+| Project plan | `<repo>/PLAN.md` is the editable Markdown draft for that project. |
+| Project registry, pinned planning sessions, published revisions, task state, and review records | `dashboard.sqlite` in the app data directory. The runner owns database writes. |
+| Master VS Code workspace | `Dashboard.code-workspace` in the app data directory. It stores the optional folders added to its Explorer. |
+| Global Markdown plan | `GLOBAL_PLAN.md` in the app data directory. The runner regenerates this readable view of the SQLite records, including discovered tasks. |
+| Runner files | `bin/`, `logs/`, and `worktrees/` in the app data directory. Each managed worktree belongs to its project's Git repository. |
+
+## Plan format and publishing
+
+Ship a small Markdown template and point project `AGENTS.md` guidance at it. Use one consistent structure for tasks and let the rest of the plan hold product and design notes. A drafting skill could guide planning across repositories and run the same checks. The pilot can use repository guidance and the template directly. [Codex project guidance](https://learn.chatgpt.com/docs/agent-configuration/agents-md) · [Codex skills](https://learn.chatgpt.com/docs/build-skills)
+
+Proposed task format for project plans:
+
+```markdown
+## Tasks
+
+### REPORT-01 Export reports as CSV
+
+- Depends on: none
+- Agent: codex
+
+Add a CSV export action to the report screen.
+
+#### Acceptance criteria
+
+- The CSV includes the visible columns in the same order as the report.
+- An empty report exports the headers and zero data rows.
+```
+
+The runner's validator checks that each task has a unique project-scoped ID, a description, acceptance criteria, valid prerequisite IDs, and a supported agent override if one is set. It rejects cycles and reports errors by file line and task. **Check Plan** and **Publish Plan** call the same validator. The review is where you confirm that the tasks, dependencies, and acceptance criteria make sense for the project.
+
+1. **Edit and check.** Refine `PLAN.md` in the planning chat. Saving or checking refreshes the draft preview. The preview shows which cards would be added, changed, or removed and which tasks would be eligible to start.
+2. **Publish the reviewed revision.** Click **Publish Plan** in VS Code after reviewing the preview. The action targets that project's exact saved revision. The runner rechecks it and activates the validated snapshot in a single database transaction. If the file changed since preview, refresh the preview before publishing. Publishing the same revision again returns the existing result.
+3. **Dispatch automatically.** The runner picks up eligible tasks from the published snapshot when dispatch is enabled. You can keep editing the next draft while agents work from the published version.
+
+The pilot uses the VS Code command as the explicit publish action. A later chat integration can invoke the same action through a connected tool when you explicitly ask it to publish a specific plan. Ordinary feedback such as “looks good” is part of draft review. [Connecting tools to Codex](https://learn.chatgpt.com/docs/extend/mcp)
+
+## From plan to Done
+
+1. **Publish.** Activate a reviewed revision. For the MVP, dependencies are within a project. An active run keeps the task revision it started with.
+2. **Dispatch.** The runner checks for eligible work after a publish, a prerequisite clears, or an agent frees a slot. A periodic check catches missed events. It claims each eligible task once, creates a feature branch and isolated worktree from the project's integration branch, and moves the card to **In Progress** when the run starts. [Git worktree documentation](https://git-scm.com/docs/git-worktree)
+3. **Ask or validate.** Questions, permission requests, and work ready for validation appear in **Review** with the reason visible. Open the existing Codex or Claude Code session to answer a live request or send feedback. The card returns to **In Progress** as work resumes. Final review shows the result, acceptance criteria, diff, and test evidence where available.
+4. **Accept.** For code changes, mark a task **Done** once you validate the result and the approved change is on the project's integration branch. Record the integration commit or the accepted deliverable. A dependent code task starts from a revision that contains its approved prerequisites.
+
+## Work started outside the board
+
+Discover local sessions under your account on startup and periodically. Claude Code provides a documented JSON inventory with activity and wait reasons. Codex App Server lists stored threads and reports live state for threads on its connected server. For Codex sessions using a separate server, verify which launchers can send lifecycle events through hooks. Use the session's reported state when available and display **Status unknown** with the last activity when only history is available. [Claude Code session inventory](https://code.claude.com/docs/en/agent-view#read-session-state-from-a-script) · [Codex thread status](https://learn.chatgpt.com/docs/app-server#track-thread-status-changes) · [Codex hooks](https://learn.chatgpt.com/docs/hooks)
+
+- Match a pinned planning session to its project and show its activity in the swimlane header. Include it in the active count while it is working. For worker sessions, match an explicit task ID when available or create one global plan entry for an identifiable task with evidence of current work or a pending request. Use the agent and native session ID to avoid duplicate cards. Derive an editable title from the session title or the user's request.
+- Match the working directory or worktree to a registered project. Place unmatched work in an **Unassigned** swimlane so it is still visible. Allow an imported card to be linked to an existing task during review.
+- A confirmed working session appears in **In Progress**. An observed request for input or a completed run goes to **Review**. The original client owns the session and receives replies. A turn ending, a terminal closing, or a process disappearing can prompt review of the result before **Done**.
+- Show imported cards in the global plan as soon as they are discovered. Generate `GLOBAL_PLAN.md` in local runner storage from the board's task records so it includes both published and imported work.
+
+## Failure cases and cost
+
+| Case | Expected behavior |
+| --- | --- |
+| Missing dependency, duplicate ID, or cycle | Report the affected task IDs and keep the previously published revision active. |
+| The draft changes after preview, or Publish is retried | Refresh a stale preview. Reuse the published revision on a duplicate submission. |
+| Plan changes during a run | Preserve the run's published revision. Apply valid edits to subsequent dispatches. |
+| The folder is already registered | Reopen its existing plan and swimlane. |
+| A pinned planning session is unavailable | Offer to pin a replacement for that project. |
+| VS Code reloads while adding the first workspace folder | Reconnect and continue project setup from the saved registration. |
+| A project folder is removed from the master Explorer | Update file browsing in that window. The Global Board reads the project and tasks from the runner registry. |
+| Concurrent scheduler ticks or a runner restart | Use a transactional claim per task and record the native session ID when available. Reconcile uncertain launches with the agent before retrying. |
+| The active count exceeds Max Concurrent Agents | Let active sessions continue. Hold new automatic starts until there is capacity. |
+| Agent is interrupted or stops reporting | Recover the saved session when possible. Use the latest confirmed activity and surface interrupted work in Review when it needs a decision. |
+| A prerequisite succeeds in its worktree but is still awaiting integration | Keep its successors blocked until the approved work is available on the integration branch. |
+| Permission or clarification expires while a run is disconnected | Show the current request state and continue in the saved session when possible. |
+| Subscription sign-in expires or the plan reaches its limit | Pause automatic dispatch for that agent. Show the sign-in or quota reason, and resume when the provider reports that work can continue under the subscription. |
+
+Graph validation takes `O(tasks + dependency links)` time and space per publish. A full eligibility pass has the same time bound. At this scale, use one dispatcher and avoid rescanning complete transcripts at every tick. Agent runs, worktree setup, and project tests dominate the cost. Limit automatic starts and reuse the same session and worktree for follow-ups.
+
+## Implementation phases
+
+### 1. Verify the integration
+
+- [ ] **ADE-01** Prove Codex start, activity streaming, questions and approvals, and resume by ID under ChatGPT subscription sign-in. Test opening an exact runner-owned thread in the native right pane while it is running or waiting for input. Verify the same-server terminal path and effective auth in a disposable Git repository. Test starting and reopening a project's planning chat from its own window and the master workspace.
+- [ ] **ADE-02** Prove Claude Code's native subscription flow. Dispatch a background run from a worktree, read its wait state, test the native VS Code session link and right pane, and verify `claude attach` can answer in the original live job and reconnect after a runner restart. Check effective auth inside the worker session. Test starting and reopening a project's planning chat from its own window and the master workspace.
+- [ ] **ADE-03** Test external discovery for Codex CLI, the Codex VS Code extension, and Claude Code. Verify which sessions already in flight are visible after runner startup, which expose live status, and which can be focused in their original client. Record Desktop coverage where available.
+
+### 2. Build the local runner and queue
+
+- [ ] **ADE-04** Initialize the project repository and scaffold the VS Code extension, independent runner, and app data directory. Verify that the extension reconnects to the same runner after reloading VS Code.
+- [ ] **ADE-05** Add project registration, pinned planning session records, the Markdown template, the shared validator, explicit publishing, and persistent task and run state. Depends on `ADE-04`. Verify two repositories, reuse of an existing project and its plan, draft-only edits, rejection of invalid or stale drafts, idempotent publishing, and a task blocked by a valid prerequisite.
+- [ ] **ADE-06** Create worktrees and launch agent runs through the native tools. Depends on `ADE-01`, `ADE-02`, and `ADE-05`. Verify two independent tasks run at the same time on separate branches with tracked session IDs and subscription sign-in.
+- [ ] **ADE-07** Implement event-driven dispatch, periodic reconciliation, a configurable five-slot default, subscription checks, and restart recovery. Depends on `ADE-06`. Verify one run per claim across repeated ticks and restart, an eligible successor after a Done prerequisite, and that changing the limit affects new starts. Check that recognized outside activity consumes available capacity and test the quota and sign-in holds.
+
+### 3. Build the board and review flow
+
+- [ ] **ADE-08** Build the center editor Kanban board with per-project collapse, column counts, blocked reasons, Max Concurrent Agents, and the active-agent header. Add the master workspace, Global and Project Board scopes, folder selection for New Project Plan, optional Explorer folders, and the window and board commands. Depends on `ADE-05` and `ADE-07`. Verify board scope and shared updates from the master, project, and worktree windows in a VS Code Extension Development Host.
+- [ ] **ADE-09** Add native session navigation, the compatible live fallback, a pinned Planning Chat per swimlane, worktree diffs and windows, and final validation. Depends on `ADE-07` and `ADE-08`. Verify that planning shortcuts return to the right project, worker replies reach the correct session, and files open from the task's worktree.
+
+### 4. Import outside work
+
+- [ ] **ADE-10** Connect the discovery sources, map worktrees to projects, and create or link global plan tasks. Depends on `ADE-03`, `ADE-05`, and `ADE-08`. Verify that existing work appears once, even after a restart, pinned planning activity appears in its swimlane header, and unregistered folders appear in **Unassigned**.
+- [ ] **ADE-11** Add original-session links, a history view where supported, and the global Markdown projection. Depends on `ADE-09` and `ADE-10`. Verify that clicking an imported card opens the existing session or its available history and that the global plan includes the card.
+
+### 5. Validate and package the pilot
+
+- [ ] **ADE-12** Run the full workflow below in the VS Code Extension Development Host with both agents signed in using their subscriptions. Depends on `ADE-07`, `ADE-09`, and `ADE-11`. Record effective auth, results for supported launchers, and reconnect and restart behavior.
+- [ ] **ADE-13** Package the extension and runner in one Apple silicon VSIX. Depends on `ADE-12`. Verify installation in a fresh VS Code profile, one task from publish to Done, and reuse of the same data directory and task history after a package update.
+
+## End-to-end validation
+
+1. From an empty master workspace, use **New Project Plan** for an existing repository and for a new folder under a different parent. Confirm both swimlanes appear. Add one project to the master Explorer and check that it points to the chosen location. Remove the project from the Explorer. Verify **Open Board** opens the Global Board with both swimlanes at zero or one Explorer roots. Create an initial commit in the new project's Git repo. Visit both **Planning Chat** shortcuts and verify the saved sessions and `PLAN.md` paths. Check that canceling the folder picker leaves the board as it was and selecting the same folder reuses its plan and swimlane.
+2. Save and check valid drafts for both repositories. Confirm they appear in preview while the queue stays on the prior revisions. Click **Publish Plan** for each. Two independent tasks start automatically, one on Codex and one on Claude Code, under their subscription sign-ins. An explicit successor stays in TODO with its prerequisite visible.
+3. Open each active session from its card while keeping the board visible. Verify the native right pane or side-by-side fallback and that replying to a question resumes the exact session. Check **View Changes** against a file that differs between the registered checkout and the task's worktree. Verify **Open Board** in a project window and one of its worktrees shows that project's tasks. Use **Open Global Board** from the project window and confirm it shows all projects and reflects a review made in the Project Board.
+4. Close VS Code while an agent is working. Reopen the board and verify that the run continued and the card reconnects. Restart the runner in a controlled check and verify it recovers the task and session without a duplicate launch.
+5. Validate and integrate the prerequisite. Confirm that the successor starts automatically with the accepted change in its worktree.
+6. With the runner stopped, start work manually in Codex and Claude Code. Start the runner and verify that both tasks appear once in the global plan, with an accurate project, status, and session link or history view. Repeat discovery after a restart. Check the **Unassigned** lane with a session outside the registered projects.
+7. Simulate a quota limit and an incompatible sign-in. Verify that the affected provider's tasks stay queued with the reason visible. Check the usage dashboards after the signed-in runs to confirm plan usage and whether any paid credits were used.
+8. With simulated workers, queue more than five eligible tasks. Verify that all five slots fill, recognized outside activity reduces how many new runs can launch, and changing the limit applies to subsequent starts.
+
+Develop each feature on its own branch and commit it. Test in the relevant environment and validate the flow end to end before merging to `dev` if present, then follow the repository's workflow for `main`.
+
+## Decisions for review
+
+| Decision | Proposed default |
+| --- | --- |
+| What activates a draft? | An explicit **Publish Plan** action on the reviewed revision. Automatic dispatch starts eligible tasks thereafter when enabled. |
+| Where does ongoing planning happen? | In the project's pinned **Planning Chat**, with decisions and tasks in its `PLAN.md`. |
+| Which board opens in a window? | The master workspace opens the Global Board. A registered project folder or known worktree opens its Project Board. Open Global Board is available from any window. |
+| Where can project folders live? | You choose the location for each project. Add those folders to the master Explorer as needed. |
+| How do you browse project and task files? | Use the project's VS Code window for its checkout, card-level files and diffs for a task, and dedicated worktree windows on demand. |
+| What opens when you click a card? | Focus the native session on the right whenever verified. Use the same live session through the agent's terminal for a supported fallback beside the board. |
+| How many agents may run in parallel? | **5** by default, adjustable in the extension. Confirmed outside activity counts toward the limit on new automatic starts. |
+| When is a code task Done? | After you validate the outcome and its change is available on the integration branch. |
+| Which agents are required for the MVP? | Prove Codex first, then validate Claude Code against the same session and discovery checks before calling the two-agent MVP complete. |
