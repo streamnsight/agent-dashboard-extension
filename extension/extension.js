@@ -28,6 +28,10 @@ function activate(context) {
   for (const [name, action] of Object.entries(commands)) {
     context.subscriptions.push(vscode.commands.registerCommand(`agentDashboard.${name}`, () => controller.guard(action)));
   }
+  context.subscriptions.push(vscode.window.registerTreeDataProvider('agentDashboard.launcher', {
+    getChildren: () => [],
+    getTreeItem: item => item
+  }));
   const launcher = vscode.window.createStatusBarItem('agentDashboard.boardLauncher', vscode.StatusBarAlignment.Left, 10);
   launcher.name = 'Agent Dashboard';
   launcher.text = 'Agent Dashboard';

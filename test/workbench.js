@@ -22,6 +22,13 @@ async function verifyWorkbench(runner, first, second, verifyLauncher) {
       await vscode.window.showTextDocument(await vscode.workspace.openTextDocument(firstPlan));
       await page.locator('[id="workbench.parts.statusbar"]').getByText('Agent Dashboard', { exact: true }).click();
       await until(() => vscode.window.tabGroups.activeTabGroup.activeTab?.label === 'Global Board');
+      await vscode.window.showTextDocument(await vscode.workspace.openTextDocument(firstPlan));
+      const activityBar = page.locator('[id="workbench.parts.activitybar"]');
+      await activityBar.getByRole('tab', { name: /^Agent Dashboard\b/ }).click();
+      const sidebar = page.locator('[id="workbench.parts.sidebar"]');
+      await sidebar.getByRole('button', { name: 'Open Board', exact: true }).click();
+      await until(() => vscode.window.tabGroups.activeTabGroup.activeTab?.label === 'Global Board');
+      assert.equal(vscode.window.tabGroups.activeTabGroup.viewColumn, vscode.ViewColumn.One);
     } else {
       await vscode.commands.executeCommand('agentDashboard.openBoard');
     }
