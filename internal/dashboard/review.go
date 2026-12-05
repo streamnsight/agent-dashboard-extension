@@ -1,0 +1,252 @@
+package dashboard
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+)
+
+func (e *Engine) Planning(ctx context.Context, projectID, agent, id string, replace bool) (Session, error) {
+	e.planningMu.Lock()
+	defer e.planningMu.Unlock()
+	state, err := e.store.Read(ctx)
+	if err != nil {
+		return Session{}, err
+	}
+	project := state.Projects[projectID]
+	if project == nil {
+		return Session{}, errors.New("project is unavailable")
+	}
+	if !replace && id == "" && project.PlanningSession != "" {
+		if session := state.Sessions[sessionKey(project.PlanningAgent, project.PlanningSession)]; session != nil {
+			return *session, nil
+		}
+		return Session{Agent: project.PlanningAgent, ID: project.PlanningSession, CWD: project.Path, Title: project.Name + " planning"}, nil
+	}
+	agent = firstNonempty(agent, project.DefaultAgent)
+	if !validAgent(agent) {
+		return Session{}, errors.New("choose Codex or Claude Code for planning")
+	}
+	save := func(session Session) error {
+		return e.store.Change(ctx, func(state *State) error {
+			project := state.Projects[projectID]
+			if project == nil {
+				return errors.New("project is unavailable")
+			}
+			for _, candidate := range state.Projects {
+				if candidate.ID != projectID && candidate.PlanningAgent == session.Agent && candidate.PlanningSession == session.ID {
+					return errors.New("this session is already pinned to another project")
+				}
+			}
+			key := sessionKey(session.Agent, session.ID)
+			for _, task := range state.Tasks {
+				if run := state.Runs[task.RunID]; run != nil && run.Agent == session.Agent && run.SessionID == session.ID {
+					if task.Source == "plan" {
+						return errors.New("this session is attached to a published task")
+					}
+					delete(state.Tasks, task.Key)
+				}
+			}
+			project.PlanningAgent, project.PlanningSession = session.Agent, session.ID
+			state.Sessions[key] = &session
+			return nil
+		})
+	}
+	if id != "" {
+		for _, session := range state.Sessions {
+			if session.Agent == agent && session.ID == id {
+				owner := resolveProject(ctx, state, session.CWD)
+				if owner == nil || owner.ID != projectID || !sameDirectory(project.Path, session.CWD) {
+					return Session{}, errors.New("choose a chat from the registered project folder")
+				}
+				return *session, save(*session)
+			}
+		}
+		return Session{}, errors.New("the selected local session is unavailable")
+	}
+	if agent == ClaudeAgent {
+		id, err := newID()
+		if err != nil {
+			return Session{}, err
+		}
+		session := Session{ID: id, Agent: agent, Title: project.Name + " planning", CWD: project.Path, Status: SessionUnknown, Launcher: "claude-new"}
+		return session, save(session)
+	}
+	var session Session
+	err = e.providers[agent].Start(ctx, Launch{Title: project.Name + " planning", Directory: project.Path}, func(started Session) error {
+		session = started
+		return save(session)
+	})
+	return session, err
+}
+
+func sameDirectory(path, other string) bool {
+	canonical, err := canonicalDirectory(other)
+	return err == nil && path == canonical
+}
+
+func (e *Engine) Details(ctx context.Context, key string) (SessionDetails, error) {
+	state, err := e.store.Read(ctx)
+	if err != nil {
+		return SessionDetails{}, err
+	}
+	_, run, err := runForTask(state, key)
+	if err != nil {
+		return SessionDetails{}, err
+	}
+	session, err := sessionForRun(state, run)
+	if err != nil {
+		return SessionDetails{}, err
+	}
+	if provider := e.providers[run.Agent]; provider != nil {
+		return provider.Details(ctx, session)
+	}
+	return SessionDetails{Session: session}, nil
+}
+
+func (e *Engine) Reply(ctx context.Context, key string, reply Reply) error {
+	state, err := e.store.Read(ctx)
+	if err != nil {
+		return err
+	}
+	_, run, err := runForTask(state, key)
+	if err != nil {
+		return err
+	}
+	if run.Phase == phaseDone {
+		return errors.New("this task was accepted")
+	}
+	session, err := sessionForRun(state, run)
+	if err != nil {
+		return err
+	}
+	if err := e.providers[run.Agent].Reply(ctx, session, reply); err != nil {
+		return err
+	}
+	err = e.store.Change(ctx, func(state *State) error {
+		if task := state.Tasks[key]; task != nil && task.RunID == run.ID && task.Status != Done {
+			state.Runs[run.ID].Phase, state.Runs[run.ID].Updated = phaseActive, nowMillis()
+			task.Status, task.ReviewKind, task.Reason = InProgress, "", ""
+			if current := state.Sessions[sessionKey(session.Agent, session.ID)]; current != nil {
+				current.Status = SessionActive
+			}
+		}
+		return nil
+	})
+	e.Signal()
+	return err
+}
+
+func (e *Engine) LinkImported(ctx context.Context, sourceKey, targetKey string) error {
+	return e.store.Change(ctx, func(state *State) error {
+		source, target := state.Tasks[sourceKey], state.Tasks[targetKey]
+		if source == nil || source.Source != "imported" || source.Status == Done || target == nil || !target.Published || target.Status != TODO || target.RunID != "" {
+			return errors.New("choose a queued, unclaimed plan task and an imported session")
+		}
+		if source.ProjectID != "" && source.ProjectID != target.ProjectID {
+			return errors.New("choose a task in the same project as the session")
+		}
+		if len(prerequisites(*state, target)) > 0 {
+			return errors.New("the target task has unfinished prerequisites")
+		}
+		run := state.Runs[source.RunID]
+		if run == nil {
+			return errors.New("the imported session is unavailable")
+		}
+		run.TaskKey, run.Spec, run.Revision = target.Key, target.Spec, target.Revision
+		target.RunID, target.Status, target.ReviewKind, target.Reason = run.ID, source.Status, source.ReviewKind, source.Reason
+		delete(state.Tasks, sourceKey)
+		return nil
+	})
+}
+
+func (e *Engine) RenameImported(ctx context.Context, key, title string) error {
+	title = strings.TrimSpace(title)
+	if title == "" {
+		return errors.New("enter a card title")
+	}
+	return e.store.Change(ctx, func(state *State) error {
+		if task := state.Tasks[key]; task != nil && task.Source == "imported" {
+			task.Spec.Title = bounded(title, 160)
+			return nil
+		}
+		return errors.New("edit the title of a published task in PLAN.md")
+	})
+}
+
+func (e *Engine) Worktree(ctx context.Context, key string) (Run, error) {
+	state, err := e.store.Read(ctx)
+	if err != nil {
+		return Run{}, err
+	}
+	task, run, err := runForTask(state, key)
+	if err != nil {
+		return Run{}, err
+	}
+	result := *run
+	if run.Imported && run.Base == "" {
+		if project := state.Projects[task.ProjectID]; project != nil {
+			if integration, err := integrationHead(ctx, *project); err == nil {
+				result.Base, _ = gitText(ctx, run.Worktree, "merge-base", "HEAD", integration)
+			}
+		}
+	}
+	return result, nil
+}
+
+func (e *Engine) SessionsForPlanning(ctx context.Context, projectID string) ([]Session, error) {
+	state, err := e.store.Read(ctx)
+	if err != nil {
+		return nil, err
+	}
+	project := state.Projects[projectID]
+	if project == nil {
+		return nil, errors.New("project is unavailable")
+	}
+	var results []Session
+	for _, session := range state.Sessions {
+		if session.ID != "" && !session.Managed && sameDirectory(project.Path, session.CWD) {
+			results = append(results, *session)
+		}
+	}
+	// An inactive project-scoped chat can be pinned after it appears in the native inventory.
+	for _, provider := range e.providers {
+		sessions, err := provider.Inventory(ctx, nil)
+		if err != nil {
+			continue
+		}
+		for _, session := range sessions {
+			if session.ID == "" || session.Managed || !sameDirectory(project.Path, session.CWD) ||
+				slices.ContainsFunc(results, func(item Session) bool { return item.Agent == session.Agent && item.ID == session.ID }) {
+				continue
+			}
+			results = append(results, session)
+		}
+	}
+	if err := e.store.Change(ctx, func(state *State) error {
+		for _, session := range results {
+			key := sessionKey(session.Agent, session.ID)
+			if state.Sessions[key] == nil {
+				copy := session
+				state.Sessions[key] = &copy
+			}
+		}
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	return results, nil
+}
+
+func (e *Engine) Changes(ctx context.Context, key string) ([]ChangedFile, error) {
+	run, err := e.Worktree(ctx, key)
+	if err != nil {
+		return nil, err
+	}
+	if run.Worktree == "" {
+		return nil, fmt.Errorf("no Git checkout recorded for %s", run.Spec.ID)
+	}
+	return changedFiles(ctx, run)
+}

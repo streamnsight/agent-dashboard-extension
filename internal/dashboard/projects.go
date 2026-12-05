@@ -1,0 +1,279 @@
+package dashboard
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+)
+
+type PlanChange struct {
+	Kind  string `json:"kind"`
+	ID    string `json:"id"`
+	Title string `json:"title"`
+	Ready bool   `json:"ready"`
+}
+
+type PlanPreview struct {
+	Draft
+	PublishedRevision string       `json:"publishedRevision"`
+	Changes           []PlanChange `json:"changes"`
+}
+
+func (s *Store) Register(ctx context.Context, dir, agent string) (Project, error) {
+	if !validAgent(agent) {
+		return Project{}, errors.New("choose Codex or Claude Code for this project")
+	}
+	root, err := canonicalDirectory(dir)
+	if err != nil {
+		return Project{}, err
+	}
+	if gitRoot, err := gitText(ctx, root, "rev-parse", "--show-toplevel"); err == nil {
+		if root, err = canonicalDirectory(gitRoot); err != nil {
+			return Project{}, err
+		}
+	}
+	state, err := s.Read(ctx)
+	if err != nil {
+		return Project{}, err
+	}
+	for _, run := range state.Runs {
+		if run.Worktree == root && !run.Imported {
+			if task := state.Tasks[run.TaskKey]; task != nil && state.Projects[task.ProjectID] != nil {
+				root = state.Projects[task.ProjectID].Path
+				break
+			}
+		}
+	}
+	if err := createFile(filepath.Join(root, "PLAN.md"), []byte(DraftTemplate)); err != nil {
+		return Project{}, fmt.Errorf("create plan: %w", err)
+	}
+	id := revisionOf([]byte(root))[:20]
+	branch := defaultIntegration(ctx, root)
+	var registered Project
+	err = s.Change(ctx, func(state *State) error {
+		if project := state.Projects[id]; project != nil {
+			registered = *project
+			return nil
+		}
+		registered = Project{ID: id, Name: filepath.Base(root), Path: root, DefaultAgent: agent, IntegrationBranch: branch}
+		state.Projects[id] = &registered
+		return nil
+	})
+	return registered, err
+}
+
+func (s *Store) ConfigureProject(ctx context.Context, id, agent, branch string) error {
+	if !validAgent(agent) {
+		return errors.New("choose Codex or Claude Code for this project")
+	}
+	state, err := s.Read(ctx)
+	if err != nil {
+		return err
+	}
+	project := state.Projects[id]
+	if project == nil {
+		return errors.New("project is unavailable")
+	}
+	if branch != "" {
+		if _, err := gitText(ctx, project.Path, "check-ref-format", "refs/heads/"+branch); err != nil {
+			return errors.New("enter a valid local Git branch name")
+		}
+	}
+	return s.Change(ctx, func(state *State) error {
+		state.Projects[id].DefaultAgent = agent
+		state.Projects[id].IntegrationBranch = branch
+		return nil
+	})
+}
+
+func (s *Store) Preview(ctx context.Context, projectID string) (PlanPreview, error) {
+	state, err := s.Read(ctx)
+	if err != nil {
+		return PlanPreview{}, err
+	}
+	project := state.Projects[projectID]
+	if project == nil {
+		return PlanPreview{}, errors.New("project is unavailable")
+	}
+	markdown, err := os.ReadFile(filepath.Join(project.Path, "PLAN.md"))
+	if err != nil {
+		return PlanPreview{}, err
+	}
+	preview := PlanPreview{Draft: ParsePlan(markdown), PublishedRevision: project.Revision, Changes: []PlanChange{}}
+	byID := make(map[string]TaskSpec, len(preview.Tasks))
+	for _, spec := range preview.Tasks {
+		byID[spec.ID] = spec
+	}
+	for _, spec := range preview.Tasks {
+		old := state.Tasks[projectTaskKey(projectID, spec.ID)]
+		change := PlanChange{ID: spec.ID, Title: spec.Title, Ready: len(preview.Issues) == 0}
+		if old == nil || !old.Published {
+			change.Kind = "Add"
+		} else if !old.Spec.equal(spec) {
+			change.Kind = "Change"
+		} else {
+			continue
+		}
+		for _, dependency := range spec.Dependencies {
+			previous := state.Tasks[projectTaskKey(projectID, dependency)]
+			if previous == nil || previous.Status != Done || !previous.Spec.equal(byID[dependency]) {
+				change.Ready = false
+			}
+		}
+		if old != nil && (old.Status == InProgress || old.Status == Review) {
+			change.Ready = false
+		}
+		preview.Changes = append(preview.Changes, change)
+	}
+	for _, task := range visibleTasks(state, projectID) {
+		if _, ok := byID[task.Spec.ID]; task.Source == "plan" && task.Published && !ok {
+			preview.Changes = append(preview.Changes, PlanChange{Kind: "Remove", ID: task.Spec.ID, Title: task.Spec.Title})
+		}
+	}
+	return preview, nil
+}
+
+func (s *Store) Publish(ctx context.Context, projectID, expected string) (string, error) {
+	var published string
+	err := s.change(ctx, func(state *State, tx *sql.Tx) error {
+		project := state.Projects[projectID]
+		if project == nil {
+			return errors.New("project is unavailable")
+		}
+		markdown, err := os.ReadFile(filepath.Join(project.Path, "PLAN.md"))
+		if err != nil {
+			return err
+		}
+		draft := ParsePlan(markdown)
+		if draft.Revision != expected {
+			return errors.New("the saved plan changed since preview; check the plan again")
+		}
+		if len(draft.Issues) != 0 {
+			return fmt.Errorf("line %d: %s", draft.Issues[0].Line, draft.Issues[0].Reason)
+		}
+		published = draft.Revision
+		if project.Revision == published {
+			return nil
+		}
+		project.Revision = published
+		if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO published_revisions
+			(project_id, revision, markdown, published_at) VALUES (?, ?, ?, ?)`, projectID, published, markdown, nowMillis()); err != nil {
+			return err
+		}
+		seen := make(map[string]bool, len(draft.Tasks))
+		for _, spec := range draft.Tasks {
+			key := projectTaskKey(projectID, spec.ID)
+			seen[key] = true
+			task := state.Tasks[key]
+			if task == nil {
+				task = &Task{Key: key, ProjectID: projectID, Source: "plan", Status: TODO, Created: nowMillis()}
+				state.Tasks[key] = task
+			} else if task.Status == Done && !task.Spec.equal(spec) {
+				resetTask(task)
+			}
+			task.Published = true
+			task.Spec, task.Revision = spec, published
+		}
+		for _, task := range state.Tasks {
+			if task.ProjectID == projectID && task.Source == "plan" && !seen[task.Key] {
+				task.Published = false
+			}
+		}
+		return nil
+	})
+	return published, err
+}
+
+func resetTask(task *Task) {
+	task.Status = TODO
+	task.RunID, task.Reason, task.ReviewKind = "", "", ""
+	task.Integration, task.Deliverable = "", ""
+	task.RetryAt = 0
+}
+
+func resolveProject(ctx context.Context, state State, directory string) *Project {
+	dir, err := canonicalDirectory(directory)
+	if err != nil {
+		return nil
+	}
+	for _, run := range state.Runs {
+		if run.Worktree == dir || (!run.Imported && inside(run.Worktree, dir)) {
+			if task := state.Tasks[run.TaskKey]; task != nil && state.Projects[task.ProjectID] != nil {
+				return state.Projects[task.ProjectID]
+			}
+		}
+	}
+	var closest *Project
+	for _, project := range state.Projects {
+		if inside(project.Path, dir) && (closest == nil || len(project.Path) > len(closest.Path)) {
+			closest = project
+		}
+	}
+	if closest != nil || len(state.Projects) == 0 {
+		return closest
+	}
+	common, err := gitText(ctx, dir, "rev-parse", "--path-format=absolute", "--git-common-dir")
+	if err != nil {
+		return nil
+	}
+	for _, project := range state.Projects {
+		projectCommon, err := gitText(ctx, project.Path, "rev-parse", "--path-format=absolute", "--git-common-dir")
+		if err == nil && common == projectCommon {
+			return project
+		}
+	}
+	return nil
+}
+
+func prerequisites(state State, task *Task) []string {
+	var blocked []string
+	for _, id := range task.Spec.Dependencies {
+		if dependency := state.Tasks[projectTaskKey(task.ProjectID, id)]; dependency == nil || dependency.Status != Done {
+			blocked = append(blocked, id)
+		}
+	}
+	slices.Sort(blocked)
+	return blocked
+}
+
+func chosenAgent(project *Project, task *Task) string {
+	if task.Spec.Agent != "" {
+		return task.Spec.Agent
+	}
+	return project.DefaultAgent
+}
+
+func canonicalDirectory(path string) (string, error) {
+	if strings.TrimSpace(path) == "" {
+		return "", errors.New("choose a project folder")
+	}
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return "", err
+	}
+	clean, err := filepath.EvalSymlinks(abs)
+	if err != nil {
+		return "", err
+	}
+	info, err := os.Stat(clean)
+	if err != nil {
+		return "", err
+	}
+	if !info.IsDir() {
+		return "", errors.New("choose a directory")
+	}
+	return clean, nil
+}
+
+func inside(root, target string) bool {
+	if root == "" || target == "" {
+		return false
+	}
+	rel, err := filepath.Rel(root, target)
+	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}

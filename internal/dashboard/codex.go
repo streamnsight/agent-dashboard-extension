@@ -1,0 +1,500 @@
+package dashboard
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+)
+
+type codexRequest struct {
+	Request
+	method string
+	id     json.RawMessage
+	data   json.RawMessage
+	client *rpcSocket
+}
+
+type codexEvents struct {
+	requests map[string]codexRequest
+	items    map[string]Activity
+	order    []string
+	status   string
+	reason   string
+}
+
+type Codex struct {
+	binary    string
+	socket    string
+	dataDir   string
+	signal    func()
+	connectMu sync.Mutex
+	client    *rpcSocket
+	version   string
+	quotaMu   sync.Mutex
+	quotaAt   time.Time
+	quota     ProviderHealth
+	eventsMu  sync.Mutex
+	events    map[string]*codexEvents
+}
+
+func newCodex(config ProviderConfig) *Codex {
+	return &Codex{binary: defaultExecutable(CodexAgent, config.Codex), socket: filepath.Join(config.SocketDir, "codex.sock"),
+		dataDir: config.DataDir, signal: config.Signal, events: make(map[string]*codexEvents)}
+}
+
+func codexEnvironment() []string {
+	return sanitizedEnv("OPENAI_API_KEY", "CODEX_API_KEY", "OPENAI_BASE_URL", "OPENAI_ORG_ID", "OPENAI_PROJECT",
+		"AZURE_OPENAI_API_KEY", "AZURE_OPENAI_ENDPOINT", "CODEX_THREAD_ID")
+}
+
+func (c *Codex) connected(ctx context.Context) (*rpcSocket, error) {
+	c.connectMu.Lock()
+	defer c.connectMu.Unlock()
+	if c.client != nil && !c.client.closed() {
+		return c.client, nil
+	}
+	if c.version == "" {
+		output, err := command(ctx, 5*time.Second, c.binary, "", codexEnvironment(), "--version")
+		if err != nil {
+			return nil, errors.New("install Codex or set the Codex executable path in Settings")
+		}
+		c.version = strings.TrimSpace(string(output))
+	}
+	client, err := dialRPC(ctx, c.socket, c.event)
+	if err != nil {
+		if probe, probeErr := net.DialTimeout("unix", c.socket, 500*time.Millisecond); probeErr == nil {
+			_ = probe.Close()
+			return nil, fmt.Errorf("connect to the Codex App Server: %w", err)
+		}
+		if info, statErr := os.Lstat(c.socket); statErr == nil && info.Mode()&os.ModeSocket == 0 {
+			return nil, errors.New("Codex socket path is occupied")
+		}
+		if err := os.Remove(c.socket); err != nil && !os.IsNotExist(err) {
+			return nil, err
+		}
+		if err := c.startServer(); err != nil {
+			return nil, err
+		}
+		deadline := time.Now().Add(6 * time.Second)
+		for time.Now().Before(deadline) && ctx.Err() == nil {
+			if client, err = dialRPC(ctx, c.socket, c.event); err == nil {
+				break
+			}
+			select {
+			case <-ctx.Done():
+			case <-time.After(125 * time.Millisecond):
+			}
+		}
+		if err != nil {
+			return nil, errors.New("Codex App Server could not start; see logs/codex.log in Agent Dashboard's data folder")
+		}
+	}
+	initialize := map[string]any{"clientInfo": map[string]string{"name": "agent_dashboard", "title": "Agent Dashboard", "version": Version},
+		"capabilities": map[string]bool{"experimentalApi": true}}
+	if err := client.call(ctx, "initialize", initialize, nil); err != nil {
+		_ = client.conn.Close()
+		return nil, err
+	}
+	if err := client.send(map[string]string{"method": "initialized"}); err != nil {
+		_ = client.conn.Close()
+		return nil, err
+	}
+	c.client = client
+	return client, nil
+}
+
+func (c *Codex) startServer() error {
+	logDir := filepath.Join(c.dataDir, "logs")
+	if err := os.MkdirAll(logDir, 0o700); err != nil {
+		return err
+	}
+	log, err := os.OpenFile(filepath.Join(logDir, "codex.log"), os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o600)
+	if err != nil {
+		return err
+	}
+	defer log.Close()
+	cmd := exec.Command(c.binary, "app-server", "--listen", "unix://"+c.socket, "-c", `model_provider="openai"`)
+	cmd.Dir = c.dataDir
+	cmd.Env = codexEnvironment()
+	cmd.Stdout, cmd.Stderr = log, log
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("start Codex App Server: %w", err)
+	}
+	go func() { _ = cmd.Wait() }()
+	return nil
+}
+
+func (c *Codex) Check(ctx context.Context, _ string) ProviderHealth {
+	client, err := c.connected(ctx)
+	if err != nil {
+		return ProviderHealth{Reason: err.Error()}
+	}
+	health := ProviderHealth{Version: c.version}
+	var account struct {
+		Account *struct {
+			Type string `json:"type"`
+		} `json:"account"`
+	}
+	if err := client.call(ctx, "account/read", map[string]bool{"refreshToken": false}, &account); err != nil || account.Account == nil || account.Account.Type != "chatgpt" {
+		health.Reason = "Sign in to Codex with ChatGPT to use subscription dispatch"
+		return health
+	}
+	c.quotaMu.Lock()
+	if time.Since(c.quotaAt) < 25*time.Second {
+		cached := c.quota
+		c.quotaMu.Unlock()
+		return cached
+	}
+	c.quotaMu.Unlock()
+	var result codexQuota
+	if err := client.call(ctx, "account/rateLimits/read", nil, &result); err != nil {
+		health.Reason = "Included Codex usage could not be verified"
+	} else {
+		health.Reason = result.holdReason()
+		health.Ready = health.Reason == ""
+	}
+	c.quotaMu.Lock()
+	c.quotaAt, c.quota = time.Now(), health
+	c.quotaMu.Unlock()
+	return health
+}
+
+type codexLimit struct {
+	UsedPercent float64 `json:"usedPercent"`
+}
+
+type codexQuota struct {
+	Allowed *bool `json:"ordinaryUsageAllowed"`
+	Limit   *struct {
+		Primary             *codexLimit `json:"primary"`
+		Secondary           *codexLimit `json:"secondary"`
+		SpendControlReached bool        `json:"spendControlReached"`
+		Credits             *struct {
+			HasCredits bool `json:"hasCredits"`
+			Unlimited  bool `json:"unlimited"`
+		} `json:"credits"`
+	} `json:"rateLimits"`
+}
+
+func (q codexQuota) holdReason() string {
+	if q.Limit == nil {
+		return "Included Codex usage could not be verified"
+	}
+	if credit := q.Limit.Credits; credit != nil && (credit.HasCredits || credit.Unlimited) {
+		return "Codex has spendable usage credits; dispatch requires included usage only"
+	}
+	if (q.Allowed != nil && !*q.Allowed) || q.Limit.SpendControlReached ||
+		(q.Limit.Primary != nil && q.Limit.Primary.UsedPercent >= 100) || (q.Limit.Secondary != nil && q.Limit.Secondary.UsedPercent >= 100) {
+		return "Codex subscription usage limit reached"
+	}
+	if q.Allowed == nil && q.Limit.Primary == nil && q.Limit.Secondary == nil {
+		return "Included Codex usage could not be verified"
+	}
+	return ""
+}
+
+type codexThread struct {
+	ID        string          `json:"id"`
+	Name      string          `json:"name"`
+	Preview   string          `json:"preview"`
+	CWD       string          `json:"cwd"`
+	Source    json.RawMessage `json:"source"`
+	CreatedAt int64           `json:"createdAt"`
+	UpdatedAt int64           `json:"updatedAt"`
+	Status    struct {
+		Type  string   `json:"type"`
+		Flags []string `json:"activeFlags"`
+	} `json:"status"`
+	Turns []codexTurn `json:"turns"`
+}
+
+type codexTurn struct {
+	Status string            `json:"status"`
+	Items  []json.RawMessage `json:"items"`
+	Error  *struct {
+		Message string `json:"message"`
+	} `json:"error"`
+}
+
+func (c *Codex) threadSession(thread codexThread, known Session) Session {
+	result := known
+	result.Agent, result.ID, result.CWD = CodexAgent, thread.ID, firstNonempty(thread.CWD, known.CWD)
+	result.Title = bounded(firstNonempty(thread.Name, thread.Preview, known.Title), 220)
+	result.Updated = max(known.Updated, thread.UpdatedAt*1000, thread.CreatedAt*1000)
+	if !result.Owned {
+		var source string
+		_ = json.Unmarshal(thread.Source, &source)
+		if source == "vscode" {
+			result.Launcher = "codex-vscode"
+		} else if source == "cli" || source == "exec" {
+			result.Launcher = "codex-cli"
+		}
+	}
+	result.Status = SessionUnknown
+	switch thread.Status.Type {
+	case "active":
+		result.Status = SessionActive
+		for _, flag := range thread.Status.Flags {
+			if flag == "waitingOnApproval" || flag == "waitingOnUserInput" {
+				result.Status = SessionWaiting
+				result.Reason = "Waiting for Codex input"
+			}
+		}
+	case "idle":
+		result.Status = SessionIdle
+	case "systemError":
+		result.Status = SessionFailed
+		result.Reason = "Codex reported a session error"
+	}
+	c.eventsMu.Lock()
+	if event := c.events[result.ID]; event != nil {
+		for id, request := range event.requests {
+			if request.client.closed() {
+				delete(event.requests, id)
+				if len(event.requests) == 0 && event.status == SessionWaiting {
+					event.status, event.reason = "", ""
+				}
+			}
+		}
+		if event.status != "" && (result.Status != SessionActive || event.status == SessionWaiting) {
+			result.Status, result.Reason = event.status, event.reason
+		}
+		for _, request := range event.requests {
+			if !request.client.closed() {
+				result.Status, result.Reason = SessionWaiting, firstNonempty(request.Text, "Waiting for Codex input")
+				break
+			}
+		}
+	}
+	c.eventsMu.Unlock()
+	if result.Status != SessionActive && len(thread.Turns) > 0 {
+		last := thread.Turns[len(thread.Turns)-1]
+		if result.Status == SessionIdle || result.Status == SessionUnknown {
+			switch last.Status {
+			case "completed":
+				result.Status = SessionDone
+			case "failed", "interrupted":
+				result.Status = SessionFailed
+				if last.Error != nil {
+					result.Reason = bounded(last.Error.Message, 650)
+				}
+			}
+		}
+		if result.Status == SessionDone {
+			for _, raw := range last.Items {
+				activity, _ := codexItem(raw)
+				if activity.Kind == "assistant" && strings.Contains(activity.Text, "[[dashboard:needs-input]]") {
+					result.Status, result.Reason = SessionWaiting, bounded(strings.TrimSpace(strings.ReplaceAll(activity.Text, "[[dashboard:needs-input]]", "")), 650)
+				}
+			}
+		}
+	}
+	return result
+}
+
+func (c *Codex) Inventory(ctx context.Context, tracked []Session) ([]Session, error) {
+	client, err := c.connected(ctx)
+	if err != nil {
+		return nil, err
+	}
+	known := make(map[string]Session, len(tracked))
+	for _, session := range tracked {
+		known[session.ID] = session
+	}
+	var list struct {
+		Data []codexThread `json:"data"`
+	}
+	if err := client.call(ctx, "thread/list", map[string]any{"limit": 100, "archived": false, "currentAccountOnly": true}, &list); err != nil {
+		return nil, err
+	}
+	seen := make(map[string]bool, len(list.Data))
+	var result []Session
+	for _, thread := range list.Data {
+		if thread.ID != "" {
+			seen[thread.ID] = true
+			result = append(result, c.threadSession(thread, known[thread.ID]))
+		}
+	}
+	for _, session := range tracked {
+		if !session.Owned || seen[session.ID] {
+			continue
+		}
+		if details, err := c.readThread(ctx, client, session, false); err == nil {
+			result = append(result, details.Session)
+		}
+	}
+	return result, nil
+}
+
+func (c *Codex) Start(ctx context.Context, launch Launch, bind func(Session) error) error {
+	if launch.Prompt != "" {
+		if health := c.Check(ctx, launch.Directory); !health.Ready {
+			return &HoldError{Kind: "subscription", Reason: health.Reason}
+		}
+	}
+	client, err := c.connected(ctx)
+	if err != nil {
+		return err
+	}
+	var started struct {
+		Thread codexThread `json:"thread"`
+	}
+	if err := client.call(ctx, "thread/start", map[string]any{"cwd": launch.Directory, "modelProvider": "openai",
+		"approvalPolicy": "on-request", "sandbox": "workspace-write", "ephemeral": false}, &started); err != nil {
+		return err
+	}
+	if started.Thread.ID == "" {
+		return errors.New("Codex App Server returned no thread ID")
+	}
+	session := Session{ID: started.Thread.ID, Agent: CodexAgent, Title: launch.Title, CWD: launch.Directory,
+		Status: SessionUnknown, Launcher: "codex-app-server", Managed: launch.Prompt != "", Owned: true, Updated: nowMillis()}
+	if err := bind(session); err != nil {
+		return err
+	}
+	if launch.Title != "" {
+		_ = client.call(ctx, "thread/name/set", map[string]string{"threadId": session.ID, "name": launch.Title}, nil)
+	}
+	if launch.Prompt == "" {
+		return nil
+	}
+	if err := c.startTurn(ctx, client, session, launch.Prompt); err != nil {
+		if quotaMessage(err.Error()) {
+			return &HoldError{Kind: "quota", Reason: "Codex subscription usage limit reached"}
+		}
+		return err
+	}
+	session.Status = SessionActive
+	return bind(session)
+}
+
+func (c *Codex) startTurn(ctx context.Context, client *rpcSocket, session Session, text string) error {
+	params := map[string]any{"threadId": session.ID, "cwd": session.CWD, "input": []map[string]any{
+		{"type": "text", "text": text, "textElements": []any{}},
+	}}
+	return client.call(ctx, "turn/start", params, nil)
+}
+
+func (c *Codex) readThread(ctx context.Context, client *rpcSocket, session Session, turns bool) (SessionDetails, error) {
+	var read struct {
+		Thread codexThread `json:"thread"`
+	}
+	if err := client.call(ctx, "thread/read", map[string]any{"threadId": session.ID, "includeTurns": turns}, &read); err != nil {
+		return SessionDetails{}, err
+	}
+	result := SessionDetails{Session: c.threadSession(read.Thread, session)}
+	for _, turn := range read.Thread.Turns[max(0, len(read.Thread.Turns)-5):] {
+		for _, raw := range turn.Items[max(0, len(turn.Items)-80):] {
+			if activity, _ := codexItem(raw); activity.Text != "" {
+				result.Activity = append(result.Activity, activity)
+			}
+		}
+	}
+	return result, nil
+}
+
+func (c *Codex) Details(ctx context.Context, session Session) (SessionDetails, error) {
+	client, err := c.connected(ctx)
+	if err != nil {
+		return SessionDetails{Session: session}, nil
+	}
+	result, err := c.readThread(ctx, client, session, true)
+	if err != nil {
+		result = SessionDetails{Session: session}
+	}
+	c.eventsMu.Lock()
+	if events := c.events[session.ID]; events != nil {
+		if len(result.Activity) == 0 || result.Session.Status == SessionActive || result.Session.Status == SessionWaiting {
+			for _, key := range events.order {
+				if entry := events.items[key]; entry.Text != "" && !slices.Contains(result.Activity, entry) {
+					result.Activity = append(result.Activity, entry)
+				}
+			}
+		}
+		for _, request := range events.requests {
+			if !request.client.closed() {
+				result.Requests = append(result.Requests, request.Request)
+			}
+		}
+	}
+	c.eventsMu.Unlock()
+	result.Activity = result.Activity[max(0, len(result.Activity)-80):]
+	result.Tests = testEvidence(result.Activity)
+	return result, nil
+}
+
+func (c *Codex) Reply(ctx context.Context, session Session, reply Reply) error {
+	if reply.RequestID != "" {
+		c.eventsMu.Lock()
+		var request codexRequest
+		if events := c.events[session.ID]; events != nil {
+			request = events.requests[reply.RequestID]
+		}
+		c.eventsMu.Unlock()
+		if request.client == nil || request.client.closed() {
+			return errors.New("the Codex request is no longer pending")
+		}
+		var result any
+		switch request.Type {
+		case "approval":
+			if !slices.Contains([]string{"accept", "decline", "cancel"}, reply.Decision) {
+				return errors.New("choose an approval decision")
+			}
+			if request.method == "item/permissions/requestApproval" {
+				permissions := json.RawMessage(`{}`)
+				if reply.Decision == "accept" && len(request.data) != 0 {
+					permissions = request.data
+				}
+				result = map[string]any{"permissions": permissions, "scope": "turn"}
+			} else {
+				result = map[string]any{"decision": reply.Decision}
+			}
+		case "question":
+			answers := make(map[string]map[string][]string)
+			for _, question := range request.Questions {
+				if len(reply.Answers[question.ID]) == 0 {
+					return errors.New("answer every question")
+				}
+				answers[question.ID] = map[string][]string{"answers": reply.Answers[question.ID]}
+			}
+			result = map[string]any{"answers": answers}
+		default:
+			return errors.New("address this request in the native Codex session")
+		}
+		if err := request.client.send(map[string]any{"id": request.id, "result": result}); err != nil {
+			return err
+		}
+		c.eventsMu.Lock()
+		delete(c.events[session.ID].requests, reply.RequestID)
+		c.eventsMu.Unlock()
+		return nil
+	}
+	if !session.Owned {
+		return errors.New("reply in the original Codex session")
+	}
+	if strings.TrimSpace(reply.Text) == "" {
+		return errors.New("enter a follow-up message")
+	}
+	if health := c.Check(ctx, session.CWD); !health.Ready {
+		return errors.New(health.Reason)
+	}
+	client, err := c.connected(ctx)
+	if err != nil {
+		return err
+	}
+	if err := client.call(ctx, "thread/resume", map[string]any{"threadId": session.ID, "modelProvider": "openai",
+		"cwd": session.CWD, "approvalPolicy": "on-request", "sandbox": "workspace-write"}, nil); err != nil {
+		return err
+	}
+	return c.startTurn(ctx, client, session, reply.Text)
+}

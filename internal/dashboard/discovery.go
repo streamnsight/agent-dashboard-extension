@@ -1,0 +1,328 @@
+package dashboard
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+)
+
+const discoveryWindow = 10 * time.Minute
+
+func (e *Engine) applySnapshot(ctx context.Context, snapshot providerSnapshot) error {
+	state, err := e.store.Read(ctx)
+	if err != nil {
+		return err
+	}
+	projectIDs := map[string]string{}
+	for _, session := range snapshot.sessions {
+		if session.CWD == "" || (!isCurrent(session) && state.Sessions[sessionKey(session.Agent, session.ID)] == nil) {
+			continue
+		}
+		if _, known := projectIDs[session.CWD]; !known {
+			projectIDs[session.CWD] = ""
+			if project := resolveProject(ctx, state, session.CWD); project != nil {
+				projectIDs[session.CWD] = project.ID
+			}
+		}
+	}
+	return e.store.Change(ctx, func(state *State) error {
+		if snapshot.health.Reason != "" || snapshot.health.Ready || snapshot.health.Version != "" {
+			if state.Providers[snapshot.agent].HoldUntil < nowMillis() {
+				state.Providers[snapshot.agent] = snapshot.health
+			}
+		}
+		seen := map[string]bool{}
+		for _, session := range snapshot.sessions {
+			key := sessionKey(session.Agent, session.ID)
+			seen[key] = true
+			if previous := state.Sessions[key]; previous != nil {
+				session.Title = firstNonempty(session.Title, previous.Title)
+				session.CWD = firstNonempty(session.CWD, previous.CWD)
+				session.Token = firstNonempty(session.Token, previous.Token)
+				session.Launcher = firstNonempty(session.Launcher, previous.Launcher)
+				session.Managed, session.Owned = session.Managed || previous.Managed, session.Owned || previous.Owned
+				if previous.FromHook && !session.FromHook && session.Status == SessionUnknown && fresh(previous.Updated) {
+					session.FromHook, session.Status, session.Reason, session.Updated = true, previous.Status, previous.Reason, previous.Updated
+				}
+				if session.FromHook && previous.FromHook && session.Updated < previous.Updated {
+					continue
+				}
+			}
+			if err := recordObservation(state, session, projectIDs[session.CWD]); err != nil {
+				return err
+			}
+		}
+		if snapshot.err == nil {
+			for _, task := range state.Tasks {
+				run := state.Runs[task.RunID]
+				if run == nil || run.Agent != snapshot.agent || run.Phase == phaseDone || seen[sessionKey(run.Agent, run.SessionID)] {
+					continue
+				}
+				if session := state.Sessions[sessionKey(run.Agent, run.SessionID)]; session != nil && session.FromHook && fresh(session.Updated) {
+					continue
+				}
+				if nowMillis()-run.Updated < 45000 {
+					continue
+				}
+				switch run.Phase {
+				case phasePreparing, phaseStarting:
+					if !run.StartRequested {
+						run.Phase, task.Status, task.Reason = phaseSetup, TODO, ""
+						continue
+					}
+					fallthrough
+				case phaseActive, phaseWaiting:
+					run.Phase, run.Updated = phaseUncertain, nowMillis()
+					task.Status, task.ReviewKind, task.Reason = Review, "interrupted", "Session status is unknown. Open the recorded session to inspect it."
+					if session := state.Sessions[sessionKey(run.Agent, run.SessionID)]; session != nil {
+						session.Status = SessionUnknown
+					}
+				}
+			}
+			for key, session := range state.Sessions {
+				if session.Agent == snapshot.agent && !seen[key] && session.FromHook && !fresh(session.Updated) && (session.Status == SessionActive || session.Status == SessionWaiting) {
+					session.Status = SessionUnknown
+				}
+			}
+		}
+		return nil
+	})
+}
+
+func fresh(updated int64) bool {
+	return updated > 0 && nowMillis()-updated < discoveryWindow.Milliseconds()
+}
+
+func isCurrent(session Session) bool {
+	return session.Status == SessionActive || session.Status == SessionWaiting ||
+		(session.Status == SessionUnknown && fresh(session.Updated))
+}
+
+func recordObservation(state *State, session Session, projectID string) error {
+	key := sessionKey(session.Agent, session.ID)
+	if session.ID == "" {
+		return nil
+	}
+	for _, project := range state.Projects {
+		if project.PlanningAgent == session.Agent && project.PlanningSession == session.ID {
+			state.Sessions[key] = &session
+			return nil
+		}
+	}
+	for _, task := range state.Tasks {
+		run := state.Runs[task.RunID]
+		if run == nil || run.Agent != session.Agent {
+			continue
+		}
+		matchedByID := run.SessionID == session.ID || (run.SessionID != "" && run.Agent == ClaudeAgent && run.SessionID == session.Token)
+		matchedByCheckout := run.SessionID == "" && !run.Imported && run.Worktree != "" && session.CWD == run.Worktree && run.Phase == phaseStarting
+		if !matchedByID && !matchedByCheckout {
+			continue
+		}
+		session.Managed = !run.Imported
+		session.Owned = !run.Imported && session.Agent == CodexAgent
+		if run.SessionID != session.ID {
+			delete(state.Sessions, sessionKey(run.Agent, run.SessionID))
+			run.SessionID = session.ID
+		}
+		state.Sessions[key] = &session
+		updateRunFromSession(state, task, run, session)
+		return nil
+	}
+	if (state.Sessions[key] != nil && state.Sessions[key].Owned) || session.Managed || !isCurrent(session) || strings.TrimSpace(session.Title) == "" {
+		if state.Sessions[key] != nil {
+			state.Sessions[key] = &session
+		}
+		return nil
+	}
+	var task *Task
+	if projectID != "" && session.TaskID != "" {
+		candidate := state.Tasks[projectTaskKey(projectID, session.TaskID)]
+		if candidate != nil && candidate.Status == TODO && candidate.RunID == "" && candidate.Published && len(prerequisites(*state, candidate)) == 0 {
+			task = candidate
+		}
+	}
+	if task == nil {
+		id := "LOCAL-" + strings.ToUpper(revisionOf([]byte(key))[:8])
+		task = &Task{Key: "external:" + key, ProjectID: projectID, Source: "imported", Created: nowMillis(),
+			Spec: TaskSpec{ID: id, Title: bounded(session.Title, 160), Description: "Discovered in " + agentLabel(session.Agent)}}
+		state.Tasks[task.Key] = task
+	}
+	id, err := newID()
+	if err != nil {
+		return err
+	}
+	run := &Run{ID: id, TaskKey: task.Key, SessionID: session.ID, Worktree: session.CWD, Agent: session.Agent,
+		Spec: task.Spec, Imported: true, Created: nowMillis(), Updated: nowMillis()}
+	state.Runs[id], state.Sessions[key], task.RunID = run, &session, id
+	updateRunFromSession(state, task, run, session)
+	return nil
+}
+
+func updateRunFromSession(state *State, task *Task, run *Run, session Session) {
+	if run.Phase == phaseDone && (!run.Imported || session.Status != SessionActive) {
+		return
+	}
+	phase, status, kind, reason := run.Phase, task.Status, task.ReviewKind, task.Reason
+	switch session.Status {
+	case SessionActive:
+		phase, status, kind, reason = phaseActive, InProgress, "", ""
+	case SessionWaiting:
+		phase, status, kind, reason = phaseWaiting, Review, "input", firstNonempty(session.Reason, "Waiting for human input")
+	case SessionDone, SessionIdle:
+		if run.Phase == phasePreparing || run.Phase == phaseSetup {
+			return
+		}
+		if run.Phase == phaseStarting {
+			if nowMillis()-run.Updated < 45000 {
+				return
+			}
+			phase, status, kind, reason = phaseUncertain, Review, "interrupted", "The launch could not be confirmed. Open the recorded session."
+		} else {
+			phase, status, kind, reason = phaseReview, Review, "final", "Ready for validation"
+		}
+	case SessionFailed:
+		if run.Phase == phasePreparing || (run.Phase == phaseStarting && nowMillis()-run.Updated < 5000) {
+			return
+		}
+		if quotaMessage(session.Reason) {
+			reason = agentLabel(run.Agent) + " reported a subscription usage limit"
+			if run.Phase != phaseSetup && run.Phase != phaseUncertain {
+				state.Providers[run.Agent] = ProviderHealth{Reason: reason, HoldUntil: nowMillis() + 45000}
+			}
+			if session.Agent == CodexAgent && !run.Imported {
+				phase, status, kind = phaseSetup, TODO, ""
+				break
+			}
+		}
+		phase, status, kind, reason = phaseUncertain, Review, "interrupted", firstNonempty(session.Reason, "Session stopped before validation")
+	case SessionUnknown:
+		if run.Phase == "" || ((run.Phase == phaseActive || run.Phase == phaseStarting || run.Phase == phaseWaiting) && nowMillis()-run.Updated >= 45000) {
+			phase, status, kind, reason = phaseUncertain, Review, "interrupted", "Status unknown. Open the available session history to review it."
+		}
+	}
+	if run.Phase != phase || task.Status != status || task.ReviewKind != kind || task.Reason != reason {
+		run.Updated, run.Phase = nowMillis(), phase
+		task.Status, task.ReviewKind, task.Reason = status, kind, reason
+	}
+}
+
+func agentLabel(agent string) string {
+	if agent == ClaudeAgent {
+		return "Claude Code"
+	}
+	return "Codex"
+}
+
+type HookEvent struct {
+	Event     string `json:"hook_event_name"`
+	SessionID string `json:"session_id"`
+	CWD       string `json:"cwd"`
+	Prompt    string `json:"prompt"`
+	TaskID    string `json:"task_id"`
+	Timestamp int64  `json:"dashboard_timestamp"`
+}
+
+func SaveHook(dataDir string, input []byte) error {
+	var event HookEvent
+	if err := json.Unmarshal(input, &event); err != nil {
+		return err
+	}
+	if event.SessionID == "" || !validHook(event.Event) {
+		return nil
+	}
+	event.Prompt = bounded(event.Prompt, 300)
+	event.Timestamp = nowMillis()
+	inbox := filepath.Join(dataDir, "hooks", "inbox")
+	if err := os.MkdirAll(inbox, 0o700); err != nil {
+		return err
+	}
+	id, err := newID()
+	if err != nil {
+		return err
+	}
+	payload, err := json.Marshal(event)
+	if err != nil {
+		return err
+	}
+	return replaceFile(filepath.Join(inbox, fmt.Sprintf("%013d-%s.json", event.Timestamp, id)), payload)
+}
+
+func validHook(event string) bool {
+	switch event {
+	case "SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "PermissionRequest", "Stop", "SessionEnd":
+		return true
+	default:
+		return false
+	}
+}
+
+func (e *Engine) readHooks(ctx context.Context) {
+	root := filepath.Join(e.store.dataDir, "hooks", "inbox")
+	files, err := os.ReadDir(root)
+	if err != nil {
+		return
+	}
+	for _, file := range files {
+		if file.IsDir() || !strings.HasSuffix(file.Name(), ".json") {
+			continue
+		}
+		path := filepath.Join(root, file.Name())
+		bytes, err := os.ReadFile(path)
+		if err != nil {
+			continue
+		}
+		var hook HookEvent
+		if err := json.Unmarshal(bytes, &hook); err != nil || hook.SessionID == "" {
+			_ = os.Remove(path)
+			continue
+		}
+		state, err := e.store.Read(ctx)
+		if err != nil {
+			return
+		}
+		var session Session
+		if observed := state.Sessions[sessionKey(CodexAgent, hook.SessionID)]; observed != nil {
+			session = *observed
+		}
+		if session.Owned || (session.FromHook && session.Updated > hook.Timestamp) {
+			_ = os.Remove(path)
+			continue
+		}
+		session.ID, session.Agent, session.CWD = hook.SessionID, CodexAgent, firstNonempty(hook.CWD, session.CWD)
+		session.Updated, session.Title, session.FromHook = hook.Timestamp, firstNonempty(session.Title, hook.Prompt), true
+		session.TaskID, session.Launcher = firstNonempty(hook.TaskID, session.TaskID), firstNonempty(session.Launcher, "codex-cli")
+		if session.TaskID == "" && strings.HasPrefix(hook.Prompt, "Dashboard task ") {
+			session.TaskID, _, _ = strings.Cut(strings.TrimPrefix(hook.Prompt, "Dashboard task "), " ")
+		}
+		switch hook.Event {
+		case "Stop", "SessionEnd":
+			session.Status = SessionDone
+		case "PermissionRequest":
+			session.Status, session.Reason = SessionWaiting, "Waiting for permission in the original Codex session"
+		case "UserPromptSubmit", "PreToolUse", "PostToolUse":
+			session.Status, session.Reason = SessionActive, ""
+		default:
+			session.Status = SessionUnknown
+		}
+		if err := e.applySnapshot(ctx, providerSnapshot{agent: CodexAgent, sessions: []Session{session}, err: errors.New("hook observation")}); err != nil {
+			return
+		}
+		_ = os.Remove(path)
+	}
+}
+
+func DiscoveryConfig(binary, data string) map[string]any {
+	quote := func(value string) string { return "'" + strings.ReplaceAll(value, "'", "'\"'\"'") + "'" }
+	command := quote(binary) + " hook --data-dir " + quote(data)
+	hooks := map[string][]any{}
+	for _, event := range []string{"SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "PermissionRequest", "Stop"} {
+		hooks[event] = []any{map[string]any{"hooks": []any{map[string]any{"type": "command", "command": command, "timeout": 3}}}}
+	}
+	return map[string]any{"hooks": hooks}
+}

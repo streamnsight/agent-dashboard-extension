@@ -1,0 +1,217 @@
+package dashboard
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"regexp"
+	"slices"
+	"strings"
+	"unicode/utf8"
+)
+
+const DraftTemplate = `# Project plan
+
+Describe the product, decisions, and scope here. Add executable tasks under the following heading.
+
+## Tasks
+
+<!--
+### PROJECT-01 Describe the deliverable
+
+- Depends on: none
+- Agent: codex
+
+Describe the work and its boundaries.
+
+#### Acceptance criteria
+
+- Describe how the reviewer can verify the result.
+-->
+`
+
+type TaskSpec struct {
+	ID           string   `json:"id"`
+	Title        string   `json:"title"`
+	Description  string   `json:"description"`
+	Acceptance   []string `json:"acceptance"`
+	Dependencies []string `json:"dependencies"`
+	Agent        string   `json:"agent,omitempty"`
+}
+
+func (s TaskSpec) equal(other TaskSpec) bool {
+	return s.ID == other.ID && s.Title == other.Title && s.Description == other.Description &&
+		s.Agent == other.Agent && slices.Equal(s.Acceptance, other.Acceptance) &&
+		slices.Equal(s.Dependencies, other.Dependencies)
+}
+
+type PlanIssue struct {
+	Line   int    `json:"line"`
+	Task   string `json:"task,omitempty"`
+	Reason string `json:"reason"`
+}
+
+type Draft struct {
+	Revision string      `json:"revision"`
+	Tasks    []TaskSpec  `json:"tasks"`
+	Issues   []PlanIssue `json:"issues"`
+}
+
+var taskHeading = regexp.MustCompile(`^([A-Za-z0-9][A-Za-z0-9_-]{0,79}):?\s+(.+)$`)
+var listItem = regexp.MustCompile(`^(?:[-*+] |[0-9]+[.)] )(.+)$`)
+
+type draftTask struct {
+	TaskSpec
+	line        int
+	description []string
+	metadata    map[string]bool
+	criteria    bool
+}
+
+func ParsePlan(content []byte) Draft {
+	draft := Draft{Revision: revisionOf(content), Tasks: []TaskSpec{}, Issues: []PlanIssue{}}
+	if !utf8.Valid(content) {
+		draft.Issues = append(draft.Issues, PlanIssue{Line: 1, Reason: "Save the plan as UTF-8."})
+		return draft
+	}
+	var items []*draftTask
+	var task *draftTask
+	var inTasks, sawTasks, inComment bool
+	var fence string
+	for index, raw := range strings.Split(string(content), "\n") {
+		line, number := strings.TrimSpace(raw), index+1
+		if inComment || strings.HasPrefix(line, "<!--") {
+			inComment = !strings.Contains(line, "-->")
+			continue
+		}
+		if fence != "" {
+			if strings.HasPrefix(line, fence) && strings.Trim(line, fence[:1]) == "" {
+				fence = ""
+			}
+			if inTasks && task != nil && !task.criteria {
+				task.description = append(task.description, strings.TrimRight(raw, "\r"))
+			}
+			continue
+		}
+		if strings.HasPrefix(line, "```") || strings.HasPrefix(line, "~~~") {
+			fence = line[:3]
+			if inTasks && task != nil && !task.criteria {
+				task.description = append(task.description, line)
+			}
+			continue
+		}
+		if strings.HasPrefix(line, "## ") || strings.HasPrefix(line, "# ") {
+			inTasks = strings.EqualFold(line, "## Tasks")
+			if inTasks && sawTasks {
+				draft.issue(number, "", "Use one Tasks section per project.")
+			}
+			sawTasks = sawTasks || inTasks
+			task = nil
+			continue
+		}
+		if !inTasks {
+			continue
+		}
+		if heading, ok := strings.CutPrefix(line, "### "); ok {
+			match := taskHeading.FindStringSubmatch(heading)
+			if match == nil {
+				draft.issue(number, "", "Write the task heading as ### TASK-01 Task title.")
+				task = nil
+				continue
+			}
+			title := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(match[2]), "- "))
+			task = &draftTask{TaskSpec: TaskSpec{ID: match[1], Title: title}, line: number, metadata: map[string]bool{}}
+			items = append(items, task)
+			continue
+		}
+		if task == nil {
+			continue
+		}
+		if strings.EqualFold(line, "#### Acceptance criteria") {
+			task.criteria = true
+			continue
+		}
+		if item := listItem.FindStringSubmatch(line); item != nil {
+			if task.criteria {
+				task.Acceptance = append(task.Acceptance, strings.TrimSpace(item[1]))
+				continue
+			}
+			field, value, _ := strings.Cut(item[1], ":")
+			field, value = strings.ToLower(strings.TrimSpace(field)), strings.TrimSpace(value)
+			if field == "depends on" || field == "agent" {
+				if task.metadata[field] {
+					draft.issue(number, task.ID, "Specify "+field+" once.")
+				}
+				task.metadata[field] = true
+				if field == "agent" {
+					task.Agent = strings.ToLower(value)
+					if !validAgent(task.Agent) {
+						draft.issue(number, task.ID, "Use codex or claude for the agent override.")
+					}
+				} else if value != "" && !strings.EqualFold(value, "none") {
+					for _, id := range strings.Fields(strings.ReplaceAll(value, ",", " ")) {
+						id = strings.Trim(id, "`")
+						if !slices.Contains(task.Dependencies, id) {
+							task.Dependencies = append(task.Dependencies, id)
+						}
+					}
+				}
+				continue
+			}
+		}
+		if !task.criteria {
+			task.description = append(task.description, strings.TrimRight(raw, "\r"))
+		}
+	}
+	if !sawTasks {
+		draft.issue(1, "", "Add a ## Tasks section.")
+	}
+	byID := make(map[string]*draftTask, len(items))
+	for _, item := range items {
+		item.Description = strings.TrimSpace(strings.Join(item.description, "\n"))
+		if byID[item.ID] != nil {
+			draft.issue(item.line, item.ID, "This task ID is already used in this plan.")
+			continue
+		}
+		byID[item.ID] = item
+		if item.Title == "" || item.Description == "" || len(item.Acceptance) == 0 {
+			draft.issue(item.line, item.ID, "Provide a title, description, and at least one acceptance criterion.")
+		}
+		draft.Tasks = append(draft.Tasks, item.TaskSpec)
+	}
+	for _, item := range items {
+		for _, id := range item.Dependencies {
+			if byID[id] == nil {
+				draft.issue(item.line, item.ID, fmt.Sprintf("Prerequisite %s is missing from this plan.", id))
+			}
+		}
+	}
+	marks := make(map[string]uint8, len(byID))
+	var visit func(*draftTask)
+	visit = func(item *draftTask) {
+		marks[item.ID] = 1
+		for _, id := range item.Dependencies {
+			if marks[id] == 1 {
+				draft.issue(item.line, item.ID, "Dependency cycle through "+id+".")
+			} else if dependency := byID[id]; dependency != nil && marks[id] == 0 {
+				visit(dependency)
+			}
+		}
+		marks[item.ID] = 2
+	}
+	for _, item := range items {
+		if marks[item.ID] == 0 {
+			visit(item)
+		}
+	}
+	return draft
+}
+
+func (d *Draft) issue(line int, task, reason string) {
+	d.Issues = append(d.Issues, PlanIssue{Line: line, Task: task, Reason: reason})
+}
+
+func revisionOf(content []byte) string {
+	sum := sha256.Sum256(content)
+	return hex.EncodeToString(sum[:])
+}

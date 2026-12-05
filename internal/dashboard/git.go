@@ -1,0 +1,207 @@
+package dashboard
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strings"
+	"time"
+)
+
+func gitOutput(ctx context.Context, root string, args ...string) ([]byte, error) {
+	if root == "" {
+		return nil, errors.New("Git working directory is unavailable")
+	}
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "git", args...)
+	cmd.Dir = root
+	cmd.Env = sanitizedEnv("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_CONFIG_COUNT")
+	output, err := cmd.Output()
+	if err != nil {
+		var exit *exec.ExitError
+		if errors.As(err, &exit) && len(exit.Stderr) > 0 {
+			return nil, fmt.Errorf("git %s: %s", args[0], bounded(strings.TrimSpace(string(exit.Stderr)), 600))
+		}
+		return nil, fmt.Errorf("git %s: %w", args[0], err)
+	}
+	return output, nil
+}
+
+func gitText(ctx context.Context, root string, args ...string) (string, error) {
+	out, err := gitOutput(ctx, root, args...)
+	return strings.TrimSpace(string(out)), err
+}
+
+func defaultIntegration(ctx context.Context, root string) string {
+	for _, branch := range []string{"dev", "main", "master"} {
+		if _, err := gitText(ctx, root, "show-ref", "--verify", "refs/heads/"+branch); err == nil {
+			return branch
+		}
+	}
+	branch, _ := gitText(ctx, root, "symbolic-ref", "--quiet", "--short", "HEAD")
+	return branch
+}
+
+func integrationHead(ctx context.Context, project Project) (string, error) {
+	branch := project.IntegrationBranch
+	if branch == "" {
+		branch = defaultIntegration(ctx, project.Path)
+	}
+	if branch != "" {
+		if head, err := gitText(ctx, project.Path, "rev-parse", "--verify", "refs/heads/"+branch+"^{commit}"); err == nil {
+			return head, nil
+		}
+	}
+	return "", errors.New("create an initial Git commit and select an existing integration branch in Project Settings")
+}
+
+func prepareWorktree(ctx context.Context, project Project, run Run) error {
+	if info, err := os.Stat(run.Worktree); err == nil && info.IsDir() {
+		root, rootErr := gitText(ctx, run.Worktree, "rev-parse", "--show-toplevel")
+		branch, branchErr := gitText(ctx, run.Worktree, "symbolic-ref", "--short", "HEAD")
+		if rootErr == nil && branchErr == nil && inside(run.Worktree, root) && inside(root, run.Worktree) && branch == run.Branch {
+			return nil
+		}
+		return errors.New("the worktree path exists with a different Git checkout")
+	}
+	if err := os.MkdirAll(filepath.Dir(run.Worktree), 0o700); err != nil {
+		return err
+	}
+	if _, err := gitText(ctx, project.Path, "show-ref", "--verify", "refs/heads/"+run.Branch); err == nil {
+		_, err = gitText(ctx, project.Path, "worktree", "add", "--", run.Worktree, run.Branch)
+		return err
+	}
+	_, err := gitText(ctx, project.Path, "worktree", "add", "-b", run.Branch, "--", run.Worktree, run.Base)
+	return err
+}
+
+type ChangedFile struct {
+	Path   string `json:"path"`
+	Status string `json:"status"`
+}
+
+func changedFiles(ctx context.Context, run Run) ([]ChangedFile, error) {
+	base := run.Base
+	if base == "" {
+		base = "HEAD"
+	}
+	out, err := gitOutput(ctx, run.Worktree, "diff", "--name-status", "--no-renames", "-z", base, "--")
+	if err != nil {
+		return nil, err
+	}
+	untracked, err := gitOutput(ctx, run.Worktree, "ls-files", "--others", "--exclude-standard", "-z")
+	if err != nil {
+		return nil, err
+	}
+	var files []ChangedFile
+	parts := strings.Split(string(out), "\x00")
+	for i := 0; i+1 < len(parts) && parts[i] != ""; i += 2 {
+		files = append(files, ChangedFile{Path: parts[i+1], Status: parts[i]})
+	}
+	for _, name := range strings.Split(string(untracked), "\x00") {
+		if name != "" {
+			files = append(files, ChangedFile{Path: name, Status: "?"})
+		}
+	}
+	slices.SortFunc(files, func(a, b ChangedFile) int { return strings.Compare(a.Path, b.Path) })
+	return files, nil
+}
+
+func originalFile(ctx context.Context, run Run, name string) (string, error) {
+	if run.Worktree == "" || name == "." || filepath.IsAbs(name) || !inside(run.Worktree, filepath.Join(run.Worktree, name)) {
+		return "", errors.New("file is outside this worktree")
+	}
+	base := run.Base
+	if base == "" {
+		base = "HEAD"
+	}
+	content, err := gitOutput(ctx, run.Worktree, "show", base+":"+filepath.ToSlash(filepath.Clean(name)))
+	if err != nil {
+		return "", err
+	}
+	return string(content), nil
+}
+
+var commitID = regexp.MustCompile(`^[a-fA-F0-9]{7,64}$`)
+
+func verifyIntegration(ctx context.Context, project *Project, run *Run, commit, deliverable string) (string, error) {
+	if project == nil || run == nil || run.Worktree == "" {
+		if strings.TrimSpace(deliverable) == "" {
+			return "", errors.New("record the accepted deliverable")
+		}
+		return "", nil
+	}
+	files, changesErr := changedFiles(ctx, *run)
+	if changesErr != nil && !run.Imported {
+		return "", changesErr
+	}
+	if len(files) == 0 && strings.TrimSpace(commit) == "" {
+		if strings.TrimSpace(deliverable) == "" {
+			return "", errors.New("record the accepted deliverable or the integration commit")
+		}
+		return "", nil
+	}
+	if !commitID.MatchString(strings.TrimSpace(commit)) {
+		return "", errors.New("enter the Git commit that includes these changes on the integration branch")
+	}
+	integration, err := integrationHead(ctx, *project)
+	if err != nil {
+		return "", err
+	}
+	accepted, err := gitText(ctx, project.Path, "rev-parse", "--verify", commit+"^{commit}")
+	if err != nil {
+		return "", errors.New("the integration commit could not be resolved")
+	}
+	if _, err := gitText(ctx, project.Path, "merge-base", "--is-ancestor", accepted, integration); err != nil {
+		return "", errors.New("that commit is outside the project's integration branch")
+	}
+	if len(files) == 0 {
+		return accepted, nil
+	}
+	status, err := gitOutput(ctx, run.Worktree, "status", "--porcelain", "-z")
+	if err != nil {
+		return "", err
+	}
+	if len(status) != 0 {
+		return "", errors.New("commit the reviewed changes in the worktree before accepting them")
+	}
+	last, err := gitText(ctx, run.Worktree, "rev-parse", "HEAD")
+	if err != nil {
+		return "", err
+	}
+	if _, err := gitText(ctx, project.Path, "merge-base", "--is-ancestor", last, accepted); err == nil {
+		return accepted, nil
+	}
+	args := []string{"diff", "--quiet", last, accepted, "--"}
+	for _, file := range files {
+		args = append(args, ":(literal)"+file.Path)
+	}
+	if _, err := gitOutput(ctx, project.Path, args...); err != nil {
+		return "", errors.New("the accepted commit does not contain the reviewed worktree changes")
+	}
+	return accepted, nil
+}
+
+func sanitizedEnv(omit ...string) []string {
+	var result []string
+	for _, entry := range os.Environ() {
+		key, _, _ := strings.Cut(entry, "=")
+		if !slices.Contains(omit, key) {
+			result = append(result, entry)
+		}
+	}
+	return result
+}
+
+func bounded(value string, length int) string {
+	if len(value) <= length {
+		return value
+	}
+	return strings.ToValidUTF8(value[:length], "") + "…"
+}

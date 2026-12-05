@@ -1,0 +1,463 @@
+package dashboard
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+)
+
+const Version = "0.1.0"
+
+const (
+	phasePreparing = "preparing"
+	phaseStarting  = "starting"
+	phaseActive    = "active"
+	phaseWaiting   = "waiting"
+	phaseReview    = "review"
+	phaseSetup     = "setup"
+	phaseDone      = "done"
+	phaseUncertain = "uncertain"
+)
+
+type Engine struct {
+	store      *Store
+	providers  map[string]Provider
+	notify     chan struct{}
+	running    sync.WaitGroup
+	planningMu sync.Mutex
+}
+
+func NewEngine(store *Store, paths ProviderConfig) *Engine {
+	e := &Engine{store: store, notify: make(chan struct{}, 1)}
+	paths.Signal = e.Signal
+	e.providers = map[string]Provider{CodexAgent: newCodex(paths), ClaudeAgent: newClaude(paths.Claude)}
+	return e
+}
+
+func (e *Engine) Signal() {
+	select {
+	case e.notify <- struct{}{}:
+	default:
+	}
+}
+
+func (e *Engine) Loop(ctx context.Context) {
+	defer e.running.Wait()
+	ticker := time.NewTicker(4 * time.Second)
+	defer ticker.Stop()
+	e.reconcile(ctx)
+	e.dispatch(ctx)
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-e.notify:
+			e.dispatch(ctx)
+		case <-ticker.C:
+			e.reconcile(ctx)
+			e.dispatch(ctx)
+		}
+	}
+}
+
+type providerSnapshot struct {
+	agent    string
+	health   ProviderHealth
+	sessions []Session
+	err      error
+}
+
+func (e *Engine) reconcile(ctx context.Context) {
+	e.readHooks(ctx)
+	state, err := e.store.Read(ctx)
+	if err != nil {
+		return
+	}
+	observation := make(chan providerSnapshot, len(e.providers))
+	for agent, provider := range e.providers {
+		var tracked []Session
+		for _, session := range state.Sessions {
+			if session.Agent == agent && (session.Status == SessionActive || session.Status == SessionWaiting || session.Status == SessionUnknown || session.Owned) {
+				tracked = append(tracked, *session)
+			}
+		}
+		go func() {
+			poll, cancel := context.WithTimeout(ctx, 19*time.Second)
+			defer cancel()
+			sessions, err := provider.Inventory(poll, tracked)
+			health := provider.Check(poll, "")
+			observation <- providerSnapshot{agent: agent, sessions: sessions, health: health, err: err}
+		}()
+	}
+	for range e.providers {
+		select {
+		case <-ctx.Done():
+			return
+		case snapshot := <-observation:
+			if err := e.applySnapshot(ctx, snapshot); err != nil {
+				slog.Warn("reconcile agent", "agent", snapshot.agent, "error", err)
+			}
+		}
+	}
+}
+
+func (e *Engine) dispatch(ctx context.Context) {
+	state, err := e.store.Read(ctx)
+	if err != nil || !state.Settings.DispatchEnabled || remainingCapacity(state) == 0 {
+		return
+	}
+	var claims []Run
+	err = e.store.Change(ctx, func(state *State) error {
+		if !state.Settings.DispatchEnabled {
+			return nil
+		}
+		var ready []*Task
+		for _, task := range state.Tasks {
+			if taskReady(*state, task) {
+				ready = append(ready, task)
+			}
+		}
+		slices.SortFunc(ready, func(a, b *Task) int {
+			if a.Created != b.Created {
+				if a.Created < b.Created {
+					return -1
+				}
+				return 1
+			}
+			return strings.Compare(a.Key, b.Key)
+		})
+		for _, task := range ready[:min(len(ready), remainingCapacity(*state))] {
+			agent := chosenAgent(state.Projects[task.ProjectID], task)
+			run := state.Runs[task.RunID]
+			if run == nil || run.Phase != phaseSetup || run.Agent != agent || !run.Spec.equal(task.Spec) {
+				id, err := newID()
+				if err != nil {
+					return err
+				}
+				branch := "dashboard/" + branchPart(task.Spec.ID) + "-" + id[:12]
+				run = &Run{ID: id, TaskKey: task.Key, Spec: task.Spec, Revision: task.Revision, Agent: agent,
+					Worktree: filepath.Join(e.store.dataDir, "worktrees", id[:18]), Branch: branch, Token: id, Created: nowMillis()}
+				state.Runs[run.ID] = run
+			}
+			run.Phase, run.Updated = phasePreparing, nowMillis()
+			task.RunID, task.Reason = run.ID, "Preparing the task worktree"
+			claims = append(claims, *run)
+		}
+		return nil
+	})
+	if err != nil {
+		slog.Warn("claim queued tasks", "error", err)
+		return
+	}
+	for _, run := range claims {
+		e.running.Add(1)
+		go func() {
+			defer e.running.Done()
+			e.launch(ctx, run)
+			e.Signal()
+		}()
+	}
+}
+
+var branchCharacters = regexp.MustCompile(`[^a-z0-9_-]+`)
+
+func branchPart(id string) string {
+	return bounded(branchCharacters.ReplaceAllString(strings.ToLower(id), "-"), 60)
+}
+
+func taskReady(state State, task *Task) bool {
+	if task.Status != TODO || task.Source != "plan" || !task.Published || task.RetryAt > nowMillis() {
+		return false
+	}
+	project := state.Projects[task.ProjectID]
+	if project == nil || !state.Providers[chosenAgent(project, task)].Ready || len(prerequisites(state, task)) != 0 {
+		return false
+	}
+	run := state.Runs[task.RunID]
+	return run == nil || run.Phase == phaseSetup
+}
+
+func activeCounts(state State) (running, waiting int) {
+	counted := map[string]bool{}
+	for key, session := range state.Sessions {
+		switch session.Status {
+		case SessionActive:
+			running++
+			counted[key] = true
+		case SessionWaiting:
+			waiting++
+		}
+	}
+	for _, task := range state.Tasks {
+		if run := state.Runs[task.RunID]; run != nil && (run.Phase == phasePreparing || run.Phase == phaseStarting) && !counted[sessionKey(run.Agent, run.SessionID)] {
+			running++
+		}
+	}
+	return running, waiting
+}
+
+func remainingCapacity(state State) int {
+	running, _ := activeCounts(state)
+	return max(0, state.Settings.MaxConcurrent-running)
+}
+
+func (e *Engine) launch(ctx context.Context, run Run) {
+	state, err := e.store.Read(ctx)
+	if err != nil {
+		return
+	}
+	task := state.Tasks[run.TaskKey]
+	if task == nil || state.Projects[task.ProjectID] == nil {
+		return
+	}
+	project := *state.Projects[task.ProjectID]
+	head, err := integrationHead(ctx, project)
+	if err != nil {
+		e.launchIssue(run, &HoldError{Kind: "setup", Reason: err.Error()})
+		return
+	}
+	if run.Base == "" {
+		run.Base = head
+	}
+	for _, id := range run.Spec.Dependencies {
+		dependency := state.Tasks[projectTaskKey(task.ProjectID, id)]
+		if dependency == nil || dependency.Status != Done {
+			e.launchIssue(run, &HoldError{Kind: "setup", Reason: "Waiting for " + id})
+			return
+		}
+		if dependency.Integration != "" {
+			if _, err := gitText(ctx, project.Path, "merge-base", "--is-ancestor", dependency.Integration, run.Base); err != nil {
+				e.launchIssue(run, &HoldError{Kind: "setup", Reason: "The integration branch must contain the accepted change from " + id})
+				return
+			}
+		}
+	}
+	if err := e.store.Change(ctx, func(current *State) error {
+		current.Runs[run.ID].Base = run.Base
+		return nil
+	}); err != nil {
+		return
+	}
+	if err := prepareWorktree(ctx, project, run); err != nil {
+		e.launchIssue(run, &HoldError{Kind: "setup", Reason: err.Error()})
+		return
+	}
+	if err := e.store.Change(ctx, func(current *State) error {
+		current.Runs[run.ID].Phase, current.Runs[run.ID].Updated = phaseStarting, nowMillis()
+		return nil
+	}); err != nil {
+		return
+	}
+	launch := Launch{RunID: run.ID, Token: run.Token, Title: run.Spec.ID + " " + run.Spec.Title,
+		Directory: run.Worktree, Prompt: workerPrompt(&Task{Spec: run.Spec}, project)}
+	bind := func(session Session) error {
+		return e.store.Change(ctx, func(state *State) error {
+			stored, task := state.Runs[run.ID], state.Tasks[run.TaskKey]
+			if stored == nil || task == nil || task.RunID != run.ID || (!task.Published && !stored.StartRequested) {
+				return &HoldError{Kind: "setup", Reason: "The published plan changed before this task started"}
+			}
+			stored.SessionID, stored.StartRequested, stored.Updated = session.ID, true, nowMillis()
+			state.Sessions[sessionKey(session.Agent, session.ID)] = &session
+			if session.Status == SessionActive {
+				stored.Phase, task.Status, task.Reason, task.ReviewKind = phaseActive, InProgress, "", ""
+			}
+			return nil
+		})
+	}
+	provider := e.providers[run.Agent]
+	if provider == nil {
+		e.launchIssue(run, &HoldError{Kind: "subscription", Reason: "The task's agent is unavailable"})
+		return
+	}
+	if run.Agent == CodexAgent && run.SessionID != "" {
+		session := Session{Agent: run.Agent, ID: run.SessionID, CWD: run.Worktree, Title: launch.Title, Launcher: "codex-app-server", Owned: true, Managed: true}
+		if err = provider.Reply(ctx, session, Reply{Text: launch.Prompt}); err == nil {
+			session.Status, session.Updated = SessionActive, nowMillis()
+			err = bind(session)
+		}
+	} else {
+		err = provider.Start(ctx, launch, bind)
+	}
+	if err != nil && ctx.Err() == nil {
+		e.launchIssue(run, err)
+	}
+}
+
+func (e *Engine) launchIssue(run Run, problem error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	if err := e.store.Change(ctx, func(state *State) error {
+		task, stored := state.Tasks[run.TaskKey], state.Runs[run.ID]
+		if task == nil || stored == nil || task.RunID != run.ID {
+			return nil
+		}
+		if stored.Phase == phaseActive || stored.Phase == phaseWaiting || stored.Phase == phaseReview {
+			return nil
+		}
+		stored.Updated = nowMillis()
+		var hold *HoldError
+		if errors.As(problem, &hold) {
+			stored.Phase, stored.StartRequested = phaseSetup, false
+			task.Status, task.Reason, task.ReviewKind = TODO, hold.Reason, ""
+			task.RetryAt = nowMillis() + 15000
+			if hold.Kind == "trust" {
+				task.Status, task.ReviewKind = Review, "trust"
+			}
+			if hold.Kind == "quota" || hold.Kind == "subscription" {
+				state.Providers[stored.Agent] = ProviderHealth{Reason: hold.Reason, HoldUntil: nowMillis() + 45000}
+			}
+			if stored.Agent == ClaudeAgent && stored.SessionID != "" {
+				delete(state.Sessions, sessionKey(stored.Agent, stored.SessionID))
+				stored.SessionID = ""
+			}
+			return nil
+		}
+		stored.Phase = phaseUncertain
+		task.Status, task.Reason, task.ReviewKind = Review, bounded(problem.Error(), 850), "interrupted"
+		return nil
+	}); err != nil {
+		slog.Warn("persist launch status", "task", run.TaskKey, "error", err)
+	}
+}
+
+func (e *Engine) Settings(ctx context.Context, value Settings) error {
+	if value.MaxConcurrent < 1 {
+		return errors.New("Max Concurrent Agents must be a positive whole number")
+	}
+	err := e.store.Change(ctx, func(state *State) error {
+		state.Settings = value
+		return nil
+	})
+	e.Signal()
+	return err
+}
+
+func (e *Engine) Retry(ctx context.Context, key string) error {
+	err := e.store.Change(ctx, func(state *State) error {
+		task := state.Tasks[key]
+		if task == nil || !task.Published || task.Source != "plan" {
+			return errors.New("only a published task can be retried")
+		}
+		run := state.Runs[task.RunID]
+		if run != nil && run.Phase != phaseSetup && !(run.Phase == phaseUncertain && !run.StartRequested && run.SessionID == "") {
+			return errors.New("open the existing session to continue this task")
+		}
+		if run != nil {
+			run.Phase = phaseSetup
+		}
+		task.Status, task.Reason, task.ReviewKind, task.RetryAt = TODO, "", "", 0
+		return nil
+	})
+	e.Signal()
+	return err
+}
+
+type Board struct {
+	State
+	ProjectID     string            `json:"projectId,omitempty"`
+	Blocked       map[string]string `json:"blocked"`
+	Running       int               `json:"running"`
+	Waiting       int               `json:"waiting"`
+	Available     int               `json:"available"`
+	DataDir       string            `json:"dataDir"`
+	WorkspacePath string            `json:"workspacePath"`
+}
+
+func (e *Engine) Board(ctx context.Context, projectID string) (Board, error) {
+	state, err := e.store.Read(ctx)
+	if err != nil {
+		return Board{}, err
+	}
+	board := Board{State: state, ProjectID: projectID, Blocked: map[string]string{}, DataDir: e.store.dataDir,
+		WorkspacePath: filepath.Join(e.store.dataDir, workspaceName)}
+	board.Running, board.Waiting = activeCounts(state)
+	board.Available = remainingCapacity(state)
+	for key, task := range state.Tasks {
+		if (projectID != "" && task.ProjectID != projectID) || (!task.Published && task.Source != "imported" && task.Status != InProgress && task.Status != Review) {
+			delete(board.Tasks, key)
+			continue
+		}
+		if task.Status == TODO {
+			switch {
+			case len(prerequisites(state, task)) > 0:
+				board.Blocked[key] = "Waiting for " + strings.Join(prerequisites(state, task), ", ")
+			case task.Reason != "":
+				board.Blocked[key] = task.Reason
+			case !state.Settings.DispatchEnabled:
+				board.Blocked[key] = "Ready · dispatch paused"
+			case state.Projects[task.ProjectID] != nil && !state.Providers[chosenAgent(state.Projects[task.ProjectID], task)].Ready:
+				board.Blocked[key] = firstNonempty(state.Providers[chosenAgent(state.Projects[task.ProjectID], task)].Reason, "Checking agent sign-in")
+			case board.Available == 0:
+				board.Blocked[key] = "Ready · waiting for a slot"
+			default:
+				board.Blocked[key] = "Ready"
+			}
+		}
+	}
+	return board, nil
+}
+
+func (e *Engine) accept(ctx context.Context, key, commit, deliverable string) error {
+	state, err := e.store.Read(ctx)
+	if err != nil {
+		return err
+	}
+	task := state.Tasks[key]
+	if task == nil || task.Status != Review || (task.ReviewKind != "final" && task.ReviewKind != "interrupted") {
+		return errors.New("the task must be ready for final review")
+	}
+	run := state.Runs[task.RunID]
+	accepted, err := verifyIntegration(ctx, state.Projects[task.ProjectID], run, strings.TrimSpace(commit), deliverable)
+	if err != nil {
+		return err
+	}
+	err = e.store.Change(ctx, func(state *State) error {
+		current := state.Tasks[key]
+		if current == nil || current.Status != Review || current.RunID != task.RunID || current.ReviewKind != task.ReviewKind {
+			return errors.New("the task changed while you were reviewing it")
+		}
+		if run != nil {
+			stored := state.Runs[run.ID]
+			if stored.Phase != run.Phase || stored.Updated != run.Updated {
+				return errors.New("the session changed while you were reviewing it")
+			}
+			stored.Phase = phaseDone
+			stored.AcceptedAt, stored.Integration, stored.Deliverable = nowMillis(), accepted, strings.TrimSpace(deliverable)
+		}
+		if run != nil && current.Published && !current.Spec.equal(run.Spec) && current.Source == "plan" && !run.Imported {
+			resetTask(current)
+			current.Reason = "A newer task definition is queued"
+		} else {
+			current.Status, current.ReviewKind, current.Reason = Done, "", ""
+			current.Integration, current.Deliverable = accepted, strings.TrimSpace(deliverable)
+		}
+		return nil
+	})
+	e.Signal()
+	return err
+}
+
+func runForTask(state State, key string) (*Task, *Run, error) {
+	task := state.Tasks[key]
+	if task == nil || state.Runs[task.RunID] == nil {
+		return nil, nil, errors.New("this task has no recorded run")
+	}
+	return task, state.Runs[task.RunID], nil
+}
+
+func sessionForRun(state State, run *Run) (Session, error) {
+	if run.SessionID == "" {
+		return Session{}, fmt.Errorf("the %s session has not started", run.Agent)
+	}
+	if session := state.Sessions[sessionKey(run.Agent, run.SessionID)]; session != nil {
+		return *session, nil
+	}
+	return Session{ID: run.SessionID, Agent: run.Agent, CWD: run.Worktree, Status: SessionUnknown, Managed: !run.Imported}, nil
+}
