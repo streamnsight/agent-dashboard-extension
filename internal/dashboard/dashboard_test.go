@@ -215,6 +215,74 @@ func TestPinnedPlanningAndQuotaHold(t *testing.T) {
 	}
 }
 
+func TestClaudeUsageLimitHoldsNewClaudeWorkUntilTheOriginalSessionResponds(t *testing.T) {
+	ctx := context.Background()
+	store, root := testStore(t)
+	profile := filepath.Join(root, "claude-profile")
+	t.Setenv("CLAUDE_CONFIG_DIR", profile)
+	transcripts := filepath.Join(profile, "projects", "native-project")
+	must(t, os.MkdirAll(transcripts, 0o700))
+	binary := filepath.Join(profile, "claude")
+	must(t, os.WriteFile(binary, []byte(`#!/bin/sh
+case "$1" in
+  --version) printf '%s\n' '2.1.337 (Claude Code)' ;;
+  --setting-sources) printf '%s\n' '{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","subscriptionType":"max"}' ;;
+  agents) cat "$CLAUDE_CONFIG_DIR/inventory.json" ;;
+  *) exit 1 ;;
+esac
+`), 0o700))
+	project := registerTestProject(t, store, filepath.Join(root, "app"), ClaudeAgent)
+	write(t, filepath.Join(project.Path, "PLAN.md"), "## Tasks\n"+
+		taskMarkdown("APP-01", "none", "claude")+taskMarkdown("APP-02", "none", "claude")+taskMarkdown("APP-03", "none", "codex"))
+	publishTestPlan(t, store, project)
+	engine, _, _ := simulatedEngine(store)
+	engine.providers[ClaudeAgent] = newClaude(binary)
+	key := projectTaskKey(project.ID, "APP-01")
+	queued := projectTaskKey(project.ID, "APP-02")
+	codex := projectTaskKey(project.ID, "APP-03")
+	id := "360a75a8-f00f-4872-99ce-fef731d74d9f"
+	session := Session{ID: id, Token: id[:8], Agent: ClaudeAgent, CWD: project.Path, Managed: true, Status: SessionActive}
+	must(t, store.Change(ctx, func(state *State) error {
+		state.Runs["run-1"] = &Run{ID: "run-1", Agent: ClaudeAgent, SessionID: id, TaskKey: key, Phase: phaseActive}
+		state.Tasks[key].RunID, state.Tasks[key].Status = "run-1", InProgress
+		state.Sessions[sessionKey(ClaudeAgent, id)] = &session
+		return nil
+	}))
+	must(t, engine.Settings(ctx, Settings{MaxConcurrent: 5, DispatchEnabled: true}))
+	inventory := filepath.Join(profile, "inventory.json")
+	writeStatus := func(state string) {
+		write(t, inventory, `[{"id":"`+id[:8]+`","sessionId":"`+id+`","name":"Dashboard run-1 Fixture","kind":"background","state":"`+state+`"}]`)
+	}
+	transcript := filepath.Join(transcripts, id+".jsonl")
+	limit := `{"type":"assistant","isApiErrorMessage":true,"error":"rate_limit","message":{"content":[{"type":"text","text":"API usage limit reached"}]}}` + "\n"
+	writeStatus("blocked")
+	write(t, transcript, limit)
+	engine.reconcile(ctx)
+	observed := readState(t, store)
+	if observed.Tasks[key].Status != Review || !strings.Contains(observed.Tasks[key].Reason, "usage limit") ||
+		observed.Runs["run-1"].SessionID != id || taskReady(observed, observed.Tasks[queued]) || !taskReady(observed, observed.Tasks[codex]) {
+		t.Fatalf("expected the original job in Review and only Claude dispatch held: %+v %+v", observed.Tasks[key], observed.Providers)
+	}
+	must(t, os.Remove(inventory))
+	engine.reconcile(ctx)
+	if readState(t, store).Providers[ClaudeAgent].Ready {
+		t.Fatal("a failed inventory cleared the observed usage limit")
+	}
+	writeStatus("working")
+	write(t, transcript, limit+`{"type":"user","message":{"content":"Try the same job again"}}`+"\n")
+	engine.reconcile(ctx)
+	if readState(t, store).Providers[ClaudeAgent].Ready {
+		t.Fatal("a retry cleared the usage limit before any Claude response")
+	}
+	writeStatus("blocked")
+	write(t, transcript, limit+`{"type":"assistant","message":{"content":[{"type":"tool_use","name":"AskUserQuestion"}]}}`+"\n")
+	engine.reconcile(ctx)
+	recovered := readState(t, store)
+	if !taskReady(recovered, recovered.Tasks[queued]) || recovered.Tasks[key].Status != Review || strings.Contains(recovered.Tasks[key].Reason, "usage limit") {
+		t.Fatalf("a new Claude response should clear the limit and preserve its ordinary wait: %+v %+v", recovered.Tasks[key], recovered.Providers)
+	}
+}
+
 func TestClosedClaudePlanningChatFreesDispatchSlot(t *testing.T) {
 	ctx := context.Background()
 	store, root := testStore(t)

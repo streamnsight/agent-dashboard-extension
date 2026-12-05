@@ -71,20 +71,21 @@ type Run struct {
 }
 
 type Session struct {
-	ID       string `json:"id"`
-	Agent    string `json:"agent"`
-	Title    string `json:"title,omitempty"`
-	CWD      string `json:"cwd,omitempty"`
-	Status   string `json:"status"`
-	Reason   string `json:"reason,omitempty"`
-	Launcher string `json:"launcher,omitempty"`
-	Managed  bool   `json:"managed,omitempty"`
-	Owned    bool   `json:"owned,omitempty"`
-	Updated  int64  `json:"updated"`
-	TaskID   string `json:"taskId,omitempty"`
-	Token    string `json:"token,omitempty"`
-	PID      int    `json:"pid,omitempty"`
-	FromHook bool   `json:"fromHook,omitempty"`
+	ID           string `json:"id"`
+	Agent        string `json:"agent"`
+	Title        string `json:"title,omitempty"`
+	CWD          string `json:"cwd,omitempty"`
+	Status       string `json:"status"`
+	Reason       string `json:"reason,omitempty"`
+	Launcher     string `json:"launcher,omitempty"`
+	Managed      bool   `json:"managed,omitempty"`
+	Owned        bool   `json:"owned,omitempty"`
+	Updated      int64  `json:"updated"`
+	TaskID       string `json:"taskId,omitempty"`
+	Token        string `json:"token,omitempty"`
+	PID          int    `json:"pid,omitempty"`
+	FromHook     bool   `json:"fromHook,omitempty"`
+	QuotaLimited bool   `json:"quotaLimited,omitempty"`
 }
 
 const (

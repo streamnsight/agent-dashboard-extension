@@ -15,7 +15,7 @@ const claudeTranscriptTail = 256 << 10
 var claudeSessionUUID = regexp.MustCompile(`(?i)^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$`)
 var claudeDirectorySeparator = regexp.MustCompile(`[^A-Za-z0-9]`)
 
-func claudeTranscriptActivity(session Session) []Activity {
+func claudeTranscript(session Session) []claudeTranscriptEntry {
 	config := claudeConfigDirectory()
 	if config == "" || !claudeSessionUUID.MatchString(session.ID) {
 		return nil
@@ -55,7 +55,18 @@ type claudeContentBlock struct {
 	IsError bool            `json:"is_error"`
 }
 
-func readClaudeTranscript(path, id string) []Activity {
+type claudeTranscriptEntry struct {
+	Type      string          `json:"type"`
+	SessionID string          `json:"sessionId"`
+	Sidechain bool            `json:"isSidechain"`
+	APIError  bool            `json:"isApiErrorMessage"`
+	Error     json.RawMessage `json:"error"`
+	Message   struct {
+		Content json.RawMessage `json:"content"`
+	} `json:"message"`
+}
+
+func readClaudeTranscript(path, id string) []claudeTranscriptEntry {
 	file, err := os.Open(path)
 	if err != nil {
 		return nil
@@ -73,21 +84,34 @@ func readClaudeTranscript(path, id string) []Activity {
 	if offset > 0 {
 		_, contents, _ = bytes.Cut(contents, []byte{'\n'})
 	}
-	var activity []Activity
+	var transcript []claudeTranscriptEntry
 	for _, line := range bytes.Split(contents, []byte{'\n'}) {
-		var entry struct {
-			Type      string `json:"type"`
-			SessionID string `json:"sessionId"`
-			Sidechain bool   `json:"isSidechain"`
-			Message   struct {
-				Content json.RawMessage `json:"content"`
-			} `json:"message"`
-		}
+		var entry claudeTranscriptEntry
 		if json.Unmarshal(line, &entry) != nil || entry.Sidechain ||
 			(entry.SessionID != "" && !strings.EqualFold(entry.SessionID, id)) ||
 			(entry.Type != "user" && entry.Type != "assistant") {
 			continue
 		}
+		transcript = append(transcript, entry)
+	}
+	return transcript
+}
+
+func claudeTranscriptUsageLimit(session Session) (limited, observed bool) {
+	transcript := claudeTranscript(session)
+	for i := len(transcript) - 1; i >= 0; i-- {
+		entry := transcript[i]
+		if entry.Type == "assistant" {
+			var category string
+			return entry.APIError && json.Unmarshal(entry.Error, &category) == nil && category == "rate_limit", true
+		}
+	}
+	return false, false
+}
+
+func claudeTranscriptActivity(session Session) []Activity {
+	var activity []Activity
+	for _, entry := range claudeTranscript(session) {
 		var direct string
 		if json.Unmarshal(entry.Message.Content, &direct) == nil {
 			if text := bounded(strings.TrimSpace(direct), 12000); text != "" {

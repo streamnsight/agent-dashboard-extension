@@ -13,7 +13,7 @@ import (
 	"time"
 )
 
-const Version = "0.1.14"
+const Version = "0.1.15"
 
 const (
 	phasePreparing = "preparing"
@@ -266,7 +266,7 @@ func (e *Engine) launch(ctx context.Context, run Run) {
 			}
 			if !startAuthorized {
 				running, _ := activeCounts(*state)
-				if !state.Settings.DispatchEnabled || running > state.Settings.MaxConcurrent ||
+				if !state.Settings.DispatchEnabled || !state.Providers[run.Agent].Ready || running > state.Settings.MaxConcurrent ||
 					stored.Phase != phaseStarting || task.Status != TODO || !task.Published ||
 					!run.Spec.equal(task.Spec) || len(prerequisites(*state, task)) != 0 {
 					return &HoldError{Kind: "deferred", Reason: "The task is no longer eligible for automatic dispatch"}

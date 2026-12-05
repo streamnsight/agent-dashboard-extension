@@ -80,7 +80,9 @@ type claudeSession struct {
 	UpdatedAt  int64  `json:"updatedAt"`
 }
 
-func (c *Claude) Inventory(ctx context.Context, _ []Session) ([]Session, error) {
+const claudeUsageLimitReason = "Claude Code reported a usage limit"
+
+func (c *Claude) Inventory(ctx context.Context, tracked []Session) ([]Session, error) {
 	out, err := command(ctx, 12*time.Second, c.binary, "", claudeEnvironment(), "agents", "--json", "--all")
 	if err != nil {
 		return nil, errors.New("Claude Code Agent View inventory is unavailable")
@@ -89,11 +91,24 @@ func (c *Claude) Inventory(ctx context.Context, _ []Session) ([]Session, error) 
 	if err := json.Unmarshal(out, &rows); err != nil {
 		return nil, fmt.Errorf("unexpected Claude Code Agent View inventory: %w", err)
 	}
+	known := make(map[string]Session, len(tracked))
+	for _, session := range tracked {
+		known[session.ID] = session
+	}
 	var sessions []Session
 	for _, row := range rows {
 		session := row.session()
 		if row.Kind == "interactive" && claudeVSCodeSession(row.PID, row.SessionID) {
 			session.Launcher = "claude-vscode"
+		}
+		previous := known[session.ID]
+		if row.Kind == "background" && (session.Managed || previous.Managed) &&
+			(session.Status == SessionWaiting || (session.Status == SessionActive && previous.QuotaLimited)) {
+			limited, observed := claudeTranscriptUsageLimit(session)
+			session.QuotaLimited = limited || (!observed && previous.QuotaLimited)
+			if session.QuotaLimited {
+				session.Reason = claudeUsageLimitReason
+			}
 		}
 		if session.ID != "" {
 			sessions = append(sessions, session)
@@ -191,7 +206,7 @@ func (c *Claude) Start(ctx context.Context, launch Launch, bind func(Session) er
 		case strings.Contains(message, "workspace not trusted") || strings.Contains(message, "trust this"):
 			return &HoldError{Kind: "trust", Reason: "Trust this worktree in Claude Code, then retry the task"}
 		case quotaMessage(message):
-			return &HoldError{Kind: "quota", Reason: "Claude Code reported a subscription usage limit"}
+			return &HoldError{Kind: "quota", Reason: claudeUsageLimitReason}
 		case strings.Contains(message, "not logged in") || strings.Contains(message, "/login"):
 			return &HoldError{Kind: "subscription", Reason: "Sign in to Claude Code with your subscription"}
 		default:

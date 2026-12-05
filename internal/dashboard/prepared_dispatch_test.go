@@ -24,6 +24,9 @@ func TestPreparedDispatchRechecksBoardBeforeStartingProvider(t *testing.T) {
 				ID: "outside", Agent: ClaudeAgent, Title: "Manually started work", CWD: project.Path, Status: SessionActive,
 			}}})
 		}},
+		{"provider usage hold arrives", false, func(ctx context.Context, e *Engine, _ Project) error {
+			return e.applySnapshot(ctx, providerSnapshot{agent: CodexAgent, health: ProviderHealth{Reason: "Codex subscription usage limit reached"}})
+		}},
 		{"task republished", false, func(ctx context.Context, e *Engine, project Project) error {
 			preview, err := e.store.Preview(ctx, project.ID)
 			if err != nil {
@@ -64,6 +67,7 @@ func TestPreparedDispatchRechecksBoardBeforeStartingProvider(t *testing.T) {
 			}
 			engine.providers[CodexAgent] = codex
 			must(t, engine.Settings(ctx, Settings{MaxConcurrent: 2, DispatchEnabled: true}))
+			must(t, engine.applySnapshot(ctx, providerSnapshot{agent: CodexAgent, health: ProviderHealth{Ready: true}}))
 			// Dispatch without updating inventory so the manually started session still occupies its slot.
 			engine.dispatch(ctx)
 			engine.running.Wait()

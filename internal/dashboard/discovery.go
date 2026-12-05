@@ -85,7 +85,11 @@ func (e *Engine) applySnapshot(ctx context.Context, snapshot providerSnapshot) e
 				}
 			}
 			for key, session := range state.Sessions {
-				if session.Agent == snapshot.agent && !seen[key] && session.FromHook && !fresh(session.Updated) && (session.Status == SessionActive || session.Status == SessionWaiting) {
+				if session.Agent != snapshot.agent || seen[key] {
+					continue
+				}
+				session.QuotaLimited = false
+				if session.FromHook && !fresh(session.Updated) && (session.Status == SessionActive || session.Status == SessionWaiting) {
 					session.Status = SessionUnknown
 				}
 			}
@@ -99,6 +103,15 @@ func (e *Engine) applySnapshot(ctx context.Context, snapshot providerSnapshot) e
 					if session := state.Sessions[key]; session != nil && !seen[key] && (session.Status == SessionActive || session.Status == SessionWaiting) {
 						session.Status = SessionUnknown
 					}
+				}
+			}
+		}
+		if health := state.Providers[ClaudeAgent]; snapshot.agent == ClaudeAgent && health.Ready {
+			for _, session := range state.Sessions {
+				if session.Agent == ClaudeAgent && session.Managed && session.QuotaLimited {
+					health.Ready, health.Reason = false, claudeUsageLimitReason
+					state.Providers[ClaudeAgent] = health
+					break
 				}
 			}
 		}
