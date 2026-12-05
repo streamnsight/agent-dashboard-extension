@@ -53,15 +53,39 @@ func (s *Store) Register(ctx context.Context, dir, agent string) (Project, error
 		return Project{}, fmt.Errorf("create plan: %w", err)
 	}
 	id := revisionOf([]byte(root))[:20]
-	branch := defaultIntegration(ctx, root)
-	var registered Project
+	proposed := Project{ID: id, Name: filepath.Base(root), Path: root, DefaultAgent: agent, IntegrationBranch: defaultIntegration(ctx, root)}
+	if state.Projects[id] == nil {
+		state.Projects[id] = &proposed
+	}
+	// Saved cards may outlive the session inventory. Resolve their recorded
+	// checkouts on registration so they can move even without a new event.
+	adopt := map[string]string{}
+	matches := map[string]bool{}
+	for key, task := range state.Tasks {
+		run := state.Runs[task.RunID]
+		if task.Source != "imported" || task.ProjectID != "" || run == nil || !run.Imported {
+			continue
+		}
+		if _, checked := matches[run.Worktree]; !checked {
+			project := resolveProject(ctx, state, run.Worktree)
+			matches[run.Worktree] = project != nil && project.ID == id
+		}
+		if matches[run.Worktree] {
+			adopt[key] = run.ID
+		}
+	}
+	registered := proposed
 	err = s.Change(ctx, func(state *State) error {
 		if project := state.Projects[id]; project != nil {
 			registered = *project
-			return nil
+		} else {
+			state.Projects[id] = &registered
 		}
-		registered = Project{ID: id, Name: filepath.Base(root), Path: root, DefaultAgent: agent, IntegrationBranch: branch}
-		state.Projects[id] = &registered
+		for key, runID := range adopt {
+			if task := state.Tasks[key]; task != nil && task.ProjectID == "" && task.RunID == runID {
+				task.ProjectID = id
+			}
+		}
 		return nil
 	})
 	return registered, err

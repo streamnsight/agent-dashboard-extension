@@ -153,6 +153,9 @@ func recordObservation(state *State, session Session, projectID string) error {
 		if !matchedByID && !matchedByCheckout && !matchedClaudeLaunch {
 			continue
 		}
+		if run.Imported && task.Source == "imported" && task.ProjectID == "" && projectID != "" {
+			task.ProjectID = projectID
+		}
 		session.Managed = !run.Imported
 		session.Owned = !run.Imported && session.Agent == CodexAgent
 		if run.SessionID != session.ID {

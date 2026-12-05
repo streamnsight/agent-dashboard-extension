@@ -195,6 +195,38 @@ func TestDiscoveryAndSharedCapacityAfterRestart(t *testing.T) {
 	}
 }
 
+func TestRegisterMovesPreviouslyDiscoveredCardToProject(t *testing.T) {
+	ctx := context.Background()
+	store, root := testStore(t)
+	directory := filepath.Join(root, "app")
+	must(t, os.Mkdir(directory, 0o700))
+	engine, codex, _ := simulatedEngine(store)
+	key := "external:codex:existing-chat"
+	codex.add(Session{ID: "existing-chat", Agent: CodexAgent, Title: "Already discovered", CWD: directory, Status: SessionUnknown, Updated: nowMillis()})
+	codex.add(Session{ID: "outside-chat", Agent: CodexAgent, Title: "Outside project", CWD: root, Status: SessionUnknown, Updated: nowMillis()})
+	runCycle(t, engine)
+	before := readState(t, store).Tasks[key]
+	if before == nil || before.ProjectID != "" || before.Status != Review {
+		t.Fatalf("expected an unassigned review card, got %+v", before)
+	}
+	delete(codex.sessions, "existing-chat")
+
+	project, err := store.Register(ctx, directory, CodexAgent)
+	must(t, err)
+	scoped, err := engine.Board(ctx, project.ID)
+	must(t, err)
+	task := scoped.Tasks[key]
+	if len(scoped.Tasks) != 1 || task == nil || task.ProjectID != project.ID || task.RunID != before.RunID || task.Status != before.Status {
+		t.Fatalf("registration should move the existing card without restarting it: %+v", scoped.Tasks)
+	}
+	codex.add(Session{ID: "existing-chat", Agent: CodexAgent, Title: "Already discovered", CWD: directory, Status: SessionActive})
+	runCycle(t, engine)
+	state := readState(t, store)
+	if len(state.Tasks) != 2 || state.Tasks[key].Status != InProgress || state.Tasks["external:codex:outside-chat"].ProjectID != "" {
+		t.Fatal("the next live event should update the same card and leave unrelated work unassigned")
+	}
+}
+
 func TestPinnedPlanningAndQuotaHold(t *testing.T) {
 	ctx := context.Background()
 	store, root := testStore(t)
