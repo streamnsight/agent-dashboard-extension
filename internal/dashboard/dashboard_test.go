@@ -242,11 +242,15 @@ func (s *simulator) Inventory(_ context.Context, _ []Session) ([]Session, error)
 }
 
 func (s *simulator) Start(_ context.Context, launch Launch, bind func(Session) error) error {
+	session := Session{ID: launch.Token, Agent: s.agent, Title: launch.Title, CWD: launch.Directory,
+		Status: SessionUnknown, Managed: true, Owned: true, Updated: nowMillis()}
+	if err := bind(session); err != nil {
+		return err
+	}
+	session.Status = SessionActive
 	s.mu.Lock()
 	s.starts++
 	s.mu.Unlock()
-	session := Session{ID: launch.Token, Agent: s.agent, Title: launch.Title, CWD: launch.Directory,
-		Status: SessionActive, Managed: true, Owned: true, Updated: nowMillis()}
 	s.add(session)
 	return bind(session)
 }
@@ -281,7 +285,8 @@ func taskMarkdown(id, dep, agent string) string {
 
 func testStore(t *testing.T) (*Store, string) {
 	t.Helper()
-	root := t.TempDir()
+	root, err := canonicalDirectory(t.TempDir())
+	must(t, err)
 	store, err := OpenStore(filepath.Join(root, "dashboard"))
 	must(t, err)
 	t.Cleanup(func() { _ = store.Close() })

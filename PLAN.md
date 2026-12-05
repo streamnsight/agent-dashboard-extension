@@ -213,10 +213,10 @@ Graph validation takes `O(tasks + dependency links)` time and space per publish.
 
 ### Implementation verification
 
-- Runner tests cover invalid and stale drafts, idempotent publishing, concurrent worktree creation with simulated agents, shared slots, discovery, restart recovery, and Git acceptance before a dependent starts.
-- The installed Codex App Server created a blank project-scoped thread. A second native protocol client read and resumed the same ID over the private Unix socket. The App Server transport tests exercise routing a simulated permission request back through its owning connection.
+- Runner tests cover invalid and stale drafts, idempotent publishing, concurrent worktree creation with simulated agents, shared slots, discovery, restart recovery, and Git acceptance before a dependent starts. Before a prepared worktree launches, the runner rechecks dispatch settings, available slots, and the published task definition. Tests cover pausing before and after authorization and retrying a saved Codex session.
+- The installed Codex App Server created a blank project-scoped thread. A second native protocol client read and resumed the same ID over the private Unix socket. The signed-in Codex CLI at `0.173.0-alpha.4.1` also resumed the exact ID of a disposable saved thread over its App Server socket during a navigation check with model calls blocked. The App Server transport tests exercise routing a simulated permission request back through its owning connection.
 - The VS Code Extension Development Host opened the Global Board with zero and one Explorer roots, the Project Board from the project and worktree windows, and the same runner after closing and reopening VS Code.
-- A fresh VS Code profile installed the Apple silicon VSIX, published and accepted a simulated worker's Git changes, and displayed an imported session and its available history. Installing a newer test VSIX and restarting the runner preserved the accepted task, settings, and the single imported card.
+- A fresh VS Code profile installed the Apple silicon VSIX, published and accepted a simulated worker's Git changes, and displayed an imported session and its available history. Upgrading from 0.1.0 to 0.1.1 and restarting the runner loaded the 0.1.1 runner with the accepted task, settings, and single imported card intact.
 - Live task turns, approvals, and native sidebar routing for both subscription providers remain part of signed-in pilot validation. Codex dispatch is held when the account reports spendable credits. Claude Code needs a paid Claude login and included-usage settings for that test.
 
 ## End-to-end validation

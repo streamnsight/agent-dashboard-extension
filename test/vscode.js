@@ -48,7 +48,8 @@ async function run() {
     assert.match(await fs.readFile(path.join(runtime.dataDir, 'GLOBAL_PLAN.md'), 'utf8'), /Outside test session/);
   } else if (process.env.AGENT_DASHBOARD_TEST_UPDATED_VERSION) {
     assert.equal(extension.packageJSON.version, process.env.AGENT_DASHBOARD_TEST_UPDATED_VERSION);
-    assert.ok(await vscode.commands.executeCommand('agentDashboard.startRunner'), 'the updated extension starts the runner');
+    const runtime = await vscode.commands.executeCommand('agentDashboard.startRunner');
+    assert.equal(runtime?.version, extension.packageJSON.version, 'the updated extension starts its bundled runner');
   } else {
     assert.ok(await runner.health(), 'the same runner remains connected after closing VS Code');
   }

@@ -13,7 +13,7 @@ import (
 	"time"
 )
 
-const Version = "0.1.0"
+const Version = "0.1.1"
 
 const (
 	phasePreparing = "preparing"
@@ -257,11 +257,20 @@ func (e *Engine) launch(ctx context.Context, run Run) {
 	}
 	launch := Launch{RunID: run.ID, Token: run.Token, Title: run.Spec.ID + " " + run.Spec.Title,
 		Directory: run.Worktree, Prompt: workerPrompt(&Task{Spec: run.Spec}, project)}
+	startAuthorized := false
 	bind := func(session Session) error {
-		return e.store.Change(ctx, func(state *State) error {
+		err := e.store.Change(ctx, func(state *State) error {
 			stored, task := state.Runs[run.ID], state.Tasks[run.TaskKey]
-			if stored == nil || task == nil || task.RunID != run.ID || (!task.Published && !stored.StartRequested) {
-				return &HoldError{Kind: "setup", Reason: "The published plan changed before this task started"}
+			if stored == nil || task == nil || task.RunID != run.ID {
+				return &HoldError{Kind: "deferred", Reason: "The task's launch claim has changed"}
+			}
+			if !startAuthorized {
+				running, _ := activeCounts(*state)
+				if !state.Settings.DispatchEnabled || running > state.Settings.MaxConcurrent ||
+					stored.Phase != phaseStarting || task.Status != TODO || !task.Published ||
+					!run.Spec.equal(task.Spec) || len(prerequisites(*state, task)) != 0 {
+					return &HoldError{Kind: "deferred", Reason: "The task is no longer eligible for automatic dispatch"}
+				}
 			}
 			stored.SessionID, stored.StartRequested, stored.Updated = session.ID, true, nowMillis()
 			state.Sessions[sessionKey(session.Agent, session.ID)] = &session
@@ -270,6 +279,10 @@ func (e *Engine) launch(ctx context.Context, run Run) {
 			}
 			return nil
 		})
+		if err == nil {
+			startAuthorized = true
+		}
+		return err
 	}
 	provider := e.providers[run.Agent]
 	if provider == nil {
@@ -277,8 +290,11 @@ func (e *Engine) launch(ctx context.Context, run Run) {
 		return
 	}
 	if run.Agent == CodexAgent && run.SessionID != "" {
-		session := Session{Agent: run.Agent, ID: run.SessionID, CWD: run.Worktree, Title: launch.Title, Launcher: "codex-app-server", Owned: true, Managed: true}
-		if err = provider.Reply(ctx, session, Reply{Text: launch.Prompt}); err == nil {
+		session := Session{Agent: run.Agent, ID: run.SessionID, CWD: run.Worktree, Title: launch.Title, Launcher: "codex-app-server", Owned: true, Managed: true, Status: SessionUnknown, Updated: nowMillis()}
+		if err = bind(session); err == nil {
+			err = provider.Reply(ctx, session, Reply{Text: launch.Prompt})
+		}
+		if err == nil {
 			session.Status, session.Updated = SessionActive, nowMillis()
 			err = bind(session)
 		}
@@ -306,6 +322,10 @@ func (e *Engine) launchIssue(run Run, problem error) {
 		if errors.As(problem, &hold) {
 			stored.Phase, stored.StartRequested = phaseSetup, false
 			task.Status, task.Reason, task.ReviewKind = TODO, hold.Reason, ""
+			if hold.Kind == "deferred" {
+				task.Reason, task.RetryAt = "", 0
+				return nil
+			}
 			task.RetryAt = nowMillis() + 15000
 			if hold.Kind == "trust" {
 				task.Status, task.ReviewKind = Review, "trust"

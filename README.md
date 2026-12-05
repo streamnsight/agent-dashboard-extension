@@ -11,6 +11,8 @@ Agent Dashboard tracks local Codex and Claude Code work in VS Code. The Global B
 
 The runner starts as a separate local process and keeps dispatching while VS Code is closed and the Mac is awake. Use **Agent Dashboard: Stop Runner** to stop the scheduler. You can view a project board by running **Agent Dashboard: Open Board** in that project's folder or worktree.
 
+After installing an updated VSIX, use **Stop Runner** and **Start Runner** when you're ready to switch to the bundled runner in that version. The new runner reads the same local project and task history.
+
 ## Publish work and review it
 
 **Check Plan** previews the saved `PLAN.md`, reports validation issues by line, and shows what cards would change. **Publish Plan** activates that exact revision. The command **Agent Dashboard: Open Planning Instructions** provides guidance you can add to a project's `AGENTS.md`.
