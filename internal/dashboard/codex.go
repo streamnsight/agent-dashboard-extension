@@ -47,6 +47,8 @@ type Codex struct {
 	events    map[string]*codexEvents
 }
 
+const codexDaemonLauncher = "codex-daemon"
+
 func newCodex(config ProviderConfig) *Codex {
 	return &Codex{binary: defaultExecutable(CodexAgent, config.Codex), socket: filepath.Join(config.SocketDir, "codex.sock"),
 		dataDir: config.DataDir, signal: config.Signal, events: make(map[string]*codexEvents)}
@@ -99,18 +101,21 @@ func (c *Codex) connected(ctx context.Context) (*rpcSocket, error) {
 			return nil, errors.New("Codex App Server could not start; see logs/codex.log in Agent Dashboard's data folder")
 		}
 	}
-	initialize := map[string]any{"clientInfo": map[string]string{"name": "agent_dashboard", "title": "Agent Dashboard", "version": Version},
-		"capabilities": map[string]bool{"experimentalApi": true}}
-	if err := client.call(ctx, "initialize", initialize, nil); err != nil {
-		_ = client.conn.Close()
-		return nil, err
-	}
-	if err := client.send(map[string]string{"method": "initialized"}); err != nil {
+	if err := initializeCodexRPC(ctx, client, "agent_dashboard"); err != nil {
 		_ = client.conn.Close()
 		return nil, err
 	}
 	c.client = client
 	return client, nil
+}
+
+func initializeCodexRPC(ctx context.Context, client *rpcSocket, name string) error {
+	initialize := map[string]any{"clientInfo": map[string]string{"name": name, "title": "Agent Dashboard", "version": Version},
+		"capabilities": map[string]bool{"experimentalApi": true}}
+	if err := client.call(ctx, "initialize", initialize, nil); err != nil {
+		return err
+	}
+	return client.send(map[string]string{"method": "initialized"})
 }
 
 func (c *Codex) startServer() error {
@@ -237,11 +242,11 @@ func (c *Codex) threadSession(thread codexThread, known Session) Session {
 		_ = json.Unmarshal(thread.Source, &source)
 		if source == "vscode" {
 			result.Launcher = "codex-vscode"
-		} else if source == "cli" || source == "exec" {
+		} else if source == "cli" || source == "exec" || result.Launcher == codexDaemonLauncher {
 			result.Launcher = "codex-cli"
 		}
 	}
-	result.Status = SessionUnknown
+	result.Status, result.Reason = SessionUnknown, ""
 	switch thread.Status.Type {
 	case "active":
 		result.Status = SessionActive
@@ -304,24 +309,27 @@ func (c *Codex) threadSession(thread codexThread, known Session) Session {
 }
 
 func (c *Codex) Inventory(ctx context.Context, tracked []Session) ([]Session, error) {
-	client, err := c.connected(ctx)
-	if err != nil {
-		return nil, err
-	}
 	known := make(map[string]Session, len(tracked))
 	for _, session := range tracked {
 		known[session.ID] = session
+	}
+	result := c.daemonInventory(ctx, known)
+	seen := make(map[string]bool)
+	for _, session := range result {
+		seen[session.ID] = true
+	}
+	client, err := c.connected(ctx)
+	if err != nil {
+		return result, err
 	}
 	var list struct {
 		Data []codexThread `json:"data"`
 	}
 	if err := client.call(ctx, "thread/list", map[string]any{"limit": 100, "archived": false, "currentAccountOnly": true}, &list); err != nil {
-		return nil, err
+		return result, err
 	}
-	seen := make(map[string]bool, len(list.Data))
-	var result []Session
 	for _, thread := range list.Data {
-		if thread.ID != "" {
+		if thread.ID != "" && !seen[thread.ID] {
 			seen[thread.ID] = true
 			result = append(result, c.threadSession(thread, known[thread.ID]))
 		}
@@ -404,6 +412,19 @@ func (c *Codex) readThread(ctx context.Context, client *rpcSocket, session Sessi
 }
 
 func (c *Codex) Details(ctx context.Context, session Session) (SessionDetails, error) {
+	if session.Launcher == codexDaemonLauncher && !session.Owned {
+		probe, cancel := context.WithTimeout(ctx, 3*time.Second)
+		defer cancel()
+		if daemon, err := c.connectDaemon(probe); err == nil {
+			details, readErr := c.readThread(probe, daemon, session, true)
+			_ = daemon.conn.Close()
+			if readErr == nil {
+				details.Session.Launcher = codexDaemonLauncher
+				details.Tests = testEvidence(details.Activity)
+				return details, nil
+			}
+		}
+	}
 	client, err := c.connected(ctx)
 	if err != nil {
 		return SessionDetails{Session: session}, nil

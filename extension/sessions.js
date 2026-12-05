@@ -1,6 +1,7 @@
 'use strict';
 
 const vscode = require('vscode');
+const fs = require('node:fs/promises');
 const path = require('node:path');
 
 class Sessions {
@@ -23,8 +24,15 @@ class Sessions {
       if (session.owned) {
         return this.terminal(session, runtime.codex, ['resume', '--remote', `unix://${runtime.codexSocket}`, session.id]);
       }
+      if (session.launcher === 'codex-daemon' && runtime.codexDaemonSocket) {
+        const endpoint = await fs.realpath(runtime.codexDaemonSocket).catch(() => null);
+        if (endpoint && await fs.stat(endpoint).then(info => info.isSocket(), () => false)) {
+          return this.terminal(session, runtime.codex, ['resume', '--remote', `unix://${endpoint}`, session.id]);
+        }
+      }
       if (!options.terminal && session.launcher === 'codex-vscode' && vscode.extensions.getExtension('openai.chatgpt')) {
-        return vscode.env.openExternal(vscode.Uri.parse(`${vscode.env.uriScheme}://openai.chatgpt/local/${encodeURIComponent(session.id)}`));
+        const uri = vscode.Uri.parse(`${vscode.env.uriScheme}://openai.chatgpt/local/${encodeURIComponent(session.id)}`);
+        if (await vscode.env.openExternal(await vscode.env.asExternalUri(uri))) return true;
       }
       // Commencing a second client for an outside live Codex CLI thread can contend with the original.
       if (session.status === 'active' || session.status === 'waiting') return false;

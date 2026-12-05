@@ -21,12 +21,13 @@ type ServerOptions struct {
 }
 
 type Runtime struct {
-	Version       string `json:"version"`
-	DataDir       string `json:"dataDir"`
-	WorkspacePath string `json:"workspacePath"`
-	CodexSocket   string `json:"codexSocket"`
-	Codex         string `json:"codex"`
-	Claude        string `json:"claude"`
+	Version           string `json:"version"`
+	DataDir           string `json:"dataDir"`
+	WorkspacePath     string `json:"workspacePath"`
+	CodexSocket       string `json:"codexSocket"`
+	CodexDaemonSocket string `json:"codexDaemonSocket,omitempty"`
+	Codex             string `json:"codex"`
+	Claude            string `json:"claude"`
 }
 
 func SocketDirectory(dataDir string) (string, error) {
@@ -92,7 +93,8 @@ func Serve(ctx context.Context, options ServerOptions) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	runtime := Runtime{Version: Version, DataDir: dataDir, WorkspacePath: filepath.Join(dataDir, workspaceName),
-		CodexSocket: filepath.Join(socketDir, "codex.sock"), Codex: defaultExecutable(CodexAgent, options.Codex), Claude: defaultExecutable(ClaudeAgent, options.Claude)}
+		CodexSocket: filepath.Join(socketDir, "codex.sock"), CodexDaemonSocket: codexDaemonSocket(),
+		Codex: defaultExecutable(CodexAgent, options.Codex), Claude: defaultExecutable(ClaudeAgent, options.Claude)}
 	engine := NewEngine(store, ProviderConfig{DataDir: dataDir, SocketDir: socketDir, Codex: runtime.Codex, Claude: runtime.Claude})
 	api := &localAPI{engine: engine, runtime: runtime, executable: options.Executable, stop: cancel}
 	server := &http.Server{Handler: api, ReadHeaderTimeout: 3 * time.Second, IdleTimeout: 12 * time.Second, MaxHeaderBytes: 8192}

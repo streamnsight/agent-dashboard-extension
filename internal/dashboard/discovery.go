@@ -321,7 +321,7 @@ func DiscoveryConfig(binary, data string) map[string]any {
 	quote := func(value string) string { return "'" + strings.ReplaceAll(value, "'", "'\"'\"'") + "'" }
 	command := quote(binary) + " hook --data-dir " + quote(data)
 	hooks := map[string][]any{}
-	for _, event := range []string{"SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "PermissionRequest", "Stop"} {
+	for _, event := range []string{"SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "PermissionRequest", "Stop", "SessionEnd"} {
 		hooks[event] = []any{map[string]any{"hooks": []any{map[string]any{"type": "command", "command": command, "timeout": 3}}}}
 	}
 	return map[string]any{"hooks": hooks}

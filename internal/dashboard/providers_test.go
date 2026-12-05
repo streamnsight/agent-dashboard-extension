@@ -120,6 +120,110 @@ func TestProviderSubscriptionAndClaudeInventory(t *testing.T) {
 	}
 }
 
+func TestCodexDaemonInventoryUsesLiveStateWithoutTakingOwnership(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	root, err := os.MkdirTemp("/tmp", "dashboard-daemon-")
+	must(t, err)
+	t.Cleanup(func() { _ = os.RemoveAll(root) })
+	t.Setenv("CODEX_HOME", filepath.Join(root, "profile"))
+	daemon, managed := filepath.Join(root, "outside.sock"), filepath.Join(root, "codex.sock")
+	must(t, os.MkdirAll(filepath.Dir(codexDaemonSocket()), 0o700))
+	must(t, os.Symlink(daemon, codexDaemonSocket()))
+
+	serveCodexFixture(t, daemon, func(message rpcMessage) string {
+		switch message.Method {
+		case "initialize":
+			return "{}"
+		case "thread/loaded/list":
+			if string(message.Params) != "{}" {
+				t.Error("the native Codex daemon requires an empty params object")
+			}
+			return `{"data":["external","question","child","owned"]}`
+		case "thread/read":
+			switch eventThread(message.Params) {
+			case "external":
+				return `{"thread":{"id":"external","name":"Outside build","source":"cli","status":{"type":"active"},"turns":[{"status":"inProgress","items":[{"id":"activity","type":"agentMessage","text":"Live daemon activity"}]}]}}`
+			case "question":
+				return `{"thread":{"id":"question","name":"Outside question","source":"cli","status":{"type":"active","activeFlags":["waitingOnUserInput"]}}}`
+			case "child":
+				return `{"thread":{"id":"child","name":"Subagent","source":{"subAgent":"review"},"status":{"type":"active"}}}`
+			}
+		}
+		t.Errorf("unexpected passive Codex daemon request %q for %q", message.Method, eventThread(message.Params))
+		return "{}"
+	})
+	serveCodexFixture(t, managed, func(message rpcMessage) string {
+		switch message.Method {
+		case "initialize":
+			return "{}"
+		case "thread/list":
+			return `{"data":[{"id":"external","name":"Outside build","source":"cli","status":{"type":"notLoaded"}},{"id":"owned","name":"Managed work","source":"appServer","status":{"type":"active"}}]}`
+		default:
+			t.Errorf("unexpected managed Codex request %q", message.Method)
+			return "{}"
+		}
+	})
+
+	provider := &Codex{socket: managed, version: "fixture", events: map[string]*codexEvents{}}
+	defer func() {
+		if provider.client != nil {
+			_ = provider.client.conn.Close()
+		}
+	}()
+	owned := Session{ID: "owned", Agent: CodexAgent, Launcher: "codex-app-server", Owned: true}
+	sessions, err := provider.Inventory(ctx, []Session{owned})
+	must(t, err)
+	snapshot := make(map[string]Session)
+	for _, session := range sessions {
+		snapshot[session.ID] = session
+	}
+	if len(sessions) != 3 || snapshot["external"].Status != SessionActive || snapshot["external"].Launcher != codexDaemonLauncher ||
+		snapshot["external"].Owned || snapshot["question"].Status != SessionWaiting || !snapshot["owned"].Owned {
+		t.Fatalf("wrong native daemon and managed inventory: %+v", sessions)
+	}
+	details, err := provider.Details(ctx, snapshot["external"])
+	must(t, err)
+	if len(details.Activity) != 1 || details.Activity[0].Text != "Live daemon activity" {
+		t.Fatalf("missing the original session activity: %+v", details)
+	}
+
+	must(t, os.Remove(codexDaemonSocket()))
+	sessions, err = provider.Inventory(ctx, []Session{owned, snapshot["external"]})
+	must(t, err)
+	if len(sessions) != 2 || sessions[0].ID != "external" || sessions[0].Status != SessionUnknown || sessions[0].Launcher != "codex-cli" {
+		t.Fatalf("missing saved history after the outside daemon disconnected: %+v", sessions)
+	}
+}
+
+func serveCodexFixture(t *testing.T, socket string, respond func(rpcMessage) string) {
+	t.Helper()
+	listener, err := net.Listen("unix", socket)
+	must(t, err)
+	server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		upgrader := websocket.Upgrader{}
+		client, err := upgrader.Upgrade(w, req, nil)
+		if err != nil {
+			return
+		}
+		defer client.Close()
+		for {
+			var message rpcMessage
+			if client.ReadJSON(&message) != nil {
+				return
+			}
+			if len(message.ID) == 0 {
+				continue
+			}
+			if client.WriteJSON(rpcMessage{ID: message.ID, Result: json.RawMessage(respond(message))}) != nil {
+				return
+			}
+		}
+	})}
+	go func() { _ = server.Serve(listener) }()
+	t.Cleanup(func() { _ = server.Close() })
+}
+
 func eventThread(params json.RawMessage) string {
 	var payload struct {
 		ThreadID string `json:"threadId"`

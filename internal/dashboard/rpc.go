@@ -64,7 +64,9 @@ func (r *rpcSocket) read() {
 			return
 		}
 		if message.Method != "" {
-			r.onEvent(r, message)
+			if r.onEvent != nil {
+				r.onEvent(r, message)
+			}
 			continue
 		}
 		key := string(message.ID)
