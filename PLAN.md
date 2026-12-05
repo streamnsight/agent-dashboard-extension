@@ -213,6 +213,13 @@ Graph validation takes `O(tasks + dependency links)` time and space per publish.
 - [x] **ADE-13** Package the extension and runner in one Apple silicon VSIX. Verify installation in a fresh VS Code profile, one task from publish to Done with a simulated worker, and reuse of the same data directory and task history after a package update. Live pilot acceptance depends on `ADE-12`.
 - [ ] **ADE-14** Move a previously discovered session into its project when its folder is registered. Depends on `ADE-10`. Validate it with the Codex conversation implementing this plan.
 
+### 6. Task usage, handoffs, and planning setup
+
+- [ ] **ADE-16** Show provider-reported token usage and available cost on task cards.
+- [ ] **ADE-17** Record a handoff alongside the accepted result in Review.
+- [ ] **ADE-18** Include accepted handoffs when starting dependent work. Depends on `ADE-17`.
+- [ ] **ADE-19** Give each new planning chat the project task-writing instructions.
+
 ### Implementation verification
 
 - Runner tests cover invalid and stale drafts, idempotent publishing, concurrent worktree creation with simulated agents, shared slots, discovery, restart recovery, and Git acceptance before a dependent starts. Before a prepared worktree launches, the runner rechecks dispatch settings, available slots, and the published task definition. Tests cover pausing before and after authorization, retrying a saved Codex session, and zero worker starts over repeated polls with an empty queue or a prerequisite in Review.
@@ -280,6 +287,14 @@ Develop each feature on its own branch and commit it. Test in the relevant envir
 | How many agents may run in parallel? | **5** by default, adjustable in the extension. Confirmed outside activity counts toward the limit on new automatic starts. |
 | When is a code task Done? | After you validate the outcome and its change is available on the integration branch. |
 | Which agents are required for the MVP? | Prove Codex first, then validate Claude Code against the same session and discovery checks before calling the two-agent MVP complete. |
+
+## Proposed next iteration
+
+**Task usage.** Persist provider-reported native session usage for each attributable run. Start with Codex's thread usage events and display the task total on the card, with the breakdown and attempts in its details. Track cumulative counters across replay and reconnect. If the provider supplies an attributable cost, show its unit and label estimates. An unavailable cost or usage count appears as unavailable. [Codex App Server usage events](https://learn.chatgpt.com/docs/app-server#turn-events) · [How Codex reports costs](https://help.openai.com/en/articles/20001478-reviewing-work-and-codex-usage-and-using-personal-analytics-in-chatgpt-desktop)
+
+**Continuity across tasks.** Keep the same session for a card's follow-ups. Start each successor in its own session and Git worktree. In its normal completion response, the worker drafts a short handoff covering what changed, decisions, verification, and caveats. The reviewer can edit it before acceptance. Store the accepted handoff with that result in the runner's database. After its prerequisites are Done, the successor receives the relevant handoffs, integration references, and links to the prerequisite cards, together with the code on the integration branch. A concise, bounded handoff keeps each worker focused and travels between agent providers.
+
+**Planning setup.** Extend **New Project Plan** to give a new pinned **Planning Chat** the bundled project-planning instructions. Reuse the existing planning guidance for chats you pin yourself. The planner clarifies the project, drafts tasks with stable IDs, dependencies, and acceptance criteria in that project's `PLAN.md`, and directs the user to **Check Plan**. The user reviews the preview and explicitly publishes. Bundled instructions teach the workflow, and the runner validates the format and dependency graph before activating work. A reusable skill can bring the same planning workflow to chats started outside the dashboard. [Codex project instructions](https://learn.chatgpt.com/docs/agent-configuration/agents-md) · [Agent skills](https://learn.chatgpt.com/docs/build-skills)
 
 ## Tasks
 
@@ -464,3 +479,55 @@ Make the board explain why an eligible TODO card is waiting. Use the existing pa
 - The Codex hold explains that ChatGPT sign-in is active and shared workspace credits may apply. The message makes the reason for waiting clear in plain language.
 - A card with unfinished prerequisites continues to show their IDs.
 - Verify the display with an empty queue and with ready and blocked cards, using targeted tests.
+
+### ADE-16 Show usage on task cards
+
+- Depends on: ADE-08
+- Agent: codex
+
+Record task-attributable usage from native Codex events. Show a token total on the card and the available input, cached input, output, and attempt breakdown in the details. Display attributable provider-reported cost in its reported unit when available.
+
+#### Acceptance criteria
+
+- A resumed task counts its recorded turns and attempts once across repeated events and runner restarts.
+- The details identify partial or unavailable usage for old or imported sessions whose activity cannot be attributed to the card.
+- Optional credits or currency retain their units and any estimate label. Tests verify token-only, cost-present, and unavailable results.
+
+### ADE-17 Record a reviewed handoff
+
+- Depends on: ADE-09
+- Agent: codex
+
+Ask the worker to draft a handoff in its usual completion response. Let the reviewer edit it in final Review, then save the accepted text with the task result, source run, and integration commit or accepted deliverable.
+
+#### Acceptance criteria
+
+- A reviewer can verify and record decisions, changed files, test results, and open caveats.
+- The accepted handoff and associated result remain available after the runner restarts.
+- A superseded attempt remains auditable, and the current task uses the result accepted for its current definition.
+
+### ADE-18 Pass accepted handoffs to dependent workers
+
+- Depends on: ADE-07, ADE-17
+- Agent: codex
+
+Assemble the successor's opening prompt from its task, the approved repository state, and a bounded handoff from each prerequisite. Include references to the source cards and their accepted commits or deliverables. For earlier Done cards, use their available acceptance evidence.
+
+#### Acceptance criteria
+
+- A successor receives both handoffs when it depends on two separately completed cards and starts from a checkout that contains their accepted changes.
+- A prerequisite in Review keeps the successor queued. Follow-ups to an already running card return to its existing session.
+- A successor has one traceable set of prerequisite results per run. Test that recovery after restart and later plan edits preserve that record.
+
+### ADE-19 Guide the first planning chat
+
+- Depends on: ADE-05, ADE-09
+- Agent: codex
+
+Provide the bundled planning instructions when a user opens a new dashboard-created planning chat. Give a user who pins an existing chat access to the same instructions. Keep the chosen folder's existing project files and use its own `PLAN.md`.
+
+#### Acceptance criteria
+
+- A first-time user can use **New Project Plan**, open the correct pinned chat, and get the instructions before sending a planning brief.
+- The planner writes valid tasks with stable IDs, dependencies, and verifiable acceptance criteria under one `## Tasks` heading.
+- **Check Plan** catches an invalid dependency, shows valid draft changes for the chosen project, and leaves publication to the user's **Publish Plan** action.
