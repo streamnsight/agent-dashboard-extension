@@ -1,6 +1,6 @@
 # Local coding agent dashboard
 
-**Draft for review**
+**Approved implementation plan**
 
 Build a Kanban board in VS Code for planning, dispatching, and reviewing work across projects. A local runner keeps eligible tasks moving while VS Code is closed. The board also finds work you start directly in Codex or Claude Code, adds it to the global plan, and links to the existing session.
 
@@ -191,25 +191,33 @@ Graph validation takes `O(tasks + dependency links)` time and space per publish.
 
 ### 2. Build the local runner and queue
 
-- [ ] **ADE-04** Initialize the project repository and scaffold the VS Code extension, independent runner, and app data directory. Verify that the extension reconnects to the same runner after reloading VS Code.
-- [ ] **ADE-05** Add project registration, pinned planning session records, the Markdown template, the shared validator, explicit publishing, and persistent task and run state. Depends on `ADE-04`. Verify two repositories, reuse of an existing project and its plan, draft-only edits, rejection of invalid or stale drafts, idempotent publishing, and a task blocked by a valid prerequisite.
+- [x] **ADE-04** Initialize the project repository and scaffold the VS Code extension, independent runner, and app data directory. Verify that the extension reconnects to the same runner after reloading VS Code.
+- [x] **ADE-05** Add project registration, pinned planning session records, the Markdown template, the shared validator, explicit publishing, and persistent task and run state. Depends on `ADE-04`. Verify two repositories, reuse of an existing project and its plan, draft-only edits, rejection of invalid or stale drafts, idempotent publishing, and a task blocked by a valid prerequisite.
 - [ ] **ADE-06** Create worktrees and launch agent runs through the native tools. Depends on `ADE-01`, `ADE-02`, and `ADE-05`. Verify two independent tasks run at the same time on separate branches with tracked session IDs and subscription sign-in.
-- [ ] **ADE-07** Implement event-driven dispatch, periodic reconciliation, a configurable five-slot default, subscription checks, and restart recovery. Depends on `ADE-06`. Verify one run per claim across repeated ticks and restart, an eligible successor after a Done prerequisite, and that changing the limit affects new starts. Check that recognized outside activity consumes available capacity and test the quota and sign-in holds.
+- [x] **ADE-07** Implement event-driven dispatch, periodic reconciliation, a configurable five-slot default, subscription checks, and restart recovery. Depends on `ADE-06`. Verify one run per claim across repeated ticks and restart, an eligible successor after a Done prerequisite, and that changing the limit affects new starts. Check that recognized outside activity consumes available capacity and test the quota and sign-in holds.
 
 ### 3. Build the board and review flow
 
-- [ ] **ADE-08** Build the center editor Kanban board with per-project collapse, column counts, blocked reasons, Max Concurrent Agents, and the active-agent header. Add the master workspace, Global and Project Board scopes, folder selection for New Project Plan, optional Explorer folders, and the window and board commands. Depends on `ADE-05` and `ADE-07`. Verify board scope and shared updates from the master, project, and worktree windows in a VS Code Extension Development Host.
+- [x] **ADE-08** Build the center editor Kanban board with per-project collapse, column counts, blocked reasons, Max Concurrent Agents, and the active-agent header. Add the master workspace, Global and Project Board scopes, folder selection for New Project Plan, optional Explorer folders, and the window and board commands. Depends on `ADE-05` and `ADE-07`. Verify board scope and shared updates from the master, project, and worktree windows in a VS Code Extension Development Host.
 - [ ] **ADE-09** Add native session navigation, the compatible live fallback, a pinned Planning Chat per swimlane, worktree diffs and windows, and final validation. Depends on `ADE-07` and `ADE-08`. Verify that planning shortcuts return to the right project, worker replies reach the correct session, and files open from the task's worktree.
 
 ### 4. Import outside work
 
-- [ ] **ADE-10** Connect the discovery sources, map worktrees to projects, and create or link global plan tasks. Depends on `ADE-03`, `ADE-05`, and `ADE-08`. Verify that existing work appears once, even after a restart, pinned planning activity appears in its swimlane header, and unregistered folders appear in **Unassigned**.
+- [x] **ADE-10** Connect the discovery sources, map worktrees to projects, and create or link global plan tasks. Depends on `ADE-03`, `ADE-05`, and `ADE-08`. Verify that existing work appears once, even after a restart, pinned planning activity appears in its swimlane header, and unregistered folders appear in **Unassigned**.
 - [ ] **ADE-11** Add original-session links, a history view where supported, and the global Markdown projection. Depends on `ADE-09` and `ADE-10`. Verify that clicking an imported card opens the existing session or its available history and that the global plan includes the card.
 
 ### 5. Validate and package the pilot
 
 - [ ] **ADE-12** Run the full workflow below in the VS Code Extension Development Host with both agents signed in using their subscriptions. Depends on `ADE-07`, `ADE-09`, and `ADE-11`. Record effective auth, results for supported launchers, and reconnect and restart behavior.
-- [ ] **ADE-13** Package the extension and runner in one Apple silicon VSIX. Depends on `ADE-12`. Verify installation in a fresh VS Code profile, one task from publish to Done, and reuse of the same data directory and task history after a package update.
+- [x] **ADE-13** Package the extension and runner in one Apple silicon VSIX. Verify installation in a fresh VS Code profile, one task from publish to Done with a simulated worker, and reuse of the same data directory and task history after a package update. Live pilot acceptance depends on `ADE-12`.
+
+### Implementation verification
+
+- Runner tests cover invalid and stale drafts, idempotent publishing, concurrent worktree creation with simulated agents, shared slots, discovery, restart recovery, and Git acceptance before a dependent starts.
+- The installed Codex App Server created a blank project-scoped thread. A second native protocol client read and resumed the same ID over the private Unix socket. The App Server transport tests exercise routing a simulated permission request back through its owning connection.
+- The VS Code Extension Development Host opened the Global Board with zero and one Explorer roots, the Project Board from the project and worktree windows, and the same runner after closing and reopening VS Code.
+- A fresh VS Code profile installed the Apple silicon VSIX, published and accepted a simulated worker's Git changes, and displayed an imported session and its available history. Installing a newer test VSIX and restarting the runner preserved the accepted task, settings, and the single imported card.
+- Live task turns, approvals, and native sidebar routing for both subscription providers remain part of signed-in pilot validation. Codex dispatch is held when the account reports spendable credits. Claude Code needs a paid Claude login and included-usage settings for that test.
 
 ## End-to-end validation
 

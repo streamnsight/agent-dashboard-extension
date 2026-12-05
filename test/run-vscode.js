@@ -1,0 +1,103 @@
+'use strict';
+
+const fs = require('node:fs/promises');
+const path = require('node:path');
+const { execFileSync } = require('node:child_process');
+const { runTests, resolveCliPathFromVSCodeExecutablePath } = require('@vscode/test-electron');
+const { Runner } = require('../extension/runner');
+
+async function main() {
+  const root = await fs.mkdtemp('/tmp/agent-dashboard-vscode-');
+  const sourcePath = path.resolve(__dirname, '..');
+  const [initialPackage, updatePackage] = process.argv.slice(2).map(filename => path.resolve(filename));
+  const extensionDevelopmentPath = initialPackage ? path.join(root, 'test-driver') : sourcePath;
+  const extensionTestsPath = path.join(__dirname, 'vscode.js');
+  const dataDir = path.join(root, 'state');
+  const master = path.join(dataDir, 'Dashboard.code-workspace');
+  const first = path.join(root, 'site');
+  const second = path.join(root, 'elsewhere', 'tool');
+  const worktree = path.join(root, 'site-worktree');
+  const vscodeExecutablePath = process.env.VSCODE_EXECUTABLE_PATH || '/Applications/Visual Studio Code.app/Contents/MacOS/Code';
+  const extensions = path.join(root, 'extensions');
+  const claude = path.join(root, 'claude-fixture');
+  const claudeState = path.join(root, 'claude-state.json');
+  const prior = process.env.AGENT_DASHBOARD_DATA_DIR;
+  const electronAsNode = process.env.ELECTRON_RUN_AS_NODE;
+  delete process.env.ELECTRON_RUN_AS_NODE;
+  process.env.AGENT_DASHBOARD_DATA_DIR = dataDir;
+  const runner = new Runner(sourcePath, () => ({}));
+  try {
+    await fs.mkdir(dataDir, { recursive: true });
+    await fs.writeFile(master, '{"folders":[]}');
+    await fs.copyFile(path.join(__dirname, 'fixtures', 'claude.js'), claude);
+    await fs.chmod(claude, 0o700);
+    const unassigned = path.join(root, 'unassigned');
+    await fs.mkdir(unassigned);
+    await fs.writeFile(claudeState, JSON.stringify([{
+      id: 'outside', sessionId: 'outside-fixture', name: 'Outside test session', cwd: unassigned,
+      kind: 'background', state: 'working', startedAt: Date.now()
+    }]));
+    if (initialPackage) {
+      await fs.mkdir(extensionDevelopmentPath);
+      await fs.writeFile(path.join(extensionDevelopmentPath, 'package.json'), JSON.stringify({
+        name: 'agent-dashboard-test-driver', publisher: 'local-agent-tools', version: '0.0.1', engines: { vscode: '^1.96.0' }, main: 'index.js'
+      }));
+      await fs.writeFile(path.join(extensionDevelopmentPath, 'index.js'), 'exports.activate = () => {};\n');
+      install(initialPackage);
+    }
+    for (const directory of [first, second]) {
+      await fs.mkdir(directory, { recursive: true });
+      git(directory, ['init', '-b', 'main']);
+      git(directory, ['config', 'user.name', 'Dashboard test']);
+      git(directory, ['config', 'user.email', 'dashboard-test@example.invalid']);
+      git(directory, ['-c', 'commit.gpgsign=false', 'commit', '--allow-empty', '-m', 'Initialize project']);
+    }
+    git(first, ['worktree', 'add', '-b', 'test/worktree', worktree]);
+    const common = { AGENT_DASHBOARD_DATA_DIR: dataDir, AGENT_DASHBOARD_TEST_FIRST: first, AGENT_DASHBOARD_TEST_SECOND: second,
+      AGENT_DASHBOARD_TEST_CLAUDE_STATE: claudeState };
+    for (const [scope, folder] of [['master', master], ['project', first], ['worktree', worktree], ['masterWithFolder', master]]) {
+      console.log(`Testing VS Code ${scope} window`);
+      const userData = path.join(root, `profile-${scope}`);
+      await fs.mkdir(path.join(userData, 'User'), { recursive: true });
+      await fs.writeFile(path.join(userData, 'User', 'settings.json'), JSON.stringify({
+        'agentDashboard.codexExecutable': path.join(root, 'no-codex'),
+        'agentDashboard.claudeExecutable': claude,
+        'workbench.startupEditor': 'none', 'telemetry.telemetryLevel': 'off', 'window.restoreWindows': 'none'
+      }));
+      let updatedVersion = '';
+      if (scope === 'masterWithFolder') {
+        await fs.writeFile(master, JSON.stringify({ folders: [{ path: first }] }));
+        if (updatePackage) {
+          await stopRunner();
+          install(updatePackage);
+          updatedVersion = JSON.parse(execFileSync('unzip', ['-p', updatePackage, 'extension/package.json'], { encoding: 'utf8' })).version;
+        }
+      }
+      await runTests({ vscodeExecutablePath, extensionDevelopmentPath, extensionTestsPath,
+        launchArgs: [folder, '--user-data-dir', userData, '--extensions-dir', extensions, '--skip-welcome', '--disable-workspace-trust'],
+        extensionTestsEnv: { ...common, AGENT_DASHBOARD_TEST_SCOPE: scope, AGENT_DASHBOARD_TEST_UPDATED_VERSION: updatedVersion } });
+    }
+  } finally {
+    await stopRunner();
+    if (prior === undefined) delete process.env.AGENT_DASHBOARD_DATA_DIR;
+    else process.env.AGENT_DASHBOARD_DATA_DIR = prior;
+    if (electronAsNode !== undefined) process.env.ELECTRON_RUN_AS_NODE = electronAsNode;
+    await fs.rm(root, { recursive: true, force: true });
+  }
+
+  function install(filename) {
+    const cli = resolveCliPathFromVSCodeExecutablePath(vscodeExecutablePath);
+    execFileSync(cli, ['--user-data-dir', path.join(root, 'installer'), '--extensions-dir', extensions, '--install-extension', filename, '--force'], { stdio: 'inherit' });
+  }
+
+  async function stopRunner() {
+    if (await runner.health()) await runner.call('stop');
+    for (let attempt = 0; attempt < 30 && await runner.health(); attempt++) await new Promise(resolve => setTimeout(resolve, 60));
+  }
+}
+
+function git(cwd, args) {
+  return execFileSync('git', args, { cwd, stdio: 'pipe' });
+}
+
+main().catch(error => { console.error(error); process.exitCode = 1; });

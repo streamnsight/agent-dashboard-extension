@@ -1,0 +1,451 @@
+'use strict';
+
+const vscode = require('vscode');
+const fs = require('node:fs/promises');
+const path = require('node:path');
+const crypto = require('node:crypto');
+const { Runner } = require('./runner');
+const { Sessions } = require('./sessions');
+
+const panelType = 'agentDashboard.board';
+const agents = [{ label: 'Codex', id: 'codex' }, { label: 'Claude Code', id: 'claude' }];
+
+function activate(context) {
+  const controller = new Dashboard(context);
+  const commands = {
+    openBoard: () => controller.open(),
+    openGlobalBoard: () => controller.open(''),
+    openMaster: () => controller.openMaster(),
+    startRunner: () => controller.start(),
+    stopRunner: () => controller.stop(),
+    newProject: () => controller.newProject(),
+    checkPlan: () => controller.checkPlan(),
+    publishPlan: () => controller.checkPlan(),
+    globalPlan: () => controller.openFile(path.join(controller.runner.dataDir, 'GLOBAL_PLAN.md')),
+    discoverySetup: () => controller.discoverySetup(),
+    planningInstructions: () => controller.openFile(path.join(context.extensionPath, 'templates', 'AGENTS.md'))
+  };
+  for (const [name, action] of Object.entries(commands)) {
+    context.subscriptions.push(vscode.commands.registerCommand(`agentDashboard.${name}`, () => controller.guard(action)));
+  }
+  context.subscriptions.push(vscode.window.registerWebviewPanelSerializer(panelType, {
+    deserializeWebviewPanel: (panel, state) => controller.bind(panel, typeof state?.projectId === 'string' ? state.projectId : '')
+  }));
+  context.subscriptions.push(vscode.workspace.registerTextDocumentContentProvider('agent-dashboard-base', {
+    provideTextDocumentContent: uri => {
+      const options = JSON.parse(uri.query);
+      return options.empty ? '' : controller.runner.call('originalFile', { taskKey: options.taskKey, path: options.path });
+    }
+  }));
+  context.subscriptions.push(vscode.workspace.onDidSaveTextDocument(document => controller.planSaved(document)));
+  context.subscriptions.push(vscode.workspace.onDidChangeWorkspaceFolders(() => controller.guard(() => controller.resumeNewProject())));
+  if (controller.isMaster()) void controller.guard(async () => {
+    await controller.open('');
+    await controller.resumeNewProject();
+  });
+  if (context.extensionMode === vscode.ExtensionMode.Test) return controller;
+}
+
+class Dashboard {
+  constructor(context) {
+    this.context = context;
+    this.panels = new Map();
+    this.sessions = new Sessions(context);
+    this.runner = new Runner(context.extensionPath, () => {
+      const config = vscode.workspace.getConfiguration('agentDashboard');
+      return { codex: config.get('codexExecutable'), claude: config.get('claudeExecutable') };
+    });
+  }
+
+  async guard(work) {
+    try { return await work(); } catch (error) { void vscode.window.showErrorMessage(`Agent Dashboard: ${error.message}`); }
+  }
+
+  isMaster() {
+    const current = vscode.workspace.workspaceFile;
+    if (current?.scheme !== 'file') return false;
+    const expected = path.join(this.runner.dataDir, 'Dashboard.code-workspace');
+    return path.resolve(current.fsPath) === path.resolve(expected) || current.fsPath.replace(/^\/private\/tmp\//, '/tmp/') === expected.replace(/^\/private\/tmp\//, '/tmp/');
+  }
+
+  async defaultScope() {
+    if (this.isMaster() || vscode.workspace.workspaceFolders?.length !== 1) return '';
+    const folder = vscode.workspace.workspaceFolders[0].uri;
+    if (folder.scheme !== 'file' || !(await this.runner.health())) return '';
+    const project = await this.runner.call('resolveProject', { path: folder.fsPath });
+    return project?.id || '';
+  }
+
+  async open(scope) {
+    const projectId = scope ?? await this.defaultScope();
+    const known = this.panels.get(projectId);
+    if (known) {
+      known.panel.reveal(vscode.ViewColumn.One);
+      return known;
+    }
+    const panel = vscode.window.createWebviewPanel(panelType, projectId ? 'Project Board' : 'Global Board', vscode.ViewColumn.One, this.webviewOptions());
+    return this.bind(panel, projectId);
+  }
+
+  async openMaster() {
+    const file = await this.runner.workspaceFile();
+    if (this.isMaster()) return this.open('');
+    return vscode.commands.executeCommand('vscode.openFolder', vscode.Uri.file(file), { forceNewWindow: true });
+  }
+
+  webviewOptions() {
+    return { enableScripts: true, localResourceRoots: [vscode.Uri.joinPath(this.context.extensionUri, 'media')] };
+  }
+
+  bind(panel, projectId) {
+    panel.webview.options = this.webviewOptions();
+    const connection = { panel, projectId, state: null, preview: null, detail: null, disposed: false };
+    this.panels.set(projectId, connection);
+    const receive = panel.webview.onDidReceiveMessage(message => {
+      void this.onMessage(connection, message).catch(error => this.post(connection, { type: 'error', message: error.message }));
+    });
+    const visible = panel.onDidChangeViewState(event => {
+      if (event.webviewPanel.visible) void this.refresh(connection);
+    });
+    const refresh = setInterval(() => {
+      if (panel.visible) void this.refresh(connection);
+    }, 1800);
+    panel.onDidDispose(() => {
+      clearInterval(refresh);
+      receive.dispose();
+      visible.dispose();
+      if (this.panels.get(projectId) === connection) this.panels.delete(projectId);
+      connection.disposed = true;
+    });
+    const nonce = crypto.randomBytes(20).toString('hex');
+    const asset = name => panel.webview.asWebviewUri(vscode.Uri.joinPath(this.context.extensionUri, 'media', name));
+    panel.webview.html = `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src ${panel.webview.cspSource}; script-src 'nonce-${nonce}';">
+  <link rel="stylesheet" href="${asset('board.css')}">
+  <title>Agent Dashboard</title>
+</head>
+<body data-project-id="${/^[a-f0-9]{20}$/.test(projectId) ? projectId : ''}">
+  <main id="board" aria-label="Agent Dashboard"></main>
+  <div id="notice" role="status" aria-live="polite"></div>
+  <div id="drawer" hidden></div>
+  <script nonce="${nonce}" src="${asset('board.js')}"></script>
+</body>
+</html>`;
+    return connection;
+  }
+
+  post(connection, message) {
+    if (!connection.disposed) return connection.panel.webview.postMessage(message);
+  }
+
+  async refresh(connection) {
+    if (connection.fetching || connection.disposed) return;
+    connection.fetching = true;
+    try {
+      const state = await this.runner.call('board', { projectId: connection.projectId }, 3000);
+      connection.state = state;
+      const resolved = state.projects[connection.projectId];
+      connection.panel.title = resolved ? `${resolved.name} Board` : 'Global Board';
+      const serialized = JSON.stringify(state);
+      if (connection.lastState !== serialized) {
+        connection.lastState = serialized;
+        await this.post(connection, { type: 'board', state });
+      }
+      if (connection.detail) void this.showDetails(connection, connection.detail, false).catch(() => {});
+    } catch {
+      connection.state = null;
+      if (connection.lastState !== 'offline') {
+        connection.lastState = 'offline';
+        await this.post(connection, { type: 'offline' });
+      }
+    } finally {
+      connection.fetching = false;
+    }
+  }
+
+  async start() {
+    const runtime = await vscode.window.withProgress({ location: vscode.ProgressLocation.Window, title: 'Starting Agent Dashboard runner' }, () => this.runner.start());
+    this.refreshAll();
+    return runtime;
+  }
+
+  async stop() {
+    const running = await this.runner.health();
+    if (running) await this.runner.call('stop');
+  }
+
+  refreshAll() {
+    for (const connection of this.panels.values()) void this.refresh(connection);
+  }
+
+  async requireRunner() {
+    const active = await this.runner.health();
+    if (active) return active;
+    const choice = await vscode.window.showInformationMessage('Start the local Agent Dashboard runner?', 'Start Runner');
+    return choice ? this.start() : null;
+  }
+
+  async newProject() {
+    const runtime = await this.requireRunner();
+    if (!runtime) return;
+    const location = await vscode.window.showQuickPick([
+      { label: 'Use an existing folder', existing: true }, { label: 'Create a project folder', existing: false }
+    ], { title: 'New Project Plan' });
+    if (!location) return;
+    const [parent] = (await vscode.window.showOpenDialog({
+      canSelectFolders: true, canSelectFiles: false, canSelectMany: false,
+      openLabel: location.existing ? 'Select Project Folder' : 'Select Parent Folder'
+    })) || [];
+    if (!parent || parent.scheme !== 'file') return;
+    let directory = parent.fsPath;
+    if (!location.existing) {
+      const name = await vscode.window.showInputBox({ title: 'Project folder name', validateInput: value => {
+        if (!value.trim() || ['.', '..'].includes(value.trim()) || /[/\u0000]/.test(value)) return 'Enter one folder name.';
+      } });
+      if (!name) return;
+      directory = path.join(directory, name.trim());
+    }
+    const agent = await vscode.window.showQuickPick(agents, { title: 'Planning agent' });
+    if (!agent) return;
+    if (!location.existing) await fs.mkdir(directory);
+    const project = await this.runner.call('register', { path: directory, agent: agent.id });
+    const connection = await this.open('');
+    await this.refresh(connection);
+    if (this.isMaster() && !vscode.workspace.workspaceFolders?.some(folder => folder.uri.fsPath === project.path)) {
+      const explorer = await vscode.window.showQuickPick([
+        { label: 'Show on Board', add: false }, { label: 'Show on Board and Add to Master Explorer', add: true }
+      ], { title: 'Project folder in the master workspace' });
+      if (explorer?.add) {
+        const start = vscode.workspace.workspaceFolders?.length || 0;
+        await this.context.workspaceState.update('pendingProjectPlan', { project, agent: agent.id });
+        if (vscode.workspace.updateWorkspaceFolders(start, 0, { uri: vscode.Uri.file(project.path), name: project.name })) return project;
+        await this.context.workspaceState.update('pendingProjectPlan', undefined);
+      }
+    }
+    await this.openNewProjectPlan(project, agent.id, runtime);
+    return project;
+  }
+
+  async resumeNewProject() {
+    const pending = this.context.workspaceState.get('pendingProjectPlan');
+    if (!pending || !this.isMaster() || this.resumingProject) return;
+    this.resumingProject = true;
+    try {
+      const runtime = await this.runner.health();
+      if (runtime) {
+        await this.context.workspaceState.update('pendingProjectPlan', undefined);
+        await this.openNewProjectPlan(pending.project, pending.agent, runtime);
+      }
+    } finally {
+      this.resumingProject = false;
+    }
+  }
+
+  async openNewProjectPlan(project, agent, runtime) {
+    await this.openFile(path.join(project.path, 'PLAN.md'));
+    const session = await this.runner.call('planning', { projectId: project.id, agent });
+    await this.sessions.open(session, runtime);
+  }
+
+  async openFile(filename) {
+    const document = await vscode.workspace.openTextDocument(vscode.Uri.file(filename));
+    return vscode.window.showTextDocument(document, { viewColumn: vscode.ViewColumn.One });
+  }
+
+  async openFolder(filename) {
+    await fs.access(filename);
+    return vscode.commands.executeCommand('vscode.openFolder', vscode.Uri.file(filename), { forceNewWindow: true });
+  }
+
+  async chooseProject() {
+    const runtime = await this.requireRunner();
+    if (!runtime) return null;
+    const scope = await this.defaultScope();
+    const state = await this.runner.call('board');
+    if (state.projects[scope]) return state.projects[scope];
+    const items = Object.values(state.projects).map(project => ({ label: project.name, description: project.path, project }));
+    if (!items.length) throw new Error('Register a project with New Project Plan.');
+    return (await vscode.window.showQuickPick(items, { title: 'Select a project' }))?.project;
+  }
+
+  async checkPlan() {
+    const project = await this.chooseProject();
+    if (!project) return;
+    const connection = await this.open(await this.defaultScope());
+    return this.preview(connection, project.id);
+  }
+
+  async preview(connection, projectId) {
+    const plan = await this.runner.call('preview', { projectId });
+    connection.preview = projectId;
+    connection.detail = null;
+    await this.post(connection, { type: 'preview', projectId, plan, projectName: connection.state?.projects[projectId]?.name });
+  }
+
+  async planSaved(document) {
+    if (document.uri.scheme !== 'file' || path.basename(document.uri.fsPath) !== 'PLAN.md') return;
+    const filename = await fs.realpath(document.uri.fsPath).catch(() => document.uri.fsPath);
+    for (const connection of this.panels.values()) {
+      const project = connection.state?.projects[connection.preview];
+      if (project && path.join(project.path, 'PLAN.md') === filename) void this.preview(connection, project.id).catch(() => {});
+    }
+  }
+
+  async planning(project, choose) {
+    const runtime = await this.runner.health();
+    if (!runtime) throw new Error('Start the runner to open the planning chat.');
+    let selection = { projectId: project.id };
+    if (choose) {
+      const options = await this.runner.call('planningChoices', { projectId: project.id });
+      const items = [{ label: 'Start a new planning chat', newChat: true }, ...(options || []).map(session => ({
+        label: session.title || session.id, description: `${session.agent} · ${session.id}`, session
+      }))];
+      const item = await vscode.window.showQuickPick(items, { title: 'Pin a planning chat' });
+      if (!item) return;
+      if (item.newChat) {
+        const agent = await vscode.window.showQuickPick(agents, { title: 'Planning agent' });
+        if (!agent) return;
+        selection = { ...selection, agent: agent.id, replace: true };
+      } else {
+        selection = { ...selection, agent: item.session.agent, sessionId: item.session.id };
+      }
+    }
+    const session = await this.runner.call('planning', selection);
+    if (!(await this.sessions.open(session, runtime))) {
+      void vscode.window.showInformationMessage(`Open the saved ${session.agent} planning conversation ${session.title || session.id} in its native session picker.`);
+    }
+  }
+
+  async projectSettings(project) {
+    const agent = await vscode.window.showQuickPick(agents.map(item => ({ ...item, description: item.id === project.defaultAgent ? 'Current' : '' })), { title: 'Default worker agent' });
+    if (!agent) return;
+    const branch = await vscode.window.showInputBox({ title: 'Local Git integration branch', value: project.integrationBranch || '', placeHolder: 'Use the project default' });
+    if (branch === undefined) return;
+    await this.runner.call('projectSettings', { projectId: project.id, agent: agent.id, branch: branch.trim() });
+  }
+
+  async discoverySetup() {
+    if (!(await this.requireRunner())) return;
+    const config = await this.runner.call('discoveryConfig');
+    const document = await vscode.workspace.openTextDocument({ language: 'json', content: JSON.stringify(config, null, 2) + '\n' });
+    await vscode.window.showTextDocument(document);
+    void vscode.window.showInformationMessage('Merge these hooks into your Codex hooks.json to observe sessions from other Codex clients.');
+  }
+
+  async showDetails(connection, key, open = true) {
+    const task = connection.state?.tasks[key];
+    if (!task) return;
+    connection.detail = key;
+    connection.preview = null;
+    if (connection.fetchingDetail && !open) return;
+    const run = connection.state.runs[task.runId];
+    const request = Symbol(key);
+    connection.fetchingDetail = request;
+    try {
+      const session = run?.sessionId ? connection.state.sessions[`${run.agent}:${run.sessionId}`] : null;
+      if (open) await this.post(connection, { type: 'details', key, task, run, details: { session } });
+      const details = run?.sessionId ? await this.runner.call('details', { taskKey: key }).catch(() => ({ session })) : {};
+      if (connection.detail === key && connection.fetchingDetail === request) await this.post(connection, { type: 'details', key, task, run, details });
+    } finally {
+      if (connection.fetchingDetail === request) connection.fetchingDetail = false;
+    }
+  }
+
+  async openSession(connection, task, terminal = false) {
+    const run = connection.state?.runs[task.runId];
+    const session = run?.sessionId && connection.state.sessions[`${run.agent}:${run.sessionId}`];
+    const runtime = await this.runner.health();
+    if (session && runtime && await this.sessions.open(session, runtime, { terminal })) return;
+    if (run && task.reviewKind === 'trust' && runtime) return this.sessions.trust(run, runtime);
+    return this.showDetails(connection, task.key);
+  }
+
+  async showChanges(connection, task) {
+    const run = connection.state.runs[task.runId];
+    if (!run?.worktree) throw new Error('No worktree is recorded for this task.');
+    const files = await this.runner.call('changes', { taskKey: task.key });
+    if (!files?.length) return vscode.window.showInformationMessage('There are no Git changes in this checkout.');
+    const selected = await vscode.window.showQuickPick(files.map(file => ({ label: file.path, description: file.status, file })), { title: 'Changes in ' + task.spec.id });
+    if (!selected) return;
+    const file = selected.file;
+    const virtual = empty => vscode.Uri.from({ scheme: 'agent-dashboard-base', path: `/${file.path}`, query: JSON.stringify({ taskKey: task.key, path: file.path, empty, runId: run.id }) });
+    const before = virtual(['A', '?'].includes(file.status));
+    const after = file.status === 'D' ? virtual(true) : vscode.Uri.file(path.join(run.worktree, file.path));
+    await vscode.commands.executeCommand('vscode.diff', before, after, `${file.path} · ${task.spec.id}`, { viewColumn: vscode.ViewColumn.One });
+  }
+
+  async accept(task) {
+    const kind = await vscode.window.showQuickPick([
+      { label: 'Record an integration commit', commit: true }, { label: 'Record an accepted deliverable', commit: false }
+    ], { title: `Accept ${task.spec.id}` });
+    if (!kind) return;
+    const value = await vscode.window.showInputBox({ title: kind.commit ? 'Integration commit SHA' : 'Accepted deliverable', ignoreFocusOut: true });
+    if (!value?.trim()) return;
+    await this.runner.call('accept', { taskKey: task.key, [kind.commit ? 'commit' : 'deliverable']: value });
+  }
+
+  async link(task) {
+    const state = await this.runner.call('board');
+    const candidates = Object.values(state.tasks).filter(candidate => candidate.published && candidate.status === 'todo' && !candidate.runId && (!task.projectId || candidate.projectId === task.projectId));
+    if (!candidates.length) throw new Error('There are no unclaimed published tasks available to link.');
+    const target = await vscode.window.showQuickPick(candidates.map(candidate => ({
+      label: `${candidate.spec.id} ${candidate.spec.title}`, description: state.projects[candidate.projectId]?.name, key: candidate.key
+    })), { title: 'Link session to a published task' });
+    if (target) await this.runner.call('link', { taskKey: task.key, targetKey: target.key });
+  }
+
+  async onMessage(connection, msg) {
+    const task = connection.state?.tasks[msg.taskKey];
+    const project = connection.state?.projects[msg.projectId];
+    switch (msg.type) {
+      case 'ready': connection.lastState = undefined; await this.refresh(connection); return;
+      case 'start': await this.start(); break;
+      case 'globalPlan': await this.openFile(path.join(this.runner.dataDir, 'GLOBAL_PLAN.md')); break;
+      case 'global': await this.open(''); break;
+      case 'newProject': await this.newProject(); break;
+      case 'close': connection.preview = null; connection.detail = null; break;
+      case 'plan': if (project) await this.openFile(path.join(project.path, 'PLAN.md')); break;
+      case 'projectWindow': if (project) await this.openFolder(project.path); break;
+      case 'planning': if (project) await this.planning(project, msg.choose === true); break;
+      case 'projectSettings': if (project) await this.projectSettings(project); break;
+      case 'preview': if (project) await this.preview(connection, project.id); break;
+      case 'publish':
+        if (project && connection.preview === project.id) {
+          await this.runner.call('publish', { projectId: project.id, revision: msg.revision });
+          await this.preview(connection, project.id);
+          await this.post(connection, { type: 'notice', message: 'Plan published.' });
+        }
+        break;
+      case 'details': if (task) await this.showDetails(connection, task.key); break;
+      case 'session': if (task) await this.openSession(connection, task, msg.terminal === true); break;
+      case 'worktree': if (task && connection.state.runs[task.runId]?.worktree) await this.openFolder(connection.state.runs[task.runId].worktree); break;
+      case 'changes': if (task) await this.showChanges(connection, task); break;
+      case 'reply': if (task) await this.runner.call('reply', { taskKey: task.key, reply: msg.reply }); break;
+      case 'accept': if (task) await this.accept(task); break;
+      case 'retry': if (task) await this.runner.call('retry', { taskKey: task.key }); break;
+      case 'link': if (task) await this.link(task); break;
+      case 'rename':
+        if (task?.source === 'imported') {
+          const title = await vscode.window.showInputBox({ title: 'Card title', value: task.spec.title });
+          if (title) await this.runner.call('rename', { taskKey: task.key, title });
+        }
+        break;
+      case 'settings':
+        if (msg.settings.dispatchEnabled && !connection.state?.settings.dispatchEnabled) {
+          const confirm = await vscode.window.showInformationMessage(
+            'Enable automatic dispatch after checking that Claude Usage credits and Codex automatic reload are off and the Codex account has zero spendable credits.',
+            { modal: true }, 'Enable Dispatch');
+          if (!confirm) { await this.post(connection, { type: 'notice', message: 'Dispatch paused.' }); break; }
+        }
+        await this.runner.call('settings', { settings: msg.settings });
+        break;
+    }
+    this.refreshAll();
+  }
+}
+
+module.exports = { activate };
