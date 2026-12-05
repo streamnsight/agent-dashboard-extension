@@ -5,9 +5,9 @@ Agent Dashboard tracks local Codex and Claude Code work in VS Code. The Global B
 ## Install the Apple silicon pilot
 
 1. In VS Code, run **Extensions: Install from VSIX** and choose `agent-dashboard-darwin-arm64.vsix`.
-2. Install [Codex](https://learn.chatgpt.com/docs/cli) and [Claude Code](https://code.claude.com/docs/en/setup) and sign in with your subscriptions. Set their executable paths in VS Code Settings if the runner can't find them.
+2. Use [Codex](https://learn.chatgpt.com/docs/cli), [Claude Code](https://code.claude.com/docs/en/setup), or both. The runner can use the Codex executable bundled with the official VS Code extension on Apple silicon. Sign in to Codex with ChatGPT or to Claude Code with your Claude subscription. Set the executable path in VS Code Settings if the runner can't find your agent.
 3. Run **Agent Dashboard: Open Master Workspace**, then click **Start Runner** on the board.
-4. Click **New Project Plan** and select a repository or create a folder. Use **Planning Chat** to return to the saved conversation. The master workspace can display any folders you add to its Explorer.
+4. Click **New Project Plan**, select a repository or create a folder, and choose your agent. Use **Planning Chat** to return to the saved conversation. The master workspace can display any folders you add to its Explorer.
 
 The runner starts as a separate local process and keeps dispatching while VS Code is closed and the Mac is awake. Use **Agent Dashboard: Stop Runner** to stop the scheduler. You can view a project board by running **Agent Dashboard: Open Board** in that project's folder or worktree.
 
@@ -17,7 +17,7 @@ After installing an updated VSIX, use **Stop Runner** and **Start Runner** when 
 
 **Check Plan** previews the saved `PLAN.md`, reports validation issues by line, and shows what cards would change. **Publish Plan** activates that exact revision. The command **Agent Dashboard: Open Planning Instructions** provides guidance you can add to a project's `AGENTS.md`.
 
-Enable dispatch in the board's settings after verifying included subscription usage. Check that Claude Usage credits and Codex automatic reload are off and Codex has zero spendable credits. The runner checks the effective login and holds Codex dispatch when the account reports spendable credits or an unavailable included quota. The default maximum is five concurrent agents across all projects. Repositories need an initial commit and an integration branch before the runner can create worktrees.
+Enable dispatch in the board's settings after checking the billing settings for the agents your tasks use. For Codex, verify automatic reload is off and the account has zero spendable credits. For Claude Code, verify Usage credits are off. The runner checks the effective login and holds Codex dispatch when the account reports spendable credits or an unavailable included quota. The default maximum is five concurrent agents across all projects. Repositories need an initial commit and an integration branch before the runner can create worktrees.
 
 Managed Claude workers use the native login with optional user, project, and local settings sources disabled. This keeps API key settings out of automated runs. Native workspace trust and manual approvals still apply.
 

@@ -437,7 +437,7 @@ class Dashboard {
       case 'settings':
         if (msg.settings.dispatchEnabled && !connection.state?.settings.dispatchEnabled) {
           const confirm = await vscode.window.showInformationMessage(
-            'Enable automatic dispatch after checking that Claude Usage credits and Codex automatic reload are off and the Codex account has zero spendable credits.',
+            'Check billing for the agents your tasks use. For Codex, verify that automatic reload is off and there are no spendable usage credits. For Claude Code, verify that Usage credits are off.',
             { modal: true }, 'Enable Dispatch');
           if (!confirm) { await this.post(connection, { type: 'notice', message: 'Dispatch paused.' }); break; }
         }
