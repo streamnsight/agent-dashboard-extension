@@ -78,6 +78,43 @@ func TestPublishRequiresExactValidRevision(t *testing.T) {
 	}
 }
 
+func TestRecordCompletedWorkReleasesDependencyWithoutStartingARun(t *testing.T) {
+	ctx := context.Background()
+	store, root := testStore(t)
+	project := registerTestProject(t, store, filepath.Join(root, "app"), CodexAgent)
+	write(t, filepath.Join(project.Path, "PLAN.md"), "## Tasks\n"+taskMarkdown("APP-01", "none", "codex")+taskMarkdown("APP-02", "APP-01", "codex"))
+	publishTestPlan(t, store, project)
+	engine, _, _ := simulatedEngine(store)
+	key, dependency := projectTaskKey(project.ID, "APP-01"), projectTaskKey(project.ID, "APP-02")
+	before, err := engine.Board(ctx, project.ID)
+	must(t, err)
+	revision := before.Tasks[key].Revision
+	if before.Blocked[dependency] != "Waiting for APP-01" {
+		t.Fatalf("the dependent started eligible: %+v", before.Blocked)
+	}
+	integrated := gitMust(t, project.Path, "rev-parse", "HEAD")
+	gitMust(t, project.Path, "checkout", "-b", "unmerged")
+	gitMust(t, project.Path, "commit", "--allow-empty", "-m", "Unmerged work")
+	unmerged := gitMust(t, project.Path, "rev-parse", "HEAD")
+	if err := engine.RecordCompleted(ctx, key, revision, unmerged, "Earlier test passed"); err == nil {
+		t.Fatal("recorded work outside the integration branch")
+	}
+	if err := engine.RecordCompleted(ctx, key, "older-revision", integrated, "Earlier test passed"); err == nil {
+		t.Fatal("recorded work against an older task revision")
+	}
+	must(t, engine.RecordCompleted(ctx, key, revision, integrated, "Earlier test passed"))
+	publishTestPlan(t, store, project)
+	after, err := engine.Board(ctx, project.ID)
+	must(t, err)
+	task := after.Tasks[key]
+	if task.Status != Done || task.Integration != integrated || task.Deliverable != "Earlier test passed" || len(after.Runs) != 0 {
+		t.Fatalf("incorrect completion record: %+v", task)
+	}
+	if after.Blocked[dependency] != "Ready · dispatch paused" {
+		t.Fatalf("the verified prerequisite did not unblock its successor: %+v", after.Blocked)
+	}
+}
+
 func TestDispatchReviewAndIntegration(t *testing.T) {
 	ctx := context.Background()
 	store, root := testStore(t)

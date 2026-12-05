@@ -273,8 +273,10 @@ function renderDetails(task, run, details) {
   const body = showDrawer(task.spec.title, 'details', `${task.spec.id} · ${statusName(task.status)}`);
   if (task.reason) body.append(node('p', 'review-reason', task.reason));
   if (run?.revision && task.revision !== run.revision) body.append(node('p', 'subtle', 'This run uses the task definition from the earlier published revision.'));
-  const collaboration = task.status === 'done' && (task.integration || task.deliverable);
-  if (collaboration) body.append(node('p', 'subtle', task.integration ? `Integrated at ${task.integration.slice(0, 12)}` : task.deliverable));
+  if (task.status === 'done') {
+    if (task.integration) body.append(node('p', 'subtle', `Integrated at ${task.integration.slice(0, 12)}`));
+    if (task.deliverable) body.append(node('p', 'subtle', task.deliverable));
+  }
   const spec = run?.spec || task.spec;
   if (spec.description) body.append(node('p', 'preserve', spec.description));
   if (spec.acceptance?.length) {
@@ -290,6 +292,7 @@ function renderDetails(task, run, details) {
   if (run?.worktree) actions.append(button('View Changes', () => send('changes', { taskKey: task.key })), button('Open Worktree', () => send('worktree', { taskKey: task.key })));
   if (task.reviewKind === 'trust' || (task.status === 'todo' && run?.phase === 'setup')) actions.append(button('Retry Task', () => send('retry', { taskKey: task.key })));
   if (task.status === 'review' && ['final', 'interrupted'].includes(task.reviewKind)) actions.append(button('Accept & Mark Done', () => send('accept', { taskKey: task.key }), 'primary'));
+  if (task.status === 'todo' && task.published && !run) actions.append(button('Record Completed Work', () => send('recordCompleted', { taskKey: task.key })));
   if (task.source === 'imported') {
     actions.append(button('Rename Card', () => send('rename', { taskKey: task.key })));
     if (task.status !== 'done') actions.append(button('Link to Plan Task', () => send('link', { taskKey: task.key })));

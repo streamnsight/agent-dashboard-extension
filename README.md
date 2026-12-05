@@ -27,6 +27,8 @@ Click a card to open its existing session. Codex runs owned by the runner use Co
 
 **Accept & Mark Done** records an accepted deliverable or validates that the reviewed code is available on the integration branch. The reviewer integrates code through their normal Git workflow. Prerequisites release after acceptance.
 
+When publishing a plan that includes work completed earlier, open its queued card and choose **Record Completed Work**. Enter the integration commit and how you verified the result. The board records Done without starting an agent session.
+
 ## Local discovery and storage
 
 Claude Code discovery uses its Agent View inventory. The dashboard reads saved Codex threads and checks any running local Codex daemon for live sessions. A card discovered on that daemon opens the original session in the Codex terminal beside the board. **Agent Dashboard: Set Up Codex Discovery** generates optional lifecycle hooks for Codex clients that use another server. Merge the entries into your hooks configuration and review and trust the commands in Codex. In the VS Code window where a Codex chat started, clicking the card can reopen that live chat in the sidebar. Available history is shown with an unknown status when live activity cannot be confirmed. [Codex hooks configuration](https://learn.chatgpt.com/docs/hooks#where-codex-looks-for-hooks)

@@ -147,19 +147,9 @@ func verifyIntegration(ctx context.Context, project *Project, run *Run, commit, 
 		}
 		return "", nil
 	}
-	if !commitID.MatchString(strings.TrimSpace(commit)) {
-		return "", errors.New("enter the Git commit that includes these changes on the integration branch")
-	}
-	integration, err := integrationHead(ctx, *project)
+	accepted, err := integratedCommit(ctx, *project, commit)
 	if err != nil {
 		return "", err
-	}
-	accepted, err := gitText(ctx, project.Path, "rev-parse", "--verify", commit+"^{commit}")
-	if err != nil {
-		return "", errors.New("the integration commit could not be resolved")
-	}
-	if _, err := gitText(ctx, project.Path, "merge-base", "--is-ancestor", accepted, integration); err != nil {
-		return "", errors.New("that commit is outside the project's integration branch")
 	}
 	if len(files) == 0 {
 		return accepted, nil
@@ -184,6 +174,25 @@ func verifyIntegration(ctx context.Context, project *Project, run *Run, commit, 
 	}
 	if _, err := gitOutput(ctx, project.Path, args...); err != nil {
 		return "", errors.New("the accepted commit does not contain the reviewed worktree changes")
+	}
+	return accepted, nil
+}
+
+func integratedCommit(ctx context.Context, project Project, commit string) (string, error) {
+	commit = strings.TrimSpace(commit)
+	if !commitID.MatchString(commit) {
+		return "", errors.New("enter the Git commit that includes these changes on the integration branch")
+	}
+	integration, err := integrationHead(ctx, project)
+	if err != nil {
+		return "", err
+	}
+	accepted, err := gitText(ctx, project.Path, "rev-parse", "--verify", commit+"^{commit}")
+	if err != nil {
+		return "", errors.New("the integration commit could not be resolved")
+	}
+	if _, err := gitText(ctx, project.Path, "merge-base", "--is-ancestor", accepted, integration); err != nil {
+		return "", errors.New("that commit is outside the project's integration branch")
 	}
 	return accepted, nil
 }

@@ -208,8 +208,9 @@ Graph validation takes `O(tasks + dependency links)` time and space per publish.
 
 ### 5. Validate and package the pilot
 
-- [ ] **ADE-12** Run the full workflow below in the VS Code Extension Development Host with both agents signed in using their subscriptions. Depends on `ADE-07`, `ADE-09`, and `ADE-11`. Record effective auth, results for supported launchers, and reconnect and restart behavior.
+- [ ] **ADE-12** Run the full workflow below in the VS Code Extension Development Host with both agents signed in using their subscriptions. Depends on `ADE-06`, `ADE-07`, `ADE-09`, `ADE-11`, and `ADE-14`. Record effective auth, results for supported launchers, and reconnect and restart behavior.
 - [x] **ADE-13** Package the extension and runner in one Apple silicon VSIX. Verify installation in a fresh VS Code profile, one task from publish to Done with a simulated worker, and reuse of the same data directory and task history after a package update. Live pilot acceptance depends on `ADE-12`.
+- [ ] **ADE-14** Move a previously discovered session into its project when its folder is registered. Depends on `ADE-10`. Validate it with the Codex conversation implementing this plan.
 
 ### Implementation verification
 
@@ -274,3 +275,173 @@ Develop each feature on its own branch and commit it. Test in the relevant envir
 | How many agents may run in parallel? | **5** by default, adjustable in the extension. Confirmed outside activity counts toward the limit on new automatic starts. |
 | When is a code task Done? | After you validate the outcome and its change is available on the integration branch. |
 | Which agents are required for the MVP? | Prove Codex first, then validate Claude Code against the same session and discovery checks before calling the two-agent MVP complete. |
+
+## Tasks
+
+The implementation phases above summarize the milestones. This section defines their board cards. Checked milestones have supporting evidence in Implementation verification. The runner records board status separately.
+
+### ADE-01 Verify the signed-in Codex workflow
+
+- Depends on: none
+- Agent: codex
+
+Validate managed work under a ChatGPT sign-in that reports included usage. The previous Business pilot completed one hosted turn. Use its evidence for launch and review and verify the remaining live behavior when the account can run under the included-usage guard.
+
+#### Acceptance criteria
+
+- Start a scoped task with verified subscription authentication and stream its activity.
+- Answer a clarification and a permission request in the original session, then resume it by ID.
+- Check native right-sidebar attachment for a runner-owned thread and confirm the same-server terminal path.
+- Reopen the same project planning thread from the Global Board and Project Board.
+
+### ADE-02 Verify the signed-in Claude Code workflow
+
+- Depends on: none
+- Agent: claude
+
+Validate subscriptions with the native Claude Code background launcher when a signed-in installation is available. This pilot check is deferred.
+
+#### Acceptance criteria
+
+- Verify effective subscription authentication in the worktree and background process.
+- Attach to the exact native job, answer its request, and reconnect after a runner restart.
+- Open native session links in the project window and reopen the same project planning chat from both boards.
+
+### ADE-03 Verify discovery of outside sessions
+
+- Depends on: none
+
+Verify discovery for Codex CLI, VS Code, and Desktop and for Claude Code. Record where native clients report live activity and how the board opens the original session.
+
+#### Acceptance criteria
+
+- Discover an in-flight session that started before the runner and preserve its native ID.
+- Observe its transition to Review and open its original conversation or available history.
+
+### ADE-04 Scaffold the extension and local runner
+
+- Depends on: none
+
+Build the VS Code extension and independent local runner. Initialize the application data directory and workspace.
+
+#### Acceptance criteria
+
+- Start the bundled runner and reconnect to the same instance following a VS Code reload.
+
+### ADE-05 Register projects and publish validated plans
+
+- Depends on: ADE-04
+
+Store projects, pinned planning sessions, plan revisions, tasks, and runs. Ship the Markdown task template and validate the exact saved revision before publishing.
+
+#### Acceptance criteria
+
+- Register two different repositories and preserve each existing draft when registered again.
+- Keep saved drafts out of the queue until publish, reject invalid or stale drafts, and publish the same revision idempotently.
+- Show a valid prerequisite blocking a queued task.
+
+### ADE-06 Verify simultaneous signed-in worktree runs
+
+- Depends on: ADE-01, ADE-02, ADE-05
+
+Validate the implemented worktree and native dispatch flow with both subscription sign-ins. The concurrent launch mechanics already passed local scripted tests.
+
+#### Acceptance criteria
+
+- Two independent tasks start in separate worktrees on different branches.
+- Each task records its original native session ID and the effective subscription authentication is verified.
+
+### ADE-07 Schedule eligible work and recover runs
+
+- Depends on: ADE-06
+
+Dispatch eligible tasks on events and periodic reconciliation with a configurable five-slot default. Count confirmed outside activity and hold dispatch on quota or sign-in issues.
+
+#### Acceptance criteria
+
+- A task is claimed once across repeated ticks and a runner restart.
+- A successor can start after its prerequisite reaches Done.
+- The current capacity setting and recognized outside work determine how many new tasks start.
+
+### ADE-08 Build the Global and Project Kanban boards
+
+- Depends on: ADE-05, ADE-07
+
+Show both board scopes in the center editor, with collapsible swimlanes, task counts, blocked reasons, and the active-agent header. Provide project folder selection and optional master Explorer folders.
+
+#### Acceptance criteria
+
+- Open the board through the Activity Bar in the master, project, and worktree windows.
+- Confirm the correct board scope and shared state across windows.
+- Verify counts remain visible when a lane is collapsed.
+
+### ADE-09 Add planning chats, session navigation, and review
+
+- Depends on: ADE-07, ADE-08
+
+Give each project a pinned planning chat and provide paths to the worker's original session, worktree files, changes, and review actions.
+
+#### Acceptance criteria
+
+- Both board scopes reopen the same project planning chat.
+- Review replies reach the original worker session and worktree links open its checkout.
+- The reviewer can validate the result and release dependent work after integration.
+
+### ADE-10 Import sessions and map worktrees to projects
+
+- Depends on: ADE-03, ADE-05, ADE-08
+
+Associate new outside work with the project or worktree it uses. Show unrecognized folders in Unassigned and allow reviewers to link an outside session to a plan task.
+
+#### Acceptance criteria
+
+- Discover each outside session once across restarts.
+- Associate pinned planning activity with the swimlane header.
+- Show an outside session in Unassigned when no project matches it.
+
+### ADE-11 Open imported sessions and update the global plan
+
+- Depends on: ADE-03, ADE-09
+
+Give imported cards access to their original session or saved history and project the runner's task state into `GLOBAL_PLAN.md`.
+
+#### Acceptance criteria
+
+- Open the exact discovered session through a supported native client and show available saved history.
+- Keep one corresponding entry in the global Markdown view.
+
+### ADE-12 Validate the subscription pilot end to end
+
+- Depends on: ADE-06, ADE-07, ADE-09, ADE-11, ADE-14
+
+Run the End-to-end validation steps with signed-in agents using their subscriptions, and record the evidence in this plan.
+
+#### Acceptance criteria
+
+- Verify native auth and usage, cross-window review, discovery, reconnect, and restart.
+- Accept an integrated prerequisite and confirm its successor starts from that revision.
+- Check the behavior of queued work when auth or quota holds apply.
+
+### ADE-13 Package and verify the Apple silicon VSIX
+
+- Depends on: ADE-08, ADE-11
+
+Ship the extension and runner in a single Apple silicon VSIX, and verify installation and upgrades using isolated VS Code profiles.
+
+#### Acceptance criteria
+
+- Open the board from the installed extension and take a task from publish to Done with a simulated worker.
+- Upgrade the VSIX and connect to the same task history and settings.
+
+### ADE-14 Move an existing discovered session into its project
+
+- Depends on: ADE-10
+- Agent: codex
+
+When a project is registered after discovery, move its existing cards out of Unassigned. Use this repository's own Codex conversation and published plan to verify the behavior.
+
+#### Acceptance criteria
+
+- Register this repository and find the existing Codex conversation in its project swimlane.
+- Link that conversation to this task while preserving the same run and native session.
+- Confirm the task appears once in both board scopes and the global plan after reconnecting.

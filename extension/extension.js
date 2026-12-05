@@ -400,6 +400,14 @@ class Dashboard {
     await this.runner.call('accept', { taskKey: task.key, [kind.commit ? 'commit' : 'deliverable']: value });
   }
 
+  async recordCompleted(task) {
+    const commit = await vscode.window.showInputBox({ title: `Integration commit for ${task.spec.id}`, ignoreFocusOut: true });
+    if (!commit?.trim()) return;
+    const evidence = await vscode.window.showInputBox({ title: 'How was the previous work verified?', ignoreFocusOut: true });
+    if (!evidence?.trim()) return;
+    await this.runner.call('recordCompleted', { taskKey: task.key, revision: task.revision, commit, deliverable: evidence });
+  }
+
   async link(task) {
     const state = await this.runner.call('board');
     const candidates = Object.values(state.tasks).filter(candidate => candidate.published && candidate.status === 'todo' && !candidate.runId && (!task.projectId || candidate.projectId === task.projectId));
@@ -438,6 +446,7 @@ class Dashboard {
       case 'changes': if (task) await this.showChanges(connection, task); break;
       case 'reply': if (task) await this.runner.call('reply', { taskKey: task.key, reply: msg.reply }); break;
       case 'accept': if (task) await this.accept(task); break;
+      case 'recordCompleted': if (task) await this.recordCompleted(task); break;
       case 'retry': if (task) await this.runner.call('retry', { taskKey: task.key }); break;
       case 'link': if (task) await this.link(task); break;
       case 'rename':

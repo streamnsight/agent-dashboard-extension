@@ -208,6 +208,8 @@ func (api *localAPI) invoke(ctx context.Context, in apiRequest) (any, error) {
 		return nil, e.Reply(ctx, in.TaskKey, in.Reply)
 	case "accept":
 		return nil, e.accept(ctx, in.TaskKey, in.Commit, in.Deliverable)
+	case "recordCompleted":
+		return nil, e.RecordCompleted(ctx, in.TaskKey, in.Revision, in.Commit, in.Deliverable)
 	case "retry":
 		return nil, e.Retry(ctx, in.TaskKey)
 	case "changes":

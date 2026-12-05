@@ -169,6 +169,43 @@ func (e *Engine) LinkImported(ctx context.Context, sourceKey, targetKey string) 
 	})
 }
 
+func (e *Engine) RecordCompleted(ctx context.Context, key, revision, commit, evidence string) error {
+	evidence = strings.TrimSpace(evidence)
+	if evidence == "" {
+		return errors.New("describe how the earlier work was verified")
+	}
+	state, err := e.store.Read(ctx)
+	if err != nil {
+		return err
+	}
+	task := state.Tasks[key]
+	if task == nil || !task.Published || task.Revision != revision || task.Status != TODO || task.RunID != "" {
+		return errors.New("choose an unchanged, unclaimed task from the published plan")
+	}
+	project := state.Projects[task.ProjectID]
+	if project == nil {
+		return errors.New("project is unavailable")
+	}
+	accepted, err := integratedCommit(ctx, *project, commit)
+	if err != nil {
+		return err
+	}
+	err = e.store.Change(ctx, func(state *State) error {
+		current, currentProject := state.Tasks[key], state.Projects[project.ID]
+		if current == nil || !current.Published || current.Revision != revision || current.Status != TODO || current.RunID != "" ||
+			currentProject == nil || currentProject.IntegrationBranch != project.IntegrationBranch {
+			return errors.New("the task or integration branch changed while recording previous work")
+		}
+		current.Status, current.Integration, current.Deliverable = Done, accepted, evidence
+		current.Reason = ""
+		return nil
+	})
+	if err == nil {
+		e.Signal()
+	}
+	return err
+}
+
 func (e *Engine) RenameImported(ctx context.Context, key, title string) error {
 	title = strings.TrimSpace(title)
 	if title == "" {
