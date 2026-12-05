@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
@@ -97,11 +98,37 @@ func TestCodexWebSocketKeepsRequestOnOwningConnection(t *testing.T) {
 	if len(details.Requests) != 1 || details.Requests[0].Text != "go test ./..." {
 		t.Fatalf("missing the exact request: %+v", details.Requests)
 	}
-	must(t, provider.Reply(ctx, session, Reply{RequestID: details.Requests[0].ID, Decision: "accept"}))
+	replies := make(chan error, 2)
+	for range 2 {
+		go func() {
+			replies <- provider.Reply(ctx, session, Reply{RequestID: details.Requests[0].ID, Decision: "accept"})
+		}()
+	}
+	if first, second := <-replies, <-replies; (first == nil) == (second == nil) {
+		t.Fatalf("expected exactly one reply to reach the owning connection: %v, %v", first, second)
+	}
 	waitFor(t, answered, "accept")
 	must(t, provider.Reply(ctx, session, Reply{Text: "Continue the fixture"}))
 	waitFor(t, resumed, "exact-thread")
 	waitFor(t, turns, "exact-thread")
+}
+
+func TestCodexApprovalShowsOnlySupportedOfferedDecisions(t *testing.T) {
+	message := rpcMessage{ID: json.RawMessage("7"), Method: "item/commandExecution/requestApproval", Params: json.RawMessage(`{
+		"command":"printf fixture",
+		"cwd":"/tmp/worktree",
+		"availableDecisions":["decline","acceptForSession",{"acceptWithExecpolicyAmendment":{}},"cancel"]
+	}`)}
+	request := requestFrom(message, nil)
+	if request.Type != "approval" || !slices.Equal(request.Decisions, []string{"decline", "cancel"}) ||
+		request.Text != "printf fixture\nWorking directory /tmp/worktree" {
+		t.Fatalf("unexpected approval controls: %+v", request)
+	}
+	message.Params = json.RawMessage(`{"availableDecisions":["acceptForSession"]}`)
+	request = requestFrom(message, nil)
+	if request.Type != "native" || len(request.Decisions) != 0 {
+		t.Fatalf("a session-wide decision should be offered only by the native session: %+v", request)
+	}
 }
 
 func TestProviderSubscriptionAndClaudeInventory(t *testing.T) {

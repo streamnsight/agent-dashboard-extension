@@ -296,7 +296,7 @@ function renderDetails(task, run, details) {
   if (details?.requests?.length) {
     body.append(node('h3', '', 'Pending requests'));
     for (const request of details.requests) body.append(requestBlock(task, request));
-  } else if (details?.session?.owned && details.session.agent === 'codex' && task.status === 'review') {
+  } else if (details?.session?.owned && details.session.agent === 'codex' && task.status === 'review' && details.session.status !== 'active') {
     const form = node('form', 'reply');
     const input = node('textarea');
     input.placeholder = 'Reply in this Codex session'; input.required = true; input.dataset.draft = `${task.key}/reply`;
@@ -335,8 +335,11 @@ function requestBlock(task, request) {
   block.append(node('p', 'preserve', request.text));
   if (request.type === 'approval') {
     const actions = node('div', 'actions');
-    for (const [label, decision] of [['Approve Once', 'accept'], ['Decline', 'decline'], ['Cancel', 'cancel']]) {
-      actions.append(button(label, () => send('reply', { taskKey: task.key, reply: { requestId: request.id, decision } }), decision === 'accept' ? 'primary' : ''));
+    const labels = { accept: 'Approve Once', decline: 'Decline', cancel: 'Cancel' };
+    for (const decision of request.decisions || Object.keys(labels)) {
+      if (Object.hasOwn(labels, decision)) {
+        actions.append(button(labels[decision], () => send('reply', { taskKey: task.key, reply: { requestId: request.id, decision } }), decision === 'accept' ? 'primary' : ''));
+      }
     }
     block.append(actions);
   } else if (request.type === 'question') {
@@ -347,10 +350,27 @@ function requestBlock(task, request) {
       let field;
       if (question.options?.length && !question.other) {
         field = node('select');
+        field.required = true;
+        const choose = node('option', '', 'Choose an answer');
+        choose.value = '';
+        choose.disabled = true;
+        choose.selected = true;
+        field.append(choose);
         for (const option of question.options) field.append(node('option', '', option));
       } else {
         field = node('input'); field.type = 'text'; field.required = true;
-        if (question.options?.length) field.placeholder = question.options.join(' · ');
+        if (question.options?.length) {
+          const suggestions = node('datalist');
+          suggestions.id = `answer-${encodeURIComponent(request.id)}-${fields.size}`;
+          for (const choice of question.options) {
+            const option = node('option');
+            option.value = choice;
+            suggestions.append(option);
+          }
+          field.setAttribute('list', suggestions.id);
+          field.placeholder = 'Choose or enter an answer';
+          form.append(suggestions);
+        }
       }
       field.dataset.draft = `${request.id}/${question.id}`;
       fields.set(question.id, field);

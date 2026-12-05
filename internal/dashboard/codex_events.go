@@ -3,8 +3,11 @@ package dashboard
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 )
+
+var codexApprovalDecisions = []string{"accept", "decline", "cancel"}
 
 func (c *Codex) event(client *rpcSocket, message rpcMessage) {
 	var event struct {
@@ -120,11 +123,14 @@ func (e *codexEvents) setItem(id string, activity Activity) {
 
 func requestFrom(message rpcMessage, client *rpcSocket) codexRequest {
 	var params struct {
-		Reason      string          `json:"reason"`
-		Command     string          `json:"command"`
-		GrantRoot   string          `json:"grantRoot"`
-		Permissions json.RawMessage `json:"permissions"`
-		Questions   []struct {
+		Reason                string            `json:"reason"`
+		Command               string            `json:"command"`
+		CWD                   string            `json:"cwd"`
+		GrantRoot             string            `json:"grantRoot"`
+		Permissions           json.RawMessage   `json:"permissions"`
+		AdditionalPermissions json.RawMessage   `json:"additionalPermissions"`
+		AvailableDecisions    []json.RawMessage `json:"availableDecisions"`
+		Questions             []struct {
 			ID       string `json:"id"`
 			Question string `json:"question"`
 			Other    bool   `json:"isOther"`
@@ -139,13 +145,31 @@ func requestFrom(message rpcMessage, client *rpcSocket) codexRequest {
 	case "item/commandExecution/requestApproval", "item/fileChange/requestApproval", "item/permissions/requestApproval":
 		request.Type = "approval"
 		request.data = params.Permissions
-		permissionText := ""
-		if len(params.Permissions) > 0 {
-			permissionText = string(params.Permissions)
+		context := nonempty(params.Reason, params.Command)
+		if params.CWD != "" {
+			context = append(context, "Working directory "+params.CWD)
 		}
-		request.Text = bounded(strings.Join(nonempty(params.Reason, params.Command, params.GrantRoot, permissionText), "\n"), 5000)
+		context = append(context, nonempty(params.GrantRoot, string(params.Permissions))...)
+		if len(params.AdditionalPermissions) > 0 && string(params.AdditionalPermissions) != "null" {
+			context = append(context, string(params.AdditionalPermissions))
+		}
+		request.Text = bounded(strings.Join(context, "\n"), 5000)
 		if request.Text == "" {
 			request.Text = "Codex requests permission for this task"
+		}
+		request.Decisions = codexApprovalDecisions
+		if params.AvailableDecisions != nil {
+			request.Decisions = nil
+			for _, option := range params.AvailableDecisions {
+				var decision string
+				if json.Unmarshal(option, &decision) == nil && slices.Contains(codexApprovalDecisions, decision) {
+					request.Decisions = append(request.Decisions, decision)
+				}
+			}
+			if len(request.Decisions) == 0 {
+				request.Type = "native"
+				request.Text += "\nChoose a decision in the Codex session."
+			}
 		}
 	case "item/tool/requestUserInput":
 		request.Type, request.Text = "question", "Codex needs your answer"

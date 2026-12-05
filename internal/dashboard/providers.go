@@ -52,6 +52,7 @@ type Request struct {
 	ID        string     `json:"id"`
 	Type      string     `json:"type"`
 	Text      string     `json:"text"`
+	Decisions []string   `json:"decisions,omitempty"`
 	Questions []Question `json:"questions,omitempty"`
 }
 

@@ -106,6 +106,16 @@ func TestDispatchReviewAndIntegration(t *testing.T) {
 	if task := readState(t, store).Tasks[key]; task.Status != Review || task.ReviewKind != "input" {
 		t.Fatalf("question did not go to review: %+v", task)
 	}
+	must(t, engine.Reply(ctx, key, Reply{RequestID: "native-request", Decision: "accept"}))
+	if task := readState(t, store).Tasks[key]; task.Status != Review {
+		t.Fatalf("a native reply changed the task before the provider reported its state: %+v", task)
+	}
+	runCycle(t, engine)
+	if task := readState(t, store).Tasks[key]; task.Status != InProgress || codex.replied != firstRun.SessionID {
+		t.Fatalf("the provider's update did not resume the original session: %+v", task)
+	}
+	codex.status(firstRun.SessionID, SessionWaiting)
+	runCycle(t, engine)
 	must(t, engine.Reply(ctx, key, Reply{Text: "Go ahead"}))
 	if task := readState(t, store).Tasks[key]; task.Status != InProgress || codex.replied != firstRun.SessionID {
 		t.Fatalf("reply did not resume the original session: %+v", task)

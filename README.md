@@ -21,7 +21,7 @@ Enable dispatch in the board's settings after checking the billing settings for 
 
 Managed Claude workers use the native login with optional user, project, and local settings sources disabled. This keeps API key settings out of automated runs. Native workspace trust and manual approvals still apply.
 
-Click a card to open its existing session. Codex runs owned by the runner use Codex's terminal UI on the same App Server socket. Claude Code background jobs open through `claude attach`. Supported editor sessions can open in their original extension. A card can also show available history, pending Codex reviews, changed files, and test evidence. For Claude Code worktree trust, use the **Open Claude Code to Trust Worktree** action, accept native workspace trust, and retry the task.
+Click a card to open its existing session. Codex runs owned by the runner use Codex's terminal UI on the same App Server socket. Claude Code background jobs open through `claude attach`. Supported editor sessions can open in their original extension. A card shows available history, changed files, and test evidence. In **Review**, you can answer questions and choose the approval decisions Codex offers for a managed run. The card moves back to **In Progress** when Codex reports that it has resumed. For Claude Code worktree trust, use the **Open Claude Code to Trust Worktree** action, accept native workspace trust, and retry the task.
 
 **Accept & Mark Done** records an accepted deliverable or validates that the reviewed code is available on the integration branch. The reviewer integrates code through their normal Git workflow. Prerequisites release after acceptance.
 

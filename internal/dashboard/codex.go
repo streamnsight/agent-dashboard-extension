@@ -45,6 +45,7 @@ type Codex struct {
 	quota     ProviderHealth
 	eventsMu  sync.Mutex
 	events    map[string]*codexEvents
+	replyMu   sync.Mutex
 }
 
 const codexDaemonLauncher = "codex-daemon"
@@ -456,6 +457,8 @@ func (c *Codex) Details(ctx context.Context, session Session) (SessionDetails, e
 
 func (c *Codex) Reply(ctx context.Context, session Session, reply Reply) error {
 	if reply.RequestID != "" {
+		c.replyMu.Lock()
+		defer c.replyMu.Unlock()
 		c.eventsMu.Lock()
 		var request codexRequest
 		if events := c.events[session.ID]; events != nil {
@@ -468,8 +471,8 @@ func (c *Codex) Reply(ctx context.Context, session Session, reply Reply) error {
 		var result any
 		switch request.Type {
 		case "approval":
-			if !slices.Contains([]string{"accept", "decline", "cancel"}, reply.Decision) {
-				return errors.New("choose an approval decision")
+			if !slices.Contains(request.Decisions, reply.Decision) {
+				return errors.New("choose an approval decision offered by Codex")
 			}
 			if request.method == "item/permissions/requestApproval" {
 				permissions := json.RawMessage(`{}`)
@@ -483,10 +486,11 @@ func (c *Codex) Reply(ctx context.Context, session Session, reply Reply) error {
 		case "question":
 			answers := make(map[string]map[string][]string)
 			for _, question := range request.Questions {
-				if len(reply.Answers[question.ID]) == 0 {
+				answer := reply.Answers[question.ID]
+				if len(answer) == 0 || slices.ContainsFunc(answer, func(value string) bool { return strings.TrimSpace(value) == "" }) {
 					return errors.New("answer every question")
 				}
-				answers[question.ID] = map[string][]string{"answers": reply.Answers[question.ID]}
+				answers[question.ID] = map[string][]string{"answers": answer}
 			}
 			result = map[string]any{"answers": answers}
 		default:

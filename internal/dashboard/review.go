@@ -125,9 +125,16 @@ func (e *Engine) Reply(ctx context.Context, key string, reply Reply) error {
 	if err := e.providers[run.Agent].Reply(ctx, session, reply); err != nil {
 		return err
 	}
+	if reply.RequestID != "" {
+		// A resolved request can leave another one pending on the same turn.
+		// Reconciliation uses the native state to move the card.
+		return nil
+	}
 	err = e.store.Change(ctx, func(state *State) error {
-		if task := state.Tasks[key]; task != nil && task.RunID == run.ID && task.Status != Done {
-			state.Runs[run.ID].Phase, state.Runs[run.ID].Updated = phaseActive, nowMillis()
+		task, currentRun := state.Tasks[key], state.Runs[run.ID]
+		if task != nil && task.RunID == run.ID && task.Status != Done &&
+			currentRun != nil && currentRun.Phase == run.Phase && currentRun.Updated == run.Updated {
+			currentRun.Phase, currentRun.Updated = phaseActive, nowMillis()
 			task.Status, task.ReviewKind, task.Reason = InProgress, "", ""
 			if current := state.Sessions[sessionKey(session.Agent, session.ID)]; current != nil {
 				current.Status = SessionActive
