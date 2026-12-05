@@ -125,18 +125,22 @@ func (row claudeSession) session() Session {
 
 var claudeAttachment = regexp.MustCompile(`(?:claude attach\s+)([A-Za-z0-9-]+)`)
 
+func claudeRunNamePrefix(runID string) string {
+	return "Dashboard " + runID + " "
+}
+
 func (c *Claude) Start(ctx context.Context, launch Launch, bind func(Session) error) error {
 	health := c.Check(ctx, launch.Directory)
 	if !health.Ready {
 		return &HoldError{Kind: "subscription", Reason: health.Reason}
 	}
-	session := Session{ID: launch.Token, Agent: ClaudeAgent, CWD: launch.Directory, Title: launch.Title,
+	session := Session{Agent: ClaudeAgent, CWD: launch.Directory, Title: launch.Title,
 		Status: SessionUnknown, Launcher: "claude-background", Managed: true, Owned: true, Updated: nowMillis()}
 	if err := bind(session); err != nil {
 		return err
 	}
 	// The native login is stored separately from optional settings sources that can inject API credentials.
-	args := []string{"--setting-sources", "", "--bg", "--session-id", launch.Token, "--name", "Dashboard " + launch.RunID + " " + launch.Title,
+	args := []string{"--setting-sources", "", "--bg", "--name", claudeRunNamePrefix(launch.RunID) + launch.Title,
 		"--permission-mode", "manual", "--", launch.Prompt}
 	out, err := command(ctx, 30*time.Second, c.binary, launch.Directory, claudeEnvironment(), args...)
 	if err != nil {
@@ -152,9 +156,11 @@ func (c *Claude) Start(ctx context.Context, launch Launch, bind func(Session) er
 			return fmt.Errorf("Claude Code background launch: %w", err)
 		}
 	}
-	if match := claudeAttachment.FindSubmatch(out); len(match) > 1 {
-		session.Token = string(match[1])
+	match := claudeAttachment.FindSubmatch(out)
+	if len(match) < 2 {
+		return errors.New("Claude Code did not report a background job ID")
 	}
+	session.ID, session.Token = string(match[1]), string(match[1])
 	session.Status = SessionActive
 	return bind(session)
 }

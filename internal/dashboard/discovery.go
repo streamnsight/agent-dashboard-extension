@@ -120,8 +120,12 @@ func recordObservation(state *State, session Session, projectID string) error {
 			continue
 		}
 		matchedByID := run.SessionID == session.ID || (run.SessionID != "" && run.Agent == ClaudeAgent && run.SessionID == session.Token)
-		matchedByCheckout := run.SessionID == "" && !run.Imported && run.Worktree != "" && session.CWD == run.Worktree && run.Phase == phaseStarting
-		if !matchedByID && !matchedByCheckout {
+		sameCheckout := !run.Imported && run.Worktree != "" && session.CWD == run.Worktree
+		matchedByCheckout := session.Agent != ClaudeAgent && sameCheckout && run.SessionID == "" && run.Phase == phaseStarting
+		unboundClaudeJob := run.SessionID == "" || run.SessionID == run.Token
+		matchedClaudeLaunch := session.Agent == ClaudeAgent && unboundClaudeJob && sameCheckout && run.StartRequested &&
+			session.Launcher == "claude-background" && strings.HasPrefix(session.Title, claudeRunNamePrefix(run.ID))
+		if !matchedByID && !matchedByCheckout && !matchedClaudeLaunch {
 			continue
 		}
 		session.Managed = !run.Imported
@@ -178,7 +182,7 @@ func updateRunFromSession(state *State, task *Task, run *Run, session Session) {
 		if run.Phase == phasePreparing || run.Phase == phaseSetup {
 			return
 		}
-		if run.Phase == phaseStarting {
+		if run.Phase == phaseStarting && !(run.Agent == ClaudeAgent && session.Status == SessionDone) {
 			if nowMillis()-run.Updated < 45000 {
 				return
 			}

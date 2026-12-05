@@ -50,7 +50,8 @@ class Sessions {
         return this.terminal(session, runtime.claude, ['--session-id', session.id, '--permission-mode', 'manual']);
       }
       if (session.launcher === 'claude-background' && (session.managed || ['active', 'waiting'].includes(session.status))) {
-        return this.terminal(session, runtime.claude, ['attach', session.token || session.id]);
+        const jobId = session.token || session.id;
+        return this.terminal({ ...session, id: jobId }, runtime.claude, ['attach', jobId]);
       }
       if (!options.terminal && insideProject && vscode.extensions.getExtension('anthropic.claude-code')) {
         const uri = `${vscode.env.uriScheme}://anthropic.claude-code/open?session=${encodeURIComponent(session.id)}`;

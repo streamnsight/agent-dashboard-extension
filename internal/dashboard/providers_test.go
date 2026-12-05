@@ -147,6 +147,83 @@ func TestProviderSubscriptionAndClaudeInventory(t *testing.T) {
 	}
 }
 
+func TestClaudeBindsTheJobIDAssignedByNativeLauncher(t *testing.T) {
+	directory := t.TempDir()
+	binary := filepath.Join(directory, "claude")
+	must(t, os.WriteFile(binary, []byte(`#!/bin/sh
+case "$1:$3" in
+  --version:) printf '%s\n' '2.1.337 (Claude Code)' ;;
+  --setting-sources:auth) printf '%s\n' '{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","subscriptionType":"max"}' ;;
+  --setting-sources:--bg)
+    case " $* " in *" --session-id "*) exit 2 ;; esac
+    printf '%s\n' 'backgrounded · 0b94fdbb · Dashboard fixture' '  claude attach 0b94fdbb    open in this terminal'
+    ;;
+  *) exit 1 ;;
+esac
+`), 0o700))
+	var bindings []Session
+	provider := newClaude(binary)
+	must(t, provider.Start(context.Background(), Launch{
+		RunID: "run-id", Token: "local-launch-token", Directory: directory, Title: "Fixture", Prompt: "Finish the fixture",
+	}, func(session Session) error {
+		bindings = append(bindings, session)
+		return nil
+	}))
+	if len(bindings) != 2 || bindings[0].ID != "" || bindings[1].ID != "0b94fdbb" || bindings[1].Token != "0b94fdbb" {
+		t.Fatalf("expected an unbound claim followed by the native job ID, got %+v", bindings)
+	}
+}
+
+func TestClaudeRecoversManagedLaunchFromNativeInventory(t *testing.T) {
+	const runID = "queued-run"
+	for _, test := range []struct {
+		name      string
+		sessionID string
+		phase     string
+		native    string
+		want      string
+	}{
+		{"lost receipt", "", phaseStarting, "working", InProgress},
+		{"prior release placeholder", "old-local-token", phaseUncertain, "working", InProgress},
+		{"completed before restart", "", phaseStarting, "done", Review},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			state := initialState()
+			task := &Task{Key: "task", RunID: runID, Status: TODO}
+			state.Tasks[task.Key] = task
+			run := &Run{ID: runID, Agent: ClaudeAgent, Worktree: "/worktree", SessionID: test.sessionID,
+				Token: "old-local-token", Phase: test.phase, StartRequested: true, Updated: nowMillis()}
+			state.Runs[runID] = run
+			if test.sessionID != "" {
+				state.Sessions[sessionKey(ClaudeAgent, test.sessionID)] = &Session{ID: test.sessionID, Agent: ClaudeAgent}
+			}
+			native := claudeSession{ID: "0b94fdbb", SessionID: "native-thread", CWD: run.Worktree,
+				Name: "Dashboard queued-run Task", Kind: "background", State: test.native}.session()
+			must(t, recordObservation(&state, native, ""))
+			if run.SessionID != native.ID || task.Status != test.want || len(state.Tasks) != 1 ||
+				len(state.Sessions) != 1 || state.Sessions[sessionKey(ClaudeAgent, native.ID)] == nil {
+				t.Fatalf("failed to restore the scheduled task and native session: %+v %+v %+v", run, task, state.Sessions)
+			}
+			if test.native == "done" && task.ReviewKind != "final" {
+				t.Fatalf("the completed job must be ready for final review: %+v", task)
+			}
+		})
+	}
+}
+
+func TestClaudeKeepsIndependentWorkInTheSameCheckoutSeparate(t *testing.T) {
+	state := initialState()
+	task := &Task{Key: "queued-task", RunID: "queued-run", Status: TODO}
+	run := &Run{ID: task.RunID, Agent: ClaudeAgent, Worktree: "/worktree", Phase: phaseStarting, StartRequested: true}
+	state.Tasks[task.Key], state.Runs[run.ID] = task, run
+	native := claudeSession{ID: "outside-id", SessionID: "outside-thread", CWD: run.Worktree,
+		Name: "Independent work", Kind: "background", State: "working"}.session()
+	must(t, recordObservation(&state, native, ""))
+	if run.SessionID != "" || task.Status != TODO || state.Tasks["external:claude:outside-thread"] == nil {
+		t.Fatalf("unrelated native work must keep its own card: %+v %+v %+v", run, task, state.Tasks)
+	}
+}
+
 func TestCodexReadsOriginOfActiveHookSessionsMissingFromList(t *testing.T) {
 	ctx := context.Background()
 	store, _ := testStore(t)

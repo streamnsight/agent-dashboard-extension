@@ -4,6 +4,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { execFileSync } = require('node:child_process');
+const { randomUUID } = require('node:crypto');
 
 const stateFile = process.env.AGENT_DASHBOARD_TEST_CLAUDE_STATE;
 if (!stateFile) throw new Error('The Claude test fixture requires an isolated state file.');
@@ -25,7 +26,9 @@ if (args[0] === '--version') {
   const cwd = fs.realpathSync(process.cwd());
   const worktrees = path.join(fs.realpathSync(path.dirname(stateFile)), 'state', 'worktrees') + path.sep;
   if (!cwd.startsWith(worktrees)) throw new Error('The test fixture received a checkout outside its sandbox.');
-  const sessionId = args[args.indexOf('--session-id') + 1];
+  const requestedId = args.indexOf('--session-id');
+  // Older VSIX upgrade tests still use their original fixture behavior.
+  const sessionId = requestedId === -1 ? randomUUID() : args[requestedId + 1];
   const name = args[args.indexOf('--name') + 1];
   const id = sessionId.slice(0, 8);
   const sessions = inventory();
@@ -35,7 +38,7 @@ if (args[0] === '--version') {
   execFileSync('git', ['commit', '-m', 'Complete fixture task'], { cwd });
   sessions.push({ id, sessionId, name, cwd, kind: 'background', state: 'done', startedAt: Date.now() });
   saveInventory(sessions);
-  console.log(`Started in the background. Reopen with claude attach ${id}`);
+  console.log(`backgrounded · ${id} · ${name}\n  claude attach ${id}    open in this terminal`);
 } else if (args[0] === '--session-id') {
   const sessionId = args[1];
   const cwd = fs.realpathSync(process.cwd());

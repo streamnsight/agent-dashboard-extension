@@ -76,6 +76,11 @@ async function verifyWorkbench(runner, first, second, currentVersion) {
 
     const state = await runner.call('board');
     const run = state.runs[state.tasks[key].runId];
+    if (currentVersion) {
+      assert.match(run.sessionId, /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/);
+      assert.equal(run.sessionId.slice(0, 8), state.sessions[`claude:${run.sessionId}`].token);
+      assert.notEqual(run.sessionId, run.token, 'the managed run keeps the session that Claude assigned');
+    }
     await review.getByRole('button', { name: 'View Changes' }).click();
     const picker = page.locator('.quick-input-widget');
     await picker.getByText('verified.txt', { exact: true }).click();

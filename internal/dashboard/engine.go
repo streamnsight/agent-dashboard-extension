@@ -13,7 +13,7 @@ import (
 	"time"
 )
 
-const Version = "0.1.9"
+const Version = "0.1.10"
 
 const (
 	phasePreparing = "preparing"
@@ -272,7 +272,20 @@ func (e *Engine) launch(ctx context.Context, run Run) {
 					return &HoldError{Kind: "deferred", Reason: "The task is no longer eligible for automatic dispatch"}
 				}
 			}
-			stored.SessionID, stored.StartRequested, stored.Updated = session.ID, true, nowMillis()
+			stored.StartRequested, stored.Updated = true, nowMillis()
+			if session.ID == "" {
+				return nil
+			}
+			if stored.SessionID != "" && stored.SessionID != session.ID {
+				previousKey := sessionKey(session.Agent, stored.SessionID)
+				previous := state.Sessions[previousKey]
+				// An inventory poll can identify the full native session before Claude returns its short job ID.
+				if session.Agent == ClaudeAgent && session.Token != "" && previous != nil && previous.Token == session.Token {
+					return nil
+				}
+				delete(state.Sessions, previousKey)
+			}
+			stored.SessionID = session.ID
 			state.Sessions[sessionKey(session.Agent, session.ID)] = &session
 			if session.Status == SessionActive {
 				stored.Phase, task.Status, task.Reason, task.ReviewKind = phaseActive, InProgress, "", ""
