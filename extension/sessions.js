@@ -4,6 +4,21 @@ const vscode = require('vscode');
 const fs = require('node:fs/promises');
 const path = require('node:path');
 
+function workspaceContains(directory) {
+  return directory && vscode.workspace.workspaceFolders?.some(folder => {
+    if (folder.uri.scheme !== 'file') return false;
+    const relative = path.relative(folder.uri.fsPath, directory);
+    return relative === '' || (!relative.startsWith(`..${path.sep}`) && relative !== '..' && !path.isAbsolute(relative));
+  });
+}
+
+function supportsClaudeWorktreeLinks(version) {
+  const parts = /^(\d+)\.(\d+)\.(\d+)$/.exec(version || '');
+  if (!parts) return false;
+  const [, major, minor, patch] = parts.map(Number);
+  return major > 2 || (major === 2 && (minor > 1 || (minor === 1 && patch >= 300)));
+}
+
 class Sessions {
   constructor(context) {
     this.terminals = new Map();
@@ -16,10 +31,6 @@ class Sessions {
 
   async open(session, runtime, options = {}) {
     if (!session?.id) return false;
-    const insideProject = session.cwd && vscode.workspace.workspaceFolders?.some(folder => {
-      const relative = path.relative(folder.uri.fsPath, session.cwd);
-      return relative === '' || (!relative.startsWith(`..${path.sep}`) && relative !== '..' && !path.isAbsolute(relative));
-    });
     if (session.agent === 'codex') {
       if (session.owned) {
         return this.terminal(session, runtime.codex, ['resume', '--remote', `unix://${runtime.codexSocket}`, session.id]);
@@ -53,11 +64,25 @@ class Sessions {
         const jobId = session.token || session.id;
         return this.terminal({ ...session, id: jobId }, runtime.claude, ['attach', jobId]);
       }
-      if (!options.terminal && insideProject && vscode.extensions.getExtension('anthropic.claude-code')) {
-        const uri = `${vscode.env.uriScheme}://anthropic.claude-code/open?session=${encodeURIComponent(session.id)}`;
-        return vscode.env.openExternal(vscode.Uri.parse(uri));
+      const live = ['active', 'waiting'].includes(session.status);
+      if (live && session.launcher !== 'claude-vscode') return false;
+      const native = !options.terminal && vscode.extensions.getExtension('anthropic.claude-code');
+      const saved = ['done', 'idle'].includes(session.status);
+      const hasNativeId = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(session.id);
+      if (native && hasNativeId) {
+        const inRelatedCheckout = saved && workspaceContains(options.projectPath) &&
+          supportsClaudeWorktreeLinks(native.packageJSON.version);
+        if (workspaceContains(session.cwd) || inRelatedCheckout) {
+          if (saved && options.boardColumn && options.boardColumn === vscode.window.tabGroups.activeTabGroup.viewColumn) {
+            const beside = options.boardColumn === vscode.ViewColumn.One ?
+              'workbench.action.focusSecondEditorGroup' : 'workbench.action.focusFirstEditorGroup';
+            await vscode.commands.executeCommand(beside);
+          }
+          const uri = vscode.Uri.parse(`${vscode.env.uriScheme}://anthropic.claude-code/open?session=${encodeURIComponent(session.id)}`);
+          if (await vscode.env.openExternal(await vscode.env.asExternalUri(uri))) return true;
+        }
       }
-      if (session.launcher === 'claude-interactive' && ['active', 'waiting'].includes(session.status)) return false;
+      if (live) return false;
       return this.terminal(session, runtime.claude, ['--resume', session.id, '--permission-mode', 'manual']);
     }
     return false;

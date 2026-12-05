@@ -53,3 +53,64 @@ test('the same Claude terminal stays open when inventory reports the full sessio
   assert.deepEqual(launches, [['attach', '0b94fdbb']]);
   assert.equal(reveals, 2);
 });
+
+test('Claude live foreground chats open only in their owning editor context', async () => {
+  const id = 'f0f95163-c4e9-4d9d-96c6-9de763817689';
+  const requests = [];
+  const vscode = {
+    window: { onDidCloseTerminal: () => ({ dispose() {} }) },
+    workspace: { workspaceFolders: [{ uri: { scheme: 'file', fsPath: '/workspace/project' } }] },
+    extensions: { getExtension: () => ({ packageJSON: { version: '2.1.337' } }) },
+    Uri: { parse: uri => uri },
+    env: {
+      uriScheme: 'vscode',
+      asExternalUri: async uri => uri,
+      openExternal: async uri => { requests.push(uri); return true; }
+    }
+  };
+  const launcher = createLauncher(vscode);
+  const chat = { id, agent: 'claude', status: 'active', cwd: '/workspace/project' };
+  assert.equal(await launcher.open({ ...chat, launcher: 'claude-interactive' }, {}), false);
+  assert.equal(await launcher.open({ ...chat, launcher: 'claude-vscode', cwd: '/workspace/other' }, {}), false);
+  assert.equal(await launcher.open({ ...chat, launcher: 'claude-vscode' }, {}), true);
+  assert.deepEqual(requests, [`vscode://anthropic.claude-code/open?session=${id}`]);
+});
+
+test('a saved Claude worktree chat opens beside the board when the native extension supports it', async t => {
+  const id = 'f0f95163-c4e9-4d9d-96c6-9de763817689';
+  const chat = { id, agent: 'claude', launcher: 'claude-interactive', status: 'idle', cwd: '/runner/project-worktree' };
+  for (const { version, projectPath, native } of [
+    { version: '2.1.300', projectPath: '/workspace/project', native: true },
+    { version: '2.1.299', projectPath: '/workspace/project', native: false },
+    { version: '2.1.337', projectPath: '/workspace/other', native: false }
+  ]) {
+    await t.test(`${version} in ${projectPath}`, async () => {
+      const calls = [];
+      const vscode = {
+        window: {
+          tabGroups: { activeTabGroup: { viewColumn: 1 } },
+          onDidCloseTerminal: () => ({ dispose() {} }),
+          createTerminal(options) {
+            calls.push(options.shellArgs);
+            return { show() {} };
+          }
+        },
+        workspace: { workspaceFolders: [{ uri: { scheme: 'file', fsPath: '/workspace/project' } }] },
+        extensions: { getExtension: () => ({ packageJSON: { version } }) },
+        commands: { executeCommand: async command => { calls.push(command); } },
+        ViewColumn: { One: 1, Beside: -2 },
+        Uri: { parse: uri => uri },
+        env: {
+          uriScheme: 'vscode',
+          asExternalUri: async uri => uri,
+          openExternal: async uri => { calls.push(uri); return true; }
+        }
+      };
+      const launcher = createLauncher(vscode);
+      assert.equal(await launcher.open(chat, { claude: 'claude' }, { projectPath, boardColumn: 1 }), true);
+      assert.deepEqual(calls, native
+        ? ['workbench.action.focusSecondEditorGroup', `vscode://anthropic.claude-code/open?session=${id}`]
+        : [['--resume', id, '--permission-mode', 'manual']]);
+    });
+  }
+});

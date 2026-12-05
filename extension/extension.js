@@ -369,8 +369,9 @@ class Dashboard {
   async openSession(connection, task, terminal = false) {
     const run = connection.state?.runs[task.runId];
     const session = run?.sessionId && connection.state.sessions[`${run.agent}:${run.sessionId}`];
+    const projectPath = task.source === 'imported' ? connection.state?.projects[task.projectId]?.path : undefined;
     const runtime = await this.runner.health();
-    if (session && runtime && await this.sessions.open(session, runtime, { terminal })) return;
+    if (session && runtime && await this.sessions.open(session, runtime, { terminal, projectPath, boardColumn: connection.panel.viewColumn })) return;
     if (run && task.reviewKind === 'trust' && runtime) return this.sessions.trust(run, runtime);
     return this.showDetails(connection, task.key);
   }

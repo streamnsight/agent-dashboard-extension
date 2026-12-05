@@ -147,6 +147,35 @@ func TestProviderSubscriptionAndClaudeInventory(t *testing.T) {
 	}
 }
 
+func TestClaudeVSCodeOriginRequiresTheMatchingNativePIDRecord(t *testing.T) {
+	directory := t.TempDir()
+	t.Setenv("CLAUDE_CONFIG_DIR", directory)
+	sessions := filepath.Join(directory, "sessions")
+	must(t, os.Mkdir(sessions, 0o700))
+	file := filepath.Join(sessions, "1234.json")
+	for _, test := range []struct {
+		name, record string
+		want         bool
+	}{
+		{"owning editor", `{"pid":1234,"sessionId":"known-session","entrypoint":"claude-vscode"}`, true},
+		{"original terminal", `{"pid":1234,"sessionId":"known-session","entrypoint":"cli"}`, false},
+		{"stale record", `{"pid":1234,"sessionId":"other-session","entrypoint":"claude-vscode"}`, false},
+		{"different process", `{"pid":5678,"sessionId":"known-session","entrypoint":"claude-vscode"}`, false},
+		{"missing record", "", false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if test.record == "" {
+				must(t, os.Remove(file))
+			} else {
+				must(t, os.WriteFile(file, []byte(test.record), 0o600))
+			}
+			if result := claudeVSCodeSession(1234, "known-session"); result != test.want {
+				t.Errorf("Claude VS Code origin = %t, want %t", result, test.want)
+			}
+		})
+	}
+}
+
 func TestClaudeBindsTheJobIDAssignedByNativeLauncher(t *testing.T) {
 	directory := t.TempDir()
 	binary := filepath.Join(directory, "claude")

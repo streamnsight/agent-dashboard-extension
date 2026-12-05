@@ -5,7 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -89,11 +92,42 @@ func (c *Claude) Inventory(ctx context.Context, _ []Session) ([]Session, error) 
 	var sessions []Session
 	for _, row := range rows {
 		session := row.session()
+		if row.Kind == "interactive" && claudeVSCodeSession(row.PID, row.SessionID) {
+			session.Launcher = "claude-vscode"
+		}
 		if session.ID != "" {
 			sessions = append(sessions, session)
 		}
 	}
 	return sessions, nil
+}
+
+// Agent View supplies ID and activity. Its optional PID record identifies the owning client.
+func claudeVSCodeSession(pid int, id string) bool {
+	if pid <= 0 || id == "" {
+		return false
+	}
+	directory := os.Getenv("CLAUDE_CONFIG_DIR")
+	if directory == "" {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return false
+		}
+		directory = filepath.Join(home, ".claude")
+	}
+	if !filepath.IsAbs(directory) {
+		return false
+	}
+	data, err := os.ReadFile(filepath.Join(directory, "sessions", strconv.Itoa(pid)+".json"))
+	if err != nil {
+		return false
+	}
+	var native struct {
+		PID        int    `json:"pid"`
+		SessionID  string `json:"sessionId"`
+		Entrypoint string `json:"entrypoint"`
+	}
+	return json.Unmarshal(data, &native) == nil && native.PID == pid && native.SessionID == id && native.Entrypoint == "claude-vscode"
 }
 
 func (row claudeSession) session() Session {
