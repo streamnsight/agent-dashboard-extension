@@ -35,7 +35,7 @@ async function verifyBoardLaunchers(page, document) {
   assert.equal(vscode.window.tabGroups.activeTabGroup.viewColumn, vscode.ViewColumn.One);
 }
 
-async function verifyWorkbench(runner, first, second, verifyLauncher) {
+async function verifyWorkbench(runner, first, second, currentVersion) {
   const site = await runner.call('register', { path: first, agent: 'claude' });
   const tool = await runner.call('register', { path: second, agent: 'codex' });
   const firstPlan = path.join(first, 'PLAN.md');
@@ -43,7 +43,7 @@ async function verifyWorkbench(runner, first, second, verifyLauncher) {
   await fs.writeFile(path.join(second, 'PLAN.md'), draft);
   const browser = await connectWorkbench();
   try {
-    if (verifyLauncher) {
+    if (currentVersion) {
       const { page } = await findBoard(browser);
       await verifyBoardLaunchers(page, await vscode.workspace.openTextDocument(firstPlan));
     } else {
@@ -122,6 +122,21 @@ async function verifyWorkbench(runner, first, second, verifyLauncher) {
     await history.getByRole('heading', { name: 'Session activity' }).waitFor();
     await history.getByText('fixture repository check passed.', { exact: false }).first().waitFor();
     await history.getByRole('button', { name: 'Close details' }).click();
+    if (currentVersion) {
+      const current = await runner.call('board');
+      const task = current.tasks['external:claude:outside-fixture'];
+      await frame.evaluate(task => new Promise(resolve => {
+        const receive = event => {
+          if (event.data?.testRefresh) {
+            window.removeEventListener('message', receive);
+            resolve();
+          }
+        };
+        window.addEventListener('message', receive);
+        window.postMessage({ type: 'details', key: task.key, task, details: {}, testRefresh: true }, '*');
+      }), task);
+      assert.equal(await history.isVisible(), false, 'a late details refresh leaves the dismissed drawer closed');
+    }
     await capture(page, 'global-done.png');
     await verifyPlanningButton(frame, runner, site, first, 'started');
     await outside.getByRole('button', { name: 'Outside test session', exact: true }).click();

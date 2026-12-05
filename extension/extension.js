@@ -358,7 +358,7 @@ class Dashboard {
     connection.fetchingDetail = request;
     try {
       const session = run?.sessionId ? connection.state.sessions[`${run.agent}:${run.sessionId}`] : null;
-      if (open) await this.post(connection, { type: 'details', key, task, run, details: { session } });
+      if (open) await this.post(connection, { type: 'details', open: true, key, task, run, details: { session } });
       const details = run?.sessionId ? await this.runner.call('details', { taskKey: key }).catch(() => ({ session })) : {};
       if (connection.detail === key && connection.fetchingDetail === request) await this.post(connection, { type: 'details', key, task, run, details });
     } finally {

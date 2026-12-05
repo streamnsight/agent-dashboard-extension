@@ -10,6 +10,7 @@ const saved = vscode.getState() || {};
 const collapsed = new Set(saved.collapsed || []);
 let state = null;
 let overlay = '';
+let detailKey;
 let lastDetails;
 
 const send = (type, data = {}) => vscode.postMessage({ type, ...data });
@@ -206,6 +207,7 @@ function showDrawer(title, name, subtitle) {
 function closeDrawer() {
   drawer.hidden = true;
   overlay = '';
+  detailKey = null;
   lastDetails = null;
   send('close');
 }
@@ -401,7 +403,10 @@ window.addEventListener('message', event => {
     case 'board': state = msg.state; renderBoard(); break;
     case 'offline': renderOffline(); break;
     case 'preview': renderPreview(msg.projectId, msg.plan, msg.projectName); break;
-    case 'details': renderDetails(msg.task, msg.run, msg.details); break;
+    case 'details':
+      if (msg.open) detailKey = msg.key;
+      if (msg.open || (overlay === 'details' && detailKey === msg.key)) renderDetails(msg.task, msg.run, msg.details);
+      break;
     case 'notice': showNotice(msg.message, false); break;
     case 'error':
       showNotice(msg.message, true);
