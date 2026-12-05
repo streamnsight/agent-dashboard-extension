@@ -219,6 +219,31 @@ func TestClaudeVSCodeOriginRequiresTheMatchingNativePIDRecord(t *testing.T) {
 	}
 }
 
+func TestClaudeDetailsReturnsSavedConversation(t *testing.T) {
+	directory := t.TempDir()
+	t.Setenv("CLAUDE_CONFIG_DIR", directory)
+	project := filepath.Join(directory, "projects", "native-project-directory")
+	must(t, os.MkdirAll(project, 0o700))
+	id := "3d374df4-5cec-42ba-9db2-4c3f1bba9a76"
+	transcript := `{"type":"user","message":{"content":"Check the example project."}}
+{"type":"assistant","isSidechain":true,"message":{"content":[{"type":"text","text":"A subagent message"}]}}
+{"type":"assistant","sessionId":"unrelated-session","message":{"content":[{"type":"text","text":"An unrelated message"}]}}
+{"type":"assistant","sessionId":"` + id + `","message":{"content":[{"type":"thinking","thinking":"Private scratch content"},{"type":"tool_use","name":"Bash","input":{"command":"go test ./..."}}]}}
+{"type":"user","message":{"content":[{"type":"tool_result","content":[{"type":"text","text":"ok example"}]}]}}
+{"type":"assistant","message":{"content":[{"type":"text","text":"The example project passed.\nTests: go test ./..."}]}}
+{"type":"assistant","message":`
+	must(t, os.WriteFile(filepath.Join(project, id+".jsonl"), []byte(transcript), 0o600))
+	provider := newClaude(filepath.Join(directory, "unavailable-cli"))
+	details, err := provider.Details(context.Background(), Session{Agent: ClaudeAgent, ID: id,
+		CWD: filepath.Join(directory, "Example worktree"), Launcher: "claude-background", Token: id[:8]})
+	must(t, err)
+	want := []Activity{{Kind: "user", Text: "Check the example project."}, {Kind: "command", Text: "go test ./..."},
+		{Kind: "output", Text: "ok example"}, {Kind: "assistant", Text: "The example project passed.\nTests: go test ./..."}}
+	if !slices.Equal(details.Activity, want) || len(details.Tests) != 2 {
+		t.Fatalf("expected the exact saved activity and its test evidence, got %+v", details)
+	}
+}
+
 func TestClaudeBindsTheJobIDAssignedByNativeLauncher(t *testing.T) {
 	directory := t.TempDir()
 	binary := filepath.Join(directory, "claude")

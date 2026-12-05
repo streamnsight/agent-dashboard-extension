@@ -107,15 +107,8 @@ func claudeVSCodeSession(pid int, id string) bool {
 	if pid <= 0 || id == "" {
 		return false
 	}
-	directory := os.Getenv("CLAUDE_CONFIG_DIR")
+	directory := claudeConfigDirectory()
 	if directory == "" {
-		home, err := os.UserHomeDir()
-		if err != nil {
-			return false
-		}
-		directory = filepath.Join(home, ".claude")
-	}
-	if !filepath.IsAbs(directory) {
 		return false
 	}
 	data, err := os.ReadFile(filepath.Join(directory, "sessions", strconv.Itoa(pid)+".json"))
@@ -128,6 +121,21 @@ func claudeVSCodeSession(pid int, id string) bool {
 		Entrypoint string `json:"entrypoint"`
 	}
 	return json.Unmarshal(data, &native) == nil && native.PID == pid && native.SessionID == id && native.Entrypoint == "claude-vscode"
+}
+
+func claudeConfigDirectory() string {
+	directory := os.Getenv("CLAUDE_CONFIG_DIR")
+	if directory == "" {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return ""
+		}
+		directory = filepath.Join(home, ".claude")
+	}
+	if !filepath.IsAbs(directory) {
+		return ""
+	}
+	return directory
 }
 
 func (row claudeSession) session() Session {
@@ -201,6 +209,10 @@ func (c *Claude) Start(ctx context.Context, launch Launch, bind func(Session) er
 
 func (c *Claude) Details(ctx context.Context, session Session) (SessionDetails, error) {
 	result := SessionDetails{Session: session}
+	if activity := claudeTranscriptActivity(session); len(activity) > 0 {
+		result.Activity, result.Tests = activity, testEvidence(activity)
+		return result, nil
+	}
 	id := firstNonempty(session.Token, session.ID)
 	if id == "" || !strings.HasPrefix(session.Launcher, "claude-background") {
 		return result, nil

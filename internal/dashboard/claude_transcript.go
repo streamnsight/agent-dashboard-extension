@@ -1,0 +1,143 @@
+package dashboard
+
+import (
+	"bytes"
+	"encoding/json"
+	"io"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+)
+
+const claudeTranscriptTail = 256 << 10
+
+var claudeSessionUUID = regexp.MustCompile(`(?i)^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$`)
+var claudeDirectorySeparator = regexp.MustCompile(`[^A-Za-z0-9]`)
+
+func claudeTranscriptActivity(session Session) []Activity {
+	config := claudeConfigDirectory()
+	if config == "" || !claudeSessionUUID.MatchString(session.ID) {
+		return nil
+	}
+	projects := filepath.Join(config, "projects")
+	filename := strings.ToLower(session.ID) + ".jsonl"
+	if session.CWD != "" {
+		project := claudeDirectorySeparator.ReplaceAllString(filepath.Clean(session.CWD), "-")
+		if file := filepath.Join(projects, project, filename); claudeRegularFile(file) {
+			return readClaudeTranscript(file, session.ID)
+		}
+	}
+	// Claude can store sessions from a worktree under another directory for the repository.
+	directories, _ := os.ReadDir(projects)
+	for _, directory := range directories {
+		if !directory.IsDir() {
+			continue
+		}
+		if file := filepath.Join(projects, directory.Name(), filename); claudeRegularFile(file) {
+			return readClaudeTranscript(file, session.ID)
+		}
+	}
+	return nil
+}
+
+func claudeRegularFile(path string) bool {
+	info, err := os.Lstat(path)
+	return err == nil && info.Mode().IsRegular()
+}
+
+type claudeContentBlock struct {
+	Type    string          `json:"type"`
+	Text    string          `json:"text"`
+	Name    string          `json:"name"`
+	Input   json.RawMessage `json:"input"`
+	Content json.RawMessage `json:"content"`
+	IsError bool            `json:"is_error"`
+}
+
+func readClaudeTranscript(path, id string) []Activity {
+	file, err := os.Open(path)
+	if err != nil {
+		return nil
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		return nil
+	}
+	offset := max(0, info.Size()-claudeTranscriptTail)
+	contents, err := io.ReadAll(io.NewSectionReader(file, offset, claudeTranscriptTail))
+	if err != nil {
+		return nil
+	}
+	if offset > 0 {
+		_, contents, _ = bytes.Cut(contents, []byte{'\n'})
+	}
+	var activity []Activity
+	for _, line := range bytes.Split(contents, []byte{'\n'}) {
+		var entry struct {
+			Type      string `json:"type"`
+			SessionID string `json:"sessionId"`
+			Sidechain bool   `json:"isSidechain"`
+			Message   struct {
+				Content json.RawMessage `json:"content"`
+			} `json:"message"`
+		}
+		if json.Unmarshal(line, &entry) != nil || entry.Sidechain ||
+			(entry.SessionID != "" && !strings.EqualFold(entry.SessionID, id)) ||
+			(entry.Type != "user" && entry.Type != "assistant") {
+			continue
+		}
+		var direct string
+		if json.Unmarshal(entry.Message.Content, &direct) == nil {
+			if text := bounded(strings.TrimSpace(direct), 12000); text != "" {
+				activity = append(activity, Activity{Kind: entry.Type, Text: text})
+			}
+			continue
+		}
+		var blocks []claudeContentBlock
+		if json.Unmarshal(entry.Message.Content, &blocks) == nil {
+			for _, block := range blocks {
+				item := block.activity(entry.Type)
+				if item.Text != "" {
+					activity = append(activity, item)
+				}
+			}
+		}
+	}
+	return activity[max(0, len(activity)-80):]
+}
+
+func (block claudeContentBlock) activity(role string) Activity {
+	item := Activity{Kind: role}
+	switch block.Type {
+	case "text":
+		item.Text = block.Text
+	case "tool_use":
+		item.Kind, item.Text = "tool", block.Name
+		if block.Name == "Bash" {
+			var input struct{ Command string }
+			if json.Unmarshal(block.Input, &input) == nil && input.Command != "" {
+				item.Kind, item.Text = "command", input.Command
+			}
+		}
+	case "tool_result":
+		item.Kind = "output"
+		if block.IsError {
+			item.Status = "error"
+		}
+		if json.Unmarshal(block.Content, &item.Text) != nil {
+			var chunks []claudeContentBlock
+			_ = json.Unmarshal(block.Content, &chunks)
+			var text []string
+			for _, chunk := range chunks {
+				if chunk.Type == "text" && chunk.Text != "" {
+					text = append(text, chunk.Text)
+				}
+			}
+			item.Text = strings.Join(text, "\n")
+		}
+	}
+	item.Text = bounded(strings.TrimSpace(item.Text), 12000)
+	return item
+}
