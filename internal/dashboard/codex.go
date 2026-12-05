@@ -33,19 +33,20 @@ type codexEvents struct {
 }
 
 type Codex struct {
-	binary    string
-	socket    string
-	dataDir   string
-	signal    func()
-	connectMu sync.Mutex
-	client    *rpcSocket
-	version   string
-	quotaMu   sync.Mutex
-	quotaAt   time.Time
-	quota     ProviderHealth
-	eventsMu  sync.Mutex
-	events    map[string]*codexEvents
-	replyMu   sync.Mutex
+	binary     string
+	socket     string
+	dataDir    string
+	signal     func()
+	connectMu  sync.Mutex
+	client     *rpcSocket
+	subscribed map[string]bool // Subscriptions on client, guarded by connectMu.
+	version    string
+	quotaMu    sync.Mutex
+	quotaAt    time.Time
+	quota      ProviderHealth
+	eventsMu   sync.Mutex
+	events     map[string]*codexEvents
+	replyMu    sync.Mutex
 }
 
 const codexDaemonLauncher = "codex-daemon"
@@ -107,7 +108,32 @@ func (c *Codex) connected(ctx context.Context) (*rpcSocket, error) {
 		return nil, err
 	}
 	c.client = client
+	c.subscribed = make(map[string]bool)
 	return client, nil
+}
+
+func (c *Codex) recordSubscription(client *rpcSocket, id string) {
+	c.connectMu.Lock()
+	defer c.connectMu.Unlock()
+	if c.client == client {
+		c.subscribed[id] = true
+	}
+}
+
+func (c *Codex) restoreSubscription(ctx context.Context, client *rpcSocket, id string) {
+	c.connectMu.Lock()
+	needsSubscription := c.client == client && !c.subscribed[id]
+	c.connectMu.Unlock()
+	if !needsSubscription {
+		return
+	}
+	// Resuming the thread lets Codex replay pending requests on this connection.
+	var resumed struct {
+		Thread codexThread `json:"thread"`
+	}
+	if err := client.call(ctx, "thread/resume", map[string]any{"threadId": id, "excludeTurns": true}, &resumed); err == nil && resumed.Thread.ID == id {
+		c.recordSubscription(client, id)
+	}
 }
 
 func initializeCodexRPC(ctx context.Context, client *rpcSocket, name string) error {
@@ -348,6 +374,11 @@ func (c *Codex) Inventory(ctx context.Context, tracked []Session) ([]Session, er
 			result = append(result, details.Session)
 		}
 	}
+	for _, session := range result {
+		if session.Owned && (session.Status == SessionActive || session.Status == SessionWaiting) {
+			c.restoreSubscription(ctx, client, session.ID)
+		}
+	}
 	return result, nil
 }
 
@@ -371,6 +402,7 @@ func (c *Codex) Start(ctx context.Context, launch Launch, bind func(Session) err
 	if started.Thread.ID == "" {
 		return errors.New("Codex App Server returned no thread ID")
 	}
+	c.recordSubscription(client, started.Thread.ID)
 	session := Session{ID: started.Thread.ID, Agent: CodexAgent, Title: launch.Title, CWD: launch.Directory,
 		Status: SessionUnknown, Launcher: "codex-app-server", Managed: launch.Prompt != "", Owned: true, Updated: nowMillis()}
 	if err := bind(session); err != nil {
@@ -526,5 +558,6 @@ func (c *Codex) Reply(ctx context.Context, session Session, reply Reply) error {
 		"cwd": session.CWD, "approvalPolicy": "on-request", "sandbox": "workspace-write"}, nil); err != nil {
 		return err
 	}
+	c.recordSubscription(client, session.ID)
 	return c.startTurn(ctx, client, session, reply.Text)
 }

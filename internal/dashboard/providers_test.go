@@ -18,6 +18,7 @@ func TestCodexWebSocketKeepsRequestOnOwningConnection(t *testing.T) {
 	root, err := os.MkdirTemp("/tmp", "dashboard-protocol-")
 	must(t, err)
 	t.Cleanup(func() { _ = os.RemoveAll(root) })
+	t.Setenv("CODEX_HOME", root)
 	socket := filepath.Join(root, "codex.sock")
 	listener, err := net.Listen("unix", socket)
 	must(t, err)
@@ -25,6 +26,7 @@ func TestCodexWebSocketKeepsRequestOnOwningConnection(t *testing.T) {
 	answered := make(chan string, 1)
 	turns := make(chan string, 4)
 	resumed := make(chan string, 1)
+	recovered := make(chan string, 6)
 	server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		upgrader := websocket.Upgrader{}
 		client, err := upgrader.Upgrade(w, req, nil)
@@ -41,15 +43,30 @@ func TestCodexWebSocketKeepsRequestOnOwningConnection(t *testing.T) {
 				continue
 			}
 			var result any = map[string]any{}
+			replay := message.Method == "turn/start"
+			thread := map[string]any{"id": "exact-thread", "cwd": root, "status": map[string]string{"type": "active"}}
 			switch message.Method {
 			case "account/read":
 				result = map[string]any{"account": map[string]string{"type": "chatgpt"}}
 			case "account/rateLimits/read":
 				result = map[string]any{"ordinaryUsageAllowed": true, "rateLimits": map[string]any{"primary": map[string]int{"usedPercent": 10}}}
 			case "thread/start", "thread/read":
-				result = map[string]any{"thread": map[string]any{"id": "exact-thread", "cwd": root, "status": map[string]string{"type": "active"}}}
+				result = map[string]any{"thread": thread}
+			case "thread/list":
+				result = map[string]any{"data": []any{thread,
+					map[string]any{"id": "outside", "status": map[string]string{"type": "active"}},
+					map[string]any{"id": "finished", "status": map[string]string{"type": "idle"}}}}
 			case "thread/resume":
-				resumed <- eventThread(message.Params)
+				var params struct {
+					ExcludeTurns bool `json:"excludeTurns"`
+				}
+				_ = json.Unmarshal(message.Params, &params)
+				if params.ExcludeTurns {
+					recovered <- eventThread(message.Params)
+					result, replay = map[string]any{"thread": thread}, true
+				} else {
+					resumed <- eventThread(message.Params)
+				}
 			case "turn/start":
 				turns <- eventThread(message.Params)
 			case "":
@@ -61,7 +78,7 @@ func TestCodexWebSocketKeepsRequestOnOwningConnection(t *testing.T) {
 			if client.WriteJSON(map[string]any{"id": message.ID, "result": result}) != nil {
 				return
 			}
-			if message.Method == "turn/start" {
+			if replay {
 				_ = client.WriteJSON(map[string]any{"id": "fixture-request", "method": "item/commandExecution/requestApproval", "params": map[string]string{
 					"threadId": "exact-thread", "command": "go test ./..."}})
 			}
@@ -97,6 +114,32 @@ func TestCodexWebSocketKeepsRequestOnOwningConnection(t *testing.T) {
 	}
 	if len(details.Requests) != 1 || details.Requests[0].Text != "go test ./..." {
 		t.Fatalf("missing the exact request: %+v", details.Requests)
+	}
+	tracked := []Session{session, {ID: "outside", Status: SessionActive}, {ID: "finished", Status: SessionDone, Owned: true}}
+	_, err = provider.Inventory(ctx, tracked)
+	must(t, err)
+	if len(recovered) != 0 {
+		t.Fatal("an existing subscription should be reused")
+	}
+	original := provider.client
+	must(t, original.conn.Close())
+	select {
+	case <-original.done:
+	case <-ctx.Done():
+		t.Fatal("the original connection did not close")
+	}
+	_, err = provider.Inventory(ctx, tracked)
+	must(t, err)
+	waitFor(t, recovered, session.ID)
+	_, err = provider.Inventory(ctx, tracked)
+	must(t, err)
+	if len(recovered) != 0 || len(turns) != 0 || provider.client == original {
+		t.Fatal("expected one subscription to the same live thread on the replacement connection and no new turn")
+	}
+	details, err = provider.Details(ctx, session)
+	must(t, err)
+	if len(details.Requests) != 1 || details.Requests[0].ID != `"fixture-request"` {
+		t.Fatalf("missing the replayed approval request: %+v", details.Requests)
 	}
 	replies := make(chan error, 2)
 	for range 2 {
@@ -345,6 +388,11 @@ func TestCodexDaemonInventoryUsesLiveStateWithoutTakingOwnership(t *testing.T) {
 			return "{}"
 		case "thread/list":
 			return `{"data":[{"id":"external","name":"Outside build","source":"cli","status":{"type":"notLoaded"}},{"id":"owned","name":"Managed work","source":"appServer","status":{"type":"active"}}]}`
+		case "thread/resume":
+			if eventThread(message.Params) != "owned" {
+				t.Errorf("resumed an outside thread: %s", message.Params)
+			}
+			return `{"thread":{"id":"owned","status":{"type":"active"}}}`
 		default:
 			t.Errorf("unexpected managed Codex request %q", message.Method)
 			return "{}"
