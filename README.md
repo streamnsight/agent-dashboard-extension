@@ -17,7 +17,9 @@ After installing an updated VSIX, use **Stop Runner** and **Start Runner** when 
 
 **Check Plan** previews the saved `PLAN.md`, reports validation issues by line, and shows what cards would change. **Publish Plan** activates that exact revision. The command **Agent Dashboard: Open Planning Instructions** provides guidance you can add to a project's `AGENTS.md`.
 
-Enable dispatch in the board's settings after checking the billing settings for the agents your tasks use. For Codex, verify automatic reload is off and the account has zero spendable credits. For Claude Code, verify Usage credits are off. The runner checks the effective login and holds Codex dispatch when the account reports spendable credits or an unavailable included quota. The default maximum is five concurrent agents across all projects. Repositories need an initial commit and an integration branch before the runner can create worktrees.
+Enable dispatch in the board's settings after checking the billing settings for the agents your tasks use. Workers start only for published TODO cards whose prerequisites are Done. The local queue check starts zero workers when the queue is empty or every card is blocked. The default maximum is five concurrent agents across all projects. Repositories need an initial commit and an integration branch before the runner can create worktrees.
+
+Codex uses your ChatGPT sign-in. Business Standard and Premium seats use the included allowance first, then eligible usage can draw from the workspace's shared credits. The runner holds automatic starts when it sees spendable credits or cannot verify included usage. For the included-usage pilot, verify automatic reload is off and there are zero spendable credits. For Claude Code, verify Usage credits are off. [ChatGPT Business credits and spend controls](https://help.openai.com/en/articles/20001155-managing-credits-and-spend-controls-in-chatgpt-business)
 
 Managed Claude workers use the native login with optional user, project, and local settings sources disabled. This keeps API key settings out of automated runs. Native workspace trust and manual approvals still apply.
 

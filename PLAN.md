@@ -97,7 +97,7 @@ Use each vendor's installed tool and native login flow. The runner starts work i
 
 Require verified subscription authentication for automatic dispatch and keep runs queued when login needs attention or the provider reports a quota limit. Accept only the native subscription sign-ins for runner-managed work, including when an environment or profile supplies a different credential. Check the effective credentials in the worktree and background process during the pilot. [Claude Code CLI reference](https://code.claude.com/docs/en/cli-reference) · [App Server account methods](https://learn.chatgpt.com/docs/app-server#auth-endpoints)
 
-Check the accounts' paid usage settings before unattended dispatch. Claude lets you disable Usage credits. Codex can draw from existing ChatGPT usage credits after its included allowance runs out, even with automatic reload off. For included-allowance-only validation, use Claude with Usage credits disabled and verify that Codex has automatic reload off and zero spendable usage credits. [Claude usage credits](https://support.claude.com/en/articles/12429409-manage-usage-credits-for-paid-claude-plans) · [ChatGPT usage credits](https://help.openai.com/en/articles/12642688-using-credits-for-flexible-usage-in-chatgpt-personal-plans)
+Check the accounts' paid usage settings before unattended dispatch. Business Standard and Premium seats use the included allowance first, then eligible Codex usage can draw on shared workspace credits. Existing credits can be spent with automatic reload off. For included-allowance-only validation, use Claude with Usage credits disabled and verify that Codex has automatic reload off and zero spendable usage credits. [Claude usage credits](https://support.claude.com/en/articles/12429409-manage-usage-credits-for-paid-claude-plans) · [ChatGPT Business credits and spend controls](https://help.openai.com/en/articles/20001155-managing-credits-and-spend-controls-in-chatgpt-business)
 
 ## Installation and storage
 
@@ -200,6 +200,7 @@ Graph validation takes `O(tasks + dependency links)` time and space per publish.
 
 - [x] **ADE-08** Build the center editor Kanban board with per-project collapse, column counts, blocked reasons, Max Concurrent Agents, and the active-agent header. Add the master workspace, Global and Project Board scopes, folder selection for New Project Plan, optional Explorer folders, and the window and board commands. Depends on `ADE-05` and `ADE-07`. Verify board scope and shared updates from the master, project, and worktree windows in a VS Code Extension Development Host.
 - [x] **ADE-09** Add native session navigation, the compatible live fallback, a pinned Planning Chat per swimlane, worktree diffs and windows, and final validation. Depends on `ADE-07` and `ADE-08`. Verify that planning shortcuts return to the right project, worker replies reach the correct session, and files open from the task's worktree.
+- [ ] **ADE-15** Explain when dispatch is paused or held on the board. Depends on `ADE-08`.
 
 ### 4. Import outside work
 
@@ -214,7 +215,7 @@ Graph validation takes `O(tasks + dependency links)` time and space per publish.
 
 ### Implementation verification
 
-- Runner tests cover invalid and stale drafts, idempotent publishing, concurrent worktree creation with simulated agents, shared slots, discovery, restart recovery, and Git acceptance before a dependent starts. Before a prepared worktree launches, the runner rechecks dispatch settings, available slots, and the published task definition. Tests cover pausing before and after authorization and retrying a saved Codex session.
+- Runner tests cover invalid and stale drafts, idempotent publishing, concurrent worktree creation with simulated agents, shared slots, discovery, restart recovery, and Git acceptance before a dependent starts. Before a prepared worktree launches, the runner rechecks dispatch settings, available slots, and the published task definition. Tests cover pausing before and after authorization, retrying a saved Codex session, and zero worker starts over repeated polls with an empty queue or a prerequisite in Review.
 - The installed Codex App Server created a blank project-scoped thread. A second native protocol client read and resumed the same ID over the private Unix socket. The signed-in Codex CLI at `0.173.0-alpha.4.1` also resumed the exact ID of a disposable saved thread over its App Server socket during a navigation check with model calls blocked. The App Server transport tests exercise routing a simulated permission request back through its owning connection.
 - With ChatGPT sign-in, the Global Board opened distinct blank Codex planning chats for two projects. The Project Board reopened the exact chat pinned for its project. The App Server verified both native IDs, project directories, and zero model turns.
 - The installed v0.1.5 VSIX exercised managed review through the native Codex App Server with a scripted loopback model endpoint. A structured question stayed pending after closing VS Code and reopening the board from a fresh profile. Review sent the answer and the subsequent approval for a harmless command back through the owning connection. A text clarification resumed the exact same thread and the result was accepted into Done.
@@ -226,6 +227,7 @@ Graph validation takes `O(tasks + dependency links)` time and space per publish.
 - The installed Codex App Server accepted the generated discovery hook configuration in a fresh profile, including the SessionEnd hook.
 - The installed Codex CLI also ran outside the dashboard with the generated hooks, an isolated profile, and a loopback model endpoint. The prompt hook created one In Progress card in the registered project. The completion hook moved that same external session to Review and released its slot.
 - The official Codex extension `26.1123.101703` opened the exact saved conversation in the right sidebar while its original App Server was running a standalone shell turn. The original server completed the turn. The same-server terminal is the verified live navigation path for runner-owned Codex sessions.
+- The official Codex extension `26.1201.41126` read the exact runner-owned planning thread and reported it as unloaded on its own App Server while the runner's original server reported an active shell turn. The IDE's resume request returned an active-writer error. The project's Planning Chat action opened a terminal beside the board on the original socket with that same thread ID. The original App Server completed the shell turn. The test used an isolated profile and rejected all model endpoint traffic at a loopback server. [Codex terminal connection](https://learn.chatgpt.com/docs/app-server#connect-the-cli-terminal-ui)
 - With discovery hooks enabled, the official Codex VS Code extension started a turn before the dashboard runner came up. That chat appeared as one In Progress card in its registered project. Clicking the card reopened the live conversation in the right sidebar while the center board stayed visible. When the loopback model finished, the same card moved to Review with its conversation history and one global plan entry.
 - The installed Codex desktop app `26.1120.50957` started a turn before the runner came up. The trusted hooks produced one In Progress card in the registered project. The runner read the recorded desktop origin, and the documented thread link reopened that exact live chat from a different draft in the disposable app profile. The turn used a loopback model and ended with the original card in Review, one global plan entry, and the completed conversation available from the card. An extension unit test checks that the card passes the exact thread link to VS Code. [Codex desktop thread links](https://learn.chatgpt.com/docs/app/commands#chats)
 - Claude Code `2.1.337` started a background job before the runner came up. The real Agent View inventory yielded one In Progress card in the registered project. `claude attach` opened the original job by its short ID and stayed connected across a runner restart. A loopback model supplied the assistant response and the end-of-turn summary. The same card moved to final Review with its conversation history and one global plan entry. The disposable test profile had fixture workspace trust and a local-only credential. [Claude Code Agent View inventory](https://code.claude.com/docs/en/agent-view#read-session-state-from-a-script)
@@ -247,7 +249,7 @@ Graph validation takes `O(tasks + dependency links)` time and space per publish.
 - The Global Board showed history for the imported fixture and launched `claude attach` with its original session ID. The Planning Chat shortcut started a fixture session in the registered project folder and reopened the same session from the project window.
 - Upgrading from 0.1.0 to 0.1.1 and then from 0.1.1 to 0.1.2 loaded the bundled runner for each upgrade with accepted work, settings, and the single imported card intact.
 - The 0.1.10 to 0.1.11 upgrade passed the packaged workbench flow with the same accepted work, settings, and discovered card after switching runner versions.
-- Approval and clarification handling with a ChatGPT-hosted model and live control of runner-owned sessions from the native right sidebar remain open. The Claude checks above used local scripted replies. Claude Code subscription validation is deferred until a signed-in installation is available.
+- Approval and clarification handling with a ChatGPT-hosted model and unattended dispatch with verified included usage remain open. The current pilot focuses on Codex. Signed-in Claude Code validation and the paired subscription run are deferred.
 
 ## End-to-end validation
 
@@ -445,3 +447,17 @@ When a project is registered after discovery, move its existing cards out of Una
 - Register this repository and find the existing Codex conversation in its project swimlane.
 - Link that conversation to this task while preserving the same run and native session.
 - Confirm the task appears once in both board scopes and the global plan after reconnecting.
+
+### ADE-15 Explain why dispatch is waiting
+
+- Depends on: ADE-08
+- Agent: codex
+
+Make the board explain why an eligible TODO card is waiting. Use the existing pause, provider, and dependency data. Keep the change focused on what the board displays.
+
+#### Acceptance criteria
+
+- With automatic dispatch off, the board identifies the Settings switch that pauses new starts and keeps the Codex usage hold visible.
+- The Codex hold explains that ChatGPT sign-in is active and shared workspace credits may apply. The message makes the reason for waiting clear in plain language.
+- A card with unfinished prerequisites continues to show their IDs.
+- Verify the display with an empty queue and with ready and blocked cards, using targeted tests.

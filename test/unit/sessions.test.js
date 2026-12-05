@@ -32,6 +32,31 @@ test('a discovered Codex desktop card links to the exact live thread', async () 
   assert.deepEqual(requests, ['codex://threads/desktop-thread']);
 });
 
+test('a runner-owned Codex thread reuses its terminal on the original App Server', async () => {
+  const terminals = [];
+  let reveals = 0;
+  const launcher = createLauncher({
+    window: {
+      onDidCloseTerminal: () => ({ dispose() {} }),
+      createTerminal(options) {
+        terminals.push(options);
+        return { show: () => reveals++ };
+      }
+    },
+    ViewColumn: { Beside: -2 }
+  });
+  const session = { id: 'original-thread', agent: 'codex', launcher: 'codex-app-server', owned: true, status: 'waiting', cwd: '/task/worktree' };
+  const runtime = { codex: '/bin/codex', codexSocket: '/runner/codex.sock' };
+  assert.equal(await launcher.open(session, runtime), true);
+  assert.equal(await launcher.open({ ...session, status: 'active' }, runtime), true);
+  assert.equal(terminals.length, 1);
+  assert.deepEqual(terminals[0].shellArgs, ['resume', '--remote', 'unix:///runner/codex.sock', session.id]);
+  assert.equal(terminals[0].shellPath, runtime.codex);
+  assert.equal(terminals[0].cwd, session.cwd);
+  assert.equal(terminals[0].location.viewColumn, -2);
+  assert.equal(reveals, 2);
+});
+
 test('the same Claude terminal stays open when inventory reports the full session ID', async () => {
   const launches = [];
   let reveals = 0;

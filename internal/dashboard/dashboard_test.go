@@ -115,6 +115,35 @@ func TestRecordCompletedWorkReleasesDependencyWithoutStartingARun(t *testing.T) 
 	}
 }
 
+func TestEmptyOrBlockedQueueStartsNoWorkers(t *testing.T) {
+	ctx := context.Background()
+	store, root := testStore(t)
+	project := registerTestProject(t, store, filepath.Join(root, "app"), CodexAgent)
+	engine, codex, _ := simulatedEngine(store)
+	must(t, engine.Settings(ctx, Settings{MaxConcurrent: 5, DispatchEnabled: true}))
+	for range 3 {
+		runCycle(t, engine)
+	}
+	if codex.starts != 0 || len(readState(t, store).Runs) != 0 {
+		t.Fatal("the empty queue started a worker")
+	}
+
+	write(t, filepath.Join(project.Path, "PLAN.md"), "## Tasks\n"+taskMarkdown("APP-01", "none", "codex")+taskMarkdown("APP-02", "APP-01", "codex"))
+	publishTestPlan(t, store, project)
+	codex.add(Session{ID: "manual", Agent: CodexAgent, Title: "Work awaiting review", CWD: project.Path, Status: SessionWaiting})
+	engine.reconcile(ctx)
+	must(t, engine.LinkImported(ctx, "external:codex:manual", projectTaskKey(project.ID, "APP-01")))
+	for range 3 {
+		runCycle(t, engine)
+	}
+	board, err := engine.Board(ctx, project.ID)
+	must(t, err)
+	dependent := projectTaskKey(project.ID, "APP-02")
+	if codex.starts != 0 || board.Tasks[dependent].RunID != "" || board.Blocked[dependent] != "Waiting for APP-01" || board.Available != 5 {
+		t.Fatalf("the queue should stay idle while the prerequisite is in Review: %+v", board.Blocked)
+	}
+}
+
 func TestDispatchReviewAndIntegration(t *testing.T) {
 	ctx := context.Background()
 	store, root := testStore(t)
