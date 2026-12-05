@@ -209,7 +209,7 @@ Graph validation takes `O(tasks + dependency links)` time and space per publish.
 
 ### 5. Validate and package the pilot
 
-- [ ] **ADE-12** Run the full workflow below in the VS Code Extension Development Host with both agents signed in using their subscriptions. Depends on `ADE-06`, `ADE-07`, `ADE-09`, `ADE-11`, and `ADE-14`. Record effective auth, results for supported launchers, and reconnect and restart behavior.
+- [ ] **ADE-12** Run the Codex workflow below in VS Code under ChatGPT subscription sign-in. Depends on `ADE-01`, `ADE-07`, `ADE-09`, `ADE-11`, and `ADE-14`. Record effective auth, results for supported launchers, and reconnect and restart behavior. The signed-in Claude Code and simultaneous two-agent checks are tracked in `ADE-02` and `ADE-06`.
 - [x] **ADE-13** Package the extension and runner in one Apple silicon VSIX. Verify installation in a fresh VS Code profile, one task from publish to Done with a simulated worker, and reuse of the same data directory and task history after a package update. Live pilot acceptance depends on `ADE-12`.
 - [ ] **ADE-14** Move a previously discovered session into its project when its folder is registered. Depends on `ADE-10`. Validate it with the Codex conversation implementing this plan.
 
@@ -222,6 +222,7 @@ Graph validation takes `O(tasks + dependency links)` time and space per publish.
 - The installed Codex App Server `0.174.0-alpha.17` kept a managed thread alive while the dashboard runner restarted during a pending question. The replacement runner subscribed to the original thread, received the pending request, and routed the answer and subsequent command approval over the new connection. The original task reached final Review with no duplicate thread or turn. This check used a loopback model and a simulated account-status response. [Codex App Server thread resume](https://learn.chatgpt.com/docs/app-server#start-or-resume-a-thread)
 - The installed Codex terminal joined the same App Server socket after a question was already pending. It received the question and the subsequent command approval, and both replies reached the original managed turn. A text follow-up from that terminal completed the same thread and the dashboard accepted the task into Done. [Codex terminal connection](https://learn.chatgpt.com/docs/app-server#connect-the-cli-terminal-ui)
 - A Codex-only pilot published a task from VS Code and ran one authorized turn using the installed Codex executable and ChatGPT Business sign-in. The runner created a disposable worktree, recorded the native session, and moved the task through TODO and In Progress to Review with the expected output. The pilot used a separate test runner that allowed a single turn with shared workspace credits if needed. A follow-up restored the saved thread in the packaged runner with dispatch paused, opened its exact session in a native Codex terminal editor from the card, and accepted the result into Done. A second App Server client verified that the thread contained one completed turn. The packaged runner holds dispatch for this account because its usage response reports workspace credits and omits included-usage status.
+- The installed Codex App Server `0.174.0-alpha.17` leaves billing to the signed-in account and its workspace controls. A fresh Business usage read reported available workspace credits and returned empty fields for included-usage counters and the individual spend cap. The installed runner kept this project's eligible Codex cards in TODO with automatic dispatch enabled. [Codex App Server protocol](https://learn.chatgpt.com/docs/app-server) · [Business workspace spend controls](https://help.openai.com/en/articles/20001155-managing-credits-and-spend-controls-in-chatgpt-business)
 - The packaged runner discovered the saved test thread from a separate native Codex App Server. Its Unassigned card exposed the original history and appeared once in the global plan after a runner restart.
 - In isolated VS Code, a standalone shell turn on a native Codex daemon was already active when the runner started. The correct project showed one active card and four available slots. Clicking the card launched the native Codex terminal with the original socket and thread ID. The original output appeared in Review and the global plan kept one entry after restart.
 - The installed Codex App Server accepted the generated discovery hook configuration in a fresh profile, including the SessionEnd hook.
@@ -252,6 +253,8 @@ Graph validation takes `O(tasks + dependency links)` time and space per publish.
 - Approval and clarification handling with a ChatGPT-hosted model and unattended dispatch with verified included usage remain open. The current pilot focuses on Codex. Signed-in Claude Code validation and the paired subscription run are deferred.
 
 ## End-to-end validation
+
+Run the Codex steps for the current pilot. Test both agents together once a signed-in Claude Code installation is available.
 
 1. From an empty master workspace, use **New Project Plan** for an existing repository and for a new folder under a different parent. Confirm both swimlanes appear. Add one project to the master Explorer and check that it points to the chosen location. Remove the project from the Explorer. Verify **Open Board** opens the Global Board with both swimlanes at zero or one Explorer roots. Create an initial commit in the new project's Git repo. Visit both **Planning Chat** shortcuts and verify the saved sessions and `PLAN.md` paths. Check that canceling the folder picker leaves the board as it was and selecting the same folder reuses its plan and swimlane.
 2. Save and check valid drafts for both repositories. Confirm they appear in preview while the queue stays on the prior revisions. Click **Publish Plan** for each. Two independent tasks start automatically, one on Codex and one on Claude Code, under their subscription sign-ins. An explicit successor stays in TODO with its prerequisite visible.
@@ -346,7 +349,7 @@ Store projects, pinned planning sessions, plan revisions, tasks, and runs. Ship 
 
 - Depends on: ADE-01, ADE-02, ADE-05
 
-Validate the implemented worktree and native dispatch flow with both subscription sign-ins. The concurrent launch mechanics already passed local scripted tests.
+Validate the implemented worktree and native dispatch flow with both subscription sign-ins. The concurrent launch mechanics already passed local scripted tests. This signed-in check is deferred until Claude Code is available.
 
 #### Acceptance criteria
 
@@ -412,15 +415,15 @@ Give imported cards access to their original session or saved history and projec
 - Open the exact discovered session through a supported native client and show available saved history.
 - Keep one corresponding entry in the global Markdown view.
 
-### ADE-12 Validate the subscription pilot end to end
+### ADE-12 Validate the Codex subscription pilot end to end
 
-- Depends on: ADE-06, ADE-07, ADE-09, ADE-11, ADE-14
+- Depends on: ADE-01, ADE-07, ADE-09, ADE-11, ADE-14
 
-Run the End-to-end validation steps with signed-in agents using their subscriptions, and record the evidence in this plan.
+Run the Codex portion of End-to-end validation with the native ChatGPT sign-in, and record the evidence in this plan. ADE-02 covers signed-in Claude Code and ADE-06 covers the paired run.
 
 #### Acceptance criteria
 
-- Verify native auth and usage, cross-window review, discovery, reconnect, and restart.
+- Verify Codex authentication and included usage, cross-window review, discovery, reconnect, and restart.
 - Accept an integrated prerequisite and confirm its successor starts from that revision.
 - Check the behavior of queued work when auth or quota holds apply.
 
