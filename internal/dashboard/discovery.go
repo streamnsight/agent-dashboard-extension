@@ -89,6 +89,18 @@ func (e *Engine) applySnapshot(ctx context.Context, snapshot providerSnapshot) e
 					session.Status = SessionUnknown
 				}
 			}
+			// Planning chats have no task run to reconcile when they leave Agent View.
+			if snapshot.agent == ClaudeAgent {
+				for _, project := range state.Projects {
+					if project.PlanningAgent != ClaudeAgent {
+						continue
+					}
+					key := sessionKey(ClaudeAgent, project.PlanningSession)
+					if session := state.Sessions[key]; session != nil && !seen[key] && (session.Status == SessionActive || session.Status == SessionWaiting) {
+						session.Status = SessionUnknown
+					}
+				}
+			}
 		}
 		return nil
 	})

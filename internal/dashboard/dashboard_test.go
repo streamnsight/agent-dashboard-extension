@@ -215,6 +215,38 @@ func TestPinnedPlanningAndQuotaHold(t *testing.T) {
 	}
 }
 
+func TestClosedClaudePlanningChatFreesDispatchSlot(t *testing.T) {
+	ctx := context.Background()
+	store, root := testStore(t)
+	project := registerTestProject(t, store, filepath.Join(root, "app"), ClaudeAgent)
+	write(t, filepath.Join(project.Path, "PLAN.md"), "## Tasks\n"+taskMarkdown("APP-01", "none", "claude"))
+	publishTestPlan(t, store, project)
+	engine, _, claude := simulatedEngine(store)
+	planning, err := engine.Planning(ctx, project.ID, ClaudeAgent, "", false)
+	must(t, err)
+	planning.Status, planning.Launcher = SessionActive, "claude-interactive"
+	claude.add(planning)
+	must(t, engine.Settings(ctx, Settings{MaxConcurrent: 1, DispatchEnabled: true}))
+	runCycle(t, engine)
+	if claude.starts != 0 {
+		t.Fatal("a live planning chat should hold the only slot")
+	}
+	must(t, engine.applySnapshot(ctx, providerSnapshot{agent: ClaudeAgent, err: fmt.Errorf("inventory unavailable")}))
+	board, err := engine.Board(ctx, project.ID)
+	must(t, err)
+	if board.Running != 1 || board.Available != 0 {
+		t.Fatal("a failed inventory should preserve the last known activity")
+	}
+
+	delete(claude.sessions, planning.ID)
+	runCycle(t, engine)
+	state := readState(t, store)
+	if claude.starts != 1 || state.Sessions[sessionKey(ClaudeAgent, planning.ID)].Status != SessionUnknown ||
+		state.Projects[project.ID].PlanningSession != planning.ID {
+		t.Fatal("a successful inventory without the closed chat should release its slot and preserve its pin")
+	}
+}
+
 func runCycle(t *testing.T, engine *Engine) {
 	t.Helper()
 	engine.reconcile(context.Background())
