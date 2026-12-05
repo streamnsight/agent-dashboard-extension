@@ -3,7 +3,7 @@
   "displayName": "Agent Dashboard",
   "description": "Plan, dispatch, and review local Codex and Claude Code work across projects.",
   "publisher": "local-agent-tools",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "private": true,
   "engines": { "vscode": "^1.96.0" },
   "categories": ["Other"],
@@ -19,7 +19,8 @@
   },
   "devDependencies": {
     "@vscode/test-electron": "2.5.2",
-    "@vscode/vsce": "3.7.1"
+    "@vscode/vsce": "3.7.1",
+    "playwright-core": "1.65.2"
   },
   "contributes": {
     "commands": [

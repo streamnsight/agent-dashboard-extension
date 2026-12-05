@@ -43,4 +43,4 @@ npm run test:vscode
 npm run package
 ```
 
-The VS Code tests use an isolated profile, disposable repositories, and a simulated worker. Set `VSCODE_EXECUTABLE_PATH` to use a different VS Code installation. The VSIX is written to `dist/agent-dashboard-darwin-arm64.vsix`. Pass that path to `npm run test:vscode --` to test the installed package in a fresh profile.
+The VS Code tests use isolated profiles, disposable repositories, and a simulated worker. Playwright checks the actual board controls through VS Code's renderer. Set `VSCODE_EXECUTABLE_PATH` to use a different VS Code installation. The VSIX is written to `dist/agent-dashboard-darwin-arm64.vsix`. Pass a VSIX path to `npm run test:vscode --` to verify its install in a fresh profile. Pass two paths in release order to verify an upgrade.

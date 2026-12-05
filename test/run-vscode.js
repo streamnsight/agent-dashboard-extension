@@ -2,6 +2,7 @@
 
 const fs = require('node:fs/promises');
 const path = require('node:path');
+const net = require('node:net');
 const { execFileSync } = require('node:child_process');
 const { runTests, resolveCliPathFromVSCodeExecutablePath } = require('@vscode/test-electron');
 const { Runner } = require('../extension/runner');
@@ -62,7 +63,8 @@ async function main() {
       await fs.writeFile(path.join(userData, 'User', 'settings.json'), JSON.stringify({
         'agentDashboard.codexExecutable': path.join(root, 'no-codex'),
         'agentDashboard.claudeExecutable': claude,
-        'workbench.startupEditor': 'none', 'telemetry.telemetryLevel': 'off', 'window.restoreWindows': 'none'
+        'workbench.startupEditor': 'none', 'telemetry.telemetryLevel': 'off', 'window.restoreWindows': 'none',
+        'git.openRepositoryInParentFolders': 'never'
       }));
       let updatedVersion = '';
       if (scope === 'masterWithFolder') {
@@ -73,9 +75,14 @@ async function main() {
           updatedVersion = JSON.parse(execFileSync('unzip', ['-p', updatePackage, 'extension/package.json'], { encoding: 'utf8' })).version;
         }
       }
-      await runTests({ vscodeExecutablePath, extensionDevelopmentPath, extensionTestsPath,
-        launchArgs: [folder, '--user-data-dir', userData, '--extensions-dir', extensions, '--skip-welcome', '--disable-workspace-trust'],
-        extensionTestsEnv: { ...common, AGENT_DASHBOARD_TEST_SCOPE: scope, AGENT_DASHBOARD_TEST_UPDATED_VERSION: updatedVersion } });
+      const launchArgs = [folder, '--user-data-dir', userData, '--extensions-dir', extensions, '--skip-welcome', '--disable-workspace-trust'];
+      const env = { ...common, AGENT_DASHBOARD_TEST_SCOPE: scope, AGENT_DASHBOARD_TEST_UPDATED_VERSION: updatedVersion };
+      if (scope === 'master' || scope === 'project') {
+        const port = await loopbackPort();
+        launchArgs.push('--remote-debugging-address=127.0.0.1', `--remote-debugging-port=${port}`);
+        env.AGENT_DASHBOARD_TEST_UI_PORT = String(port);
+      }
+      await runTests({ vscodeExecutablePath, extensionDevelopmentPath, extensionTestsPath, launchArgs, extensionTestsEnv: env });
     }
   } finally {
     await stopRunner();
@@ -98,6 +105,17 @@ async function main() {
 
 function git(cwd, args) {
   return execFileSync('git', args, { cwd, stdio: 'pipe' });
+}
+
+function loopbackPort() {
+  return new Promise((resolve, reject) => {
+    const listener = net.createServer();
+    listener.once('error', reject);
+    listener.listen(0, '127.0.0.1', () => {
+      const { port } = listener.address();
+      listener.close(error => error ? reject(error) : resolve(port));
+    });
+  });
 }
 
 main().catch(error => { console.error(error); process.exitCode = 1; });

@@ -204,7 +204,7 @@ Graph validation takes `O(tasks + dependency links)` time and space per publish.
 ### 4. Import outside work
 
 - [x] **ADE-10** Connect the discovery sources, map worktrees to projects, and create or link global plan tasks. Depends on `ADE-03`, `ADE-05`, and `ADE-08`. Verify that existing work appears once, even after a restart, pinned planning activity appears in its swimlane header, and unregistered folders appear in **Unassigned**.
-- [ ] **ADE-11** Add original-session links, a history view where supported, and the global Markdown projection. Depends on `ADE-09` and `ADE-10`. Verify that clicking an imported card opens the existing session or its available history and that the global plan includes the card.
+- [x] **ADE-11** Add original-session links, a history view where supported, and the global Markdown projection. Verify that an imported card can display available history, launch the fixture's original native session, and appear once in the global plan. Live launcher coverage depends on `ADE-03` and `ADE-09`.
 
 ### 5. Validate and package the pilot
 
@@ -216,7 +216,9 @@ Graph validation takes `O(tasks + dependency links)` time and space per publish.
 - Runner tests cover invalid and stale drafts, idempotent publishing, concurrent worktree creation with simulated agents, shared slots, discovery, restart recovery, and Git acceptance before a dependent starts. Before a prepared worktree launches, the runner rechecks dispatch settings, available slots, and the published task definition. Tests cover pausing before and after authorization and retrying a saved Codex session.
 - The installed Codex App Server created a blank project-scoped thread. A second native protocol client read and resumed the same ID over the private Unix socket. The signed-in Codex CLI at `0.173.0-alpha.4.1` also resumed the exact ID of a disposable saved thread over its App Server socket during a navigation check with model calls blocked. The App Server transport tests exercise routing a simulated permission request back through its owning connection.
 - The VS Code Extension Development Host opened the Global Board with zero and one Explorer roots, the Project Board from the project and worktree windows, and the same runner after closing and reopening VS Code.
-- A fresh VS Code profile installed the Apple silicon VSIX, published and accepted a simulated worker's Git changes, and displayed an imported session and its available history. Upgrading from 0.1.0 to 0.1.1 and restarting the runner loaded the 0.1.1 runner with the accepted task, settings, and single imported card intact.
+- The installed VSIX passed workbench checks in an isolated VS Code profile. The board rejected invalid plans and stale previews, published the refreshed revision, showed test evidence, opened a native diff from the worker's checkout, accepted the integrated commit, and showed the Done count in a collapsed swimlane. The test used a simulated worker.
+- The Global Board showed history for the imported fixture and launched `claude attach` with its original session ID. The Planning Chat shortcut started a fixture session in the registered project folder and reopened the same session from the project window.
+- Upgrading from 0.1.0 to 0.1.1 and then from 0.1.1 to 0.1.2 loaded the bundled runner for each upgrade with accepted work, settings, and the single imported card intact.
 - Live task turns, approvals, and native sidebar routing for both subscription providers remain part of signed-in pilot validation. Codex dispatch is held when the account reports spendable credits. Claude Code needs a paid Claude login and included-usage settings for that test.
 
 ## End-to-end validation

@@ -3,9 +3,9 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs/promises');
 const path = require('node:path');
-const { execFileSync } = require('node:child_process');
 const vscode = require('vscode');
 const { Runner } = require('../extension/runner');
+const { verifyWorkbench, verifyPlanningReopen, until } = require('./workbench');
 
 async function run() {
   const extension = vscode.extensions.getExtension('local-agent-tools.agent-dashboard');
@@ -19,32 +19,7 @@ async function run() {
     assert.equal(vscode.workspace.workspaceFolders?.length ?? 0, 0);
     const runtime = await vscode.commands.executeCommand('agentDashboard.startRunner');
     assert.equal(runtime.version, extension.packageJSON.version);
-    let firstProject;
-    for (const folder of [first, second]) {
-      const project = await runner.call('register', { path: folder, agent: folder === first ? 'claude' : 'codex' });
-      if (folder === first) firstProject = project;
-      await fs.writeFile(path.join(folder, 'PLAN.md'), '# Test project\n\n## Tasks\n\n### TEST-01 Sample task\n\nDraft text.\n\n#### Acceptance criteria\n\n- The test passes.\n');
-      const draft = await runner.call('preview', { projectId: project.id });
-      assert.equal(draft.issues.length, 0);
-      await runner.call('publish', { projectId: project.id, revision: draft.revision });
-    }
-    await runner.call('settings', { settings: { maxConcurrent: 7, dispatchEnabled: true } });
-    const key = `${firstProject.id}:TEST-01`;
-    let board;
-    await until(async () => {
-      board = await runner.call('board');
-      return board.tasks[key]?.reviewKind === 'final';
-    }, 130);
-    const details = await runner.call('details', { taskKey: key });
-    assert.match(details.tests[0], /fixture repository check passed/);
-    const run = board.runs[board.tasks[key].runId];
-    execFileSync('git', ['merge', '--ff-only', run.branch], { cwd: first });
-    const commit = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: first, encoding: 'utf8' }).trim();
-    await runner.call('accept', { taskKey: key, commit });
-    assert.equal((await runner.call('board')).tasks[key].status, 'done');
-    await runner.call('settings', { settings: { maxConcurrent: 7, dispatchEnabled: false } });
-    const outside = await runner.call('details', { taskKey: 'external:claude:outside-fixture' });
-    assert.equal(outside.session.id, 'outside-fixture');
+    await verifyWorkbench(runner, first, second);
     assert.match(await fs.readFile(path.join(runtime.dataDir, 'GLOBAL_PLAN.md'), 'utf8'), /Outside test session/);
   } else if (process.env.AGENT_DASHBOARD_TEST_UPDATED_VERSION) {
     assert.equal(extension.packageJSON.version, process.env.AGENT_DASHBOARD_TEST_UPDATED_VERSION);
@@ -69,19 +44,12 @@ async function run() {
   } else {
     assert.equal(connection.panel.title, 'site Board');
     assert.equal(Object.keys(connection.state.tasks).length, 1);
+    if (scope === 'project') await verifyPlanningReopen(runner, first);
     const global = await vscode.commands.executeCommand('agentDashboard.openGlobalBoard');
     await until(() => Object.keys(global.state?.tasks || {}).length === 3);
     assert.equal(global.panel.title, 'Global Board');
   }
   console.log(`Agent Dashboard ${scope} passed`);
-}
-
-async function until(condition, attempts = 50) {
-  for (let i = 0; i < attempts; i++) {
-    if (await condition()) return;
-    await new Promise(resolve => setTimeout(resolve, 120));
-  }
-  assert.fail('the real VS Code webview did not load the expected board state');
 }
 
 module.exports = { run };

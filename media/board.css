@@ -76,7 +76,8 @@ textarea { min-height: 78px; resize: vertical; }
 .card { background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 7px; margin-bottom: 5px; overflow-wrap: anywhere; }
 .card:last-child { margin-bottom: 0; }
 .card:focus-within { border-color: var(--vscode-focusBorder, var(--accent)); }
-.card-meta { display: flex; align-items: center; justify-content: space-between; gap: 4px; color: var(--muted); font-size: 10px; }
+.card-meta { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 2px 4px; color: var(--muted); font-size: 10px; }
+.card-meta > span:not(.task-id) { white-space: nowrap; }
 .task-id { font-family: var(--vscode-editor-font-family, monospace); font-size: 10px; }
 .card-title { display: block; width: 100%; font-weight: 620; line-height: 1.35; padding: 4px 2px; overflow-wrap: anywhere; }
 .card-note { font-size: 11px; color: var(--muted); margin: 2px 1px 4px; display: -webkit-box; -webkit-line-clamp: 4; -webkit-box-orient: vertical; overflow: hidden; }

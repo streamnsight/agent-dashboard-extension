@@ -1,0 +1,185 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const fs = require('node:fs/promises');
+const path = require('node:path');
+const { execFileSync } = require('node:child_process');
+const { chromium } = require('playwright-core');
+const vscode = require('vscode');
+
+const draft = '# Test project\n\n## Tasks\n\n### TEST-01 Sample task\n\nDraft text.\n\n#### Acceptance criteria\n\n- The test passes.\n';
+
+async function verifyWorkbench(runner, first, second) {
+  const site = await runner.call('register', { path: first, agent: 'claude' });
+  const tool = await runner.call('register', { path: second, agent: 'codex' });
+  const firstPlan = path.join(first, 'PLAN.md');
+  await fs.writeFile(firstPlan, draft.replace('Draft text.', '- Depends on: TEST-99\n\nDraft text.'));
+  await fs.writeFile(path.join(second, 'PLAN.md'), draft);
+  const browser = await connectWorkbench();
+  try {
+    await vscode.commands.executeCommand('agentDashboard.openBoard');
+    let { page, frame } = await findBoard(browser);
+    let preview = await checkPlan(frame, site.name);
+    await preview.getByText('Resolve these issues before publishing').waitFor();
+    assert.ok(await preview.getByRole('button', { name: 'Publish Plan' }).isDisabled());
+    await preview.getByRole('button', { name: 'Close details' }).click();
+
+    await fs.writeFile(firstPlan, draft);
+    preview = await checkPlan(frame, site.name);
+    await preview.getByText('TEST-01 Sample task', { exact: true }).waitFor();
+    await fs.writeFile(firstPlan, draft.replace('Draft text.', 'Saved after opening the preview.'));
+    await preview.getByRole('button', { name: 'Publish Plan' }).click();
+    await frame.locator('#notice').filter({ hasText: 'the saved plan changed since preview' }).waitFor();
+    assert.ok(!(await runner.call('board')).tasks[`${site.id}:TEST-01`]);
+    await preview.getByRole('button', { name: 'Close details' }).click();
+
+    await publishPlan(frame, site.name);
+    await publishPlan(frame, tool.name);
+    await runner.call('settings', { settings: { maxConcurrent: 7, dispatchEnabled: true } });
+    const key = `${site.id}:TEST-01`;
+    const reviewCard = lane(frame, site.name).locator('.column.review article.card');
+    await reviewCard.getByRole('button', { name: 'Review', exact: true }).click({ timeout: 20000 });
+    let review = frame.getByRole('dialog', { name: 'Sample task' });
+    await review.getByText('fixture repository check passed.', { exact: false }).first().waitFor();
+    await capture(page, 'review.png');
+
+    const state = await runner.call('board');
+    const run = state.runs[state.tasks[key].runId];
+    await review.getByRole('button', { name: 'View Changes' }).click();
+    const picker = page.locator('.quick-input-widget');
+    await picker.getByText('verified.txt', { exact: true }).click();
+    const checkoutFile = path.join(run.worktree, 'verified.txt');
+    await until(() => vscode.window.tabGroups.activeTabGroup.activeTab?.input?.modified?.fsPath === checkoutFile);
+    const diff = vscode.window.tabGroups.activeTabGroup.activeTab.input;
+    assert.equal(diff.original.scheme, 'agent-dashboard-base');
+    assert.equal((await vscode.workspace.openTextDocument(diff.original)).getText(), '');
+    assert.equal((await vscode.workspace.openTextDocument(diff.modified)).getText(), 'completed by the Claude fixture\n');
+
+    execFileSync('git', ['merge', '--ff-only', run.branch], { cwd: first });
+    const commit = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: first, encoding: 'utf8' }).trim();
+    await vscode.commands.executeCommand('agentDashboard.openBoard');
+    await until(() => vscode.window.tabGroups.activeTabGroup.activeTab?.label === 'Global Board');
+    ({ page, frame } = await findBoard(browser));
+    review = frame.getByRole('dialog', { name: 'Sample task' });
+    if (!(await review.isVisible())) {
+      await lane(frame, site.name).locator('.column.review article.card').getByRole('button', { name: 'Review', exact: true }).click();
+    }
+    await review.getByRole('heading', { name: 'Test evidence' }).waitFor();
+    await review.getByRole('button', { name: 'Accept & Mark Done' }).click();
+    await page.locator('.quick-input-widget').getByText('Record an integration commit', { exact: true }).click({ timeout: 10000 }).catch(async error => {
+      console.log('Workbench review notice', await frame.locator('#notice').textContent());
+      console.log('Workbench picker content', await page.locator('.quick-input-widget:visible').allTextContents());
+      await capture(page, 'accept-failure.png');
+      throw error;
+    });
+    const input = page.locator('.quick-input-widget input:visible');
+    await input.fill(commit);
+    await input.press('Enter');
+    await until(async () => (await runner.call('board')).tasks[key]?.status === 'done');
+    await review.getByRole('button', { name: 'Close details' }).click();
+    const siteLane = lane(frame, site.name);
+    await siteLane.locator('.column.done').getByRole('button', { name: 'Sample task' }).waitFor();
+    await siteLane.getByRole('button', { name: `Collapse ${site.name}` }).click();
+    await siteLane.locator('.collapsed-counts').getByText('Done 1', { exact: true }).waitFor();
+    await siteLane.getByRole('button', { name: `Expand ${site.name}` }).click();
+    await siteLane.locator('.column.done').getByRole('button', { name: 'Sample task' }).waitFor();
+    await runner.call('settings', { settings: { maxConcurrent: 7, dispatchEnabled: false } });
+
+    const outside = lane(frame, 'Unassigned').locator('article.card').filter({ hasText: 'Outside test session' });
+    await outside.getByRole('button', { name: 'Details', exact: true }).click();
+    const history = frame.getByRole('dialog', { name: 'Outside test session' });
+    await history.getByRole('heading', { name: 'Session activity' }).waitFor();
+    await history.getByText('fixture repository check passed.', { exact: false }).first().waitFor();
+    await history.getByRole('button', { name: 'Close details' }).click();
+    await capture(page, 'global-done.png');
+    await verifyPlanningButton(frame, runner, site, first, 'started');
+    await outside.getByRole('button', { name: 'Outside test session', exact: true }).click();
+    const receipt = process.env.AGENT_DASHBOARD_TEST_CLAUDE_STATE + '.attached';
+    await until(() => fs.access(receipt).then(() => true, () => false), 'the imported card did not launch Claude attach');
+    const attached = JSON.parse(await fs.readFile(receipt, 'utf8'));
+    assert.equal(attached.id, 'outside');
+    assert.equal(attached.cwd, await fs.realpath(path.join(path.dirname(receipt), 'unassigned')));
+    console.log('Workbench actions passed through the VS Code webview');
+  } finally {
+    await browser.close();
+  }
+}
+
+async function verifyPlanningReopen(runner, first) {
+  const project = await runner.call('resolveProject', { path: first });
+  assert.ok(project?.planningSession, 'the master board pinned a planning session');
+  const browser = await connectWorkbench();
+  try {
+    const { frame } = await findBoard(browser);
+    await verifyPlanningButton(frame, runner, project, first, 'resumed');
+  } finally {
+    await browser.close();
+  }
+}
+
+function connectWorkbench() {
+  const port = process.env.AGENT_DASHBOARD_TEST_UI_PORT;
+  assert.match(port, /^\d+$/, 'expect a disposable VS Code debug port');
+  return chromium.connectOverCDP(`http://127.0.0.1:${port}`, { timeout: 15000 });
+}
+
+async function verifyPlanningButton(frame, runner, project, folder, action) {
+  await lane(frame, project.name).getByRole('button', { name: 'Planning Chat', exact: true }).click();
+  const receipt = `${process.env.AGENT_DASHBOARD_TEST_CLAUDE_STATE}.planning-${action}`;
+  await until(() => fs.access(receipt).then(() => true, () => false), `the planning chat was not ${action}`);
+  const planning = JSON.parse(await fs.readFile(receipt, 'utf8'));
+  const { projects } = await runner.call('board');
+  assert.equal(planning.sessionId, projects[project.id].planningSession);
+  assert.equal(planning.cwd, await fs.realpath(folder));
+}
+
+function lane(frame, project) {
+  return frame.locator('section.lane').filter({ has: frame.getByRole('heading', { name: project, exact: true }) });
+}
+
+async function checkPlan(frame, project) {
+  await lane(frame, project).getByRole('button', { name: 'Check Plan', exact: true }).click();
+  const dialog = frame.getByRole('dialog', { name: 'Plan Preview' });
+  await dialog.waitFor();
+  return dialog;
+}
+
+async function publishPlan(frame, project) {
+  const dialog = await checkPlan(frame, project);
+  await dialog.getByRole('button', { name: 'Publish Plan' }).click();
+  await dialog.getByText('This saved revision is published.', { exact: true }).waitFor();
+  await dialog.getByRole('button', { name: 'Close details' }).click();
+}
+
+async function findBoard(browser) {
+  let result;
+  await until(async () => {
+    for (const page of browser.contexts().flatMap(context => context.pages())) {
+      for (const frame of page.frames()) {
+        if (await frame.locator('main#board').isVisible().catch(() => false)) {
+          result = { page, frame };
+          return true;
+        }
+      }
+    }
+    return false;
+  }, 'the Agent Dashboard webview did not become visible');
+  return result;
+}
+
+async function capture(page, filename) {
+  const directory = process.env.AGENT_DASHBOARD_TEST_SCREENSHOTS;
+  if (!directory) return;
+  await fs.mkdir(directory, { recursive: true });
+  await page.screenshot({ path: path.join(directory, filename), scale: 'css' });
+}
+
+async function until(condition, message = 'the real VS Code webview did not load the expected board state') {
+  for (let i = 0; i < 100; i++) {
+    if (await condition()) return;
+    await new Promise(resolve => setTimeout(resolve, 120));
+  }
+  assert.fail(message);
+}
+
+module.exports = { verifyWorkbench, verifyPlanningReopen, until };
