@@ -20,10 +20,9 @@ func (c *Codex) event(client *rpcSocket, message rpcMessage) {
 		Item       json.RawMessage `json:"item"`
 		Delta      string          `json:"delta"`
 		Turn       codexTurn       `json:"turn"`
+		TurnID     string          `json:"turnId"`
 		TokenUsage struct {
-			Total struct {
-				Tokens int64 `json:"totalTokens"`
-			} `json:"total"`
+			Total codexTokenTotals `json:"total"`
 		} `json:"tokenUsage"`
 		Status struct {
 			Type  string   `json:"type"`
@@ -45,7 +44,7 @@ func (c *Codex) event(client *rpcSocket, message rpcMessage) {
 		return
 	}
 	if message.Method == "thread/tokenUsage/updated" && len(message.ID) == 0 {
-		c.recordTokenUsage(event.ThreadID, event.TokenUsage.Total.Tokens)
+		c.recordTokenUsage(event.ThreadID, event.TurnID, event.TokenUsage.Total)
 		return
 	}
 	c.eventsMu.Lock()

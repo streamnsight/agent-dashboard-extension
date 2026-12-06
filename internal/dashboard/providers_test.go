@@ -368,7 +368,9 @@ func TestCodexDispatchWithTokenBudget(t *testing.T) {
 
 	t.Run("token budget interrupts the active turn once", func(t *testing.T) {
 		must(t, engine.Settings(ctx, Settings{MaxConcurrent: 2, TokenLimit: &limit}))
-		codex.recordTokenUsage("fixture-worker", 123)
+		codex.event(nil, rpcMessage{Method: "thread/tokenUsage/updated", Params: json.RawMessage(`{
+			"threadId":"fixture-worker","turnId":"fixture-turn","tokenUsage":{"total":{"totalTokens":123}}
+		}`)})
 		engine.dispatch(ctx)
 		engine.dispatch(ctx)
 		select {

@@ -76,6 +76,8 @@ type Run struct {
 	Deliverable    string   `json:"deliverable,omitempty"`
 	AcceptedAt     int64    `json:"acceptedAt,omitempty"`
 	TokensUsed     int64    `json:"tokensUsed,omitempty"`
+
+	Usage *RunUsage `json:"usage,omitempty"`
 }
 
 type Session struct {

@@ -87,10 +87,15 @@ func sameDirectory(path, other string) bool {
 	return err == nil && path == canonical
 }
 
-func (e *Engine) Details(ctx context.Context, key string) (SessionDetails, error) {
+func (e *Engine) Details(ctx context.Context, key string, refreshCost bool) (SessionDetails, error) {
 	state, err := e.store.Read(ctx)
 	if err != nil {
 		return SessionDetails{}, err
+	}
+	if refreshCost && state.Tasks[key] != nil {
+		if codex, ok := e.providers[CodexAgent].(*Codex); ok {
+			codex.refreshTaskCosts(ctx, state, key)
+		}
 	}
 	_, run, err := runForTask(state, key)
 	if err != nil {

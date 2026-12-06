@@ -410,7 +410,10 @@ class Dashboard {
       const session = run?.sessionId ? connection.state.sessions[`${run.agent}:${run.sessionId}`] : null;
       const codexSidebar = session?.agent === 'codex' && session.owned && await this.sessions.sharedCodex(await this.runner.health());
       if (open) await this.post(connection, { type: 'details', open: true, key, task, run, details: { session, codexSidebar } });
-      const details = run?.sessionId ? await this.runner.call('details', { taskKey: key }).catch(() => ({ session })) : {};
+      const refreshCost = open && Object.values(connection.state.runs).some(attempt =>
+        attempt.taskKey === key && attempt.agent === 'codex' && !attempt.imported && attempt.sessionId);
+      const details = run?.sessionId || refreshCost
+        ? await this.runner.call('details', { taskKey: key, refreshCost }).catch(() => ({ session })) : {};
       if (connection.detail === key && connection.fetchingDetail === request) await this.post(connection, { type: 'details', key, task, run, details: { ...details, codexSidebar } });
     } finally {
       if (connection.fetchingDetail === request) connection.fetchingDetail = false;

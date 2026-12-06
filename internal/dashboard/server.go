@@ -142,6 +142,7 @@ type apiRequest struct {
 	Settings              Settings `json:"settings"`
 	Reply                 Reply    `json:"reply"`
 	CodexApprovalReviewer string   `json:"codexApprovalReviewer"`
+	RefreshCost           bool     `json:"refreshCost"`
 }
 
 func (api *localAPI) ServeHTTP(w http.ResponseWriter, req *http.Request) {
@@ -208,7 +209,7 @@ func (api *localAPI) invoke(ctx context.Context, in apiRequest) (any, error) {
 	case "planningChoices":
 		return e.SessionsForPlanning(ctx, in.ProjectID)
 	case "details":
-		return e.Details(ctx, in.TaskKey)
+		return e.Details(ctx, in.TaskKey, in.RefreshCost)
 	case "reply":
 		return nil, e.Reply(ctx, in.TaskKey, in.Reply)
 	case "accept":
