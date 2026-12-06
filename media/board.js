@@ -176,6 +176,7 @@ function card(task, project) {
   const meta = node('div', 'card-meta');
   meta.append(node('span', 'task-id', task.spec.id));
   if (task.source === 'imported') meta.append(node('span', '', 'Discovered'));
+  if (run?.tokensUsed > 0) meta.append(node('span', '', `${run.tokensUsed.toLocaleString()} tokens`));
   result.append(meta, button(task.spec.title, () => send('session', { taskKey: task.key }), 'card-title'));
   const reason = state.blocked[task.key] || task.reason;
   if (reason) result.append(node('p', 'card-note', reason));
