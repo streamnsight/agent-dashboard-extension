@@ -29,7 +29,7 @@ If a managed Claude session reports a usage limit, its card shows the reason in 
 
 Click a card to open its existing session. Codex runs owned by the runner use Codex's terminal UI on the same App Server socket. Claude Code background jobs open through `claude attach`. Supported editor sessions can open in their original extension. A card shows available history, changed files, and test evidence. In **Review**, you can answer questions and choose the approval decisions Codex offers for a managed run. The card moves back to **In Progress** when Codex reports that it has resumed. For Claude Code worktree trust, use the **Open Claude Code to Trust Worktree** action, accept native workspace trust, and retry the task.
 
-**Accept & Mark Done** records an accepted deliverable or validates that the reviewed code is available on the integration branch. The reviewer integrates code through their normal Git workflow. Prerequisites release after acceptance.
+Edit the worker's draft in the **Handoff** field during final Review. **Accept & Mark Done** saves that text with the accepted deliverable or integration commit. The reviewer integrates code through their normal Git workflow. Prerequisites release after acceptance. Open the completed card's **Details** to see the accepted result and handoff. If a task definition changes, its **Previous accepted results** show the earlier handoffs and their source runs.
 
 When publishing a plan that includes work completed earlier, open its queued card and choose **Record Completed Work**. Enter the integration commit and how you verified the result. The board records Done without starting an agent session.
 

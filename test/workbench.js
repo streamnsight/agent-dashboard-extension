@@ -101,6 +101,12 @@ async function verifyWorkbench(runner, first, second, currentVersion) {
       await lane(frame, site.name).locator('.column.review article.card').getByRole('button', { name: 'Review', exact: true }).click();
     }
     await review.getByRole('heading', { name: 'Test evidence' }).waitFor();
+    const handoff = 'Kept the plain-text fixture.\nVerified verified.txt in the diff and confirmed the repository check passed.\nNo open caveats.';
+    if (currentVersion) {
+      const editor = review.getByRole('textbox', { name: 'Handoff', exact: true });
+      await until(async () => (await editor.inputValue()) === 'Added verified.txt. The repository check passed.', 'the handoff draft was missing');
+      await editor.fill(handoff);
+    }
     await review.getByRole('button', { name: 'Accept & Mark Done' }).click();
     await page.locator('.quick-input-widget').getByText('Record an integration commit', { exact: true }).click({ timeout: 10000 }).catch(async error => {
       console.log('Workbench review notice', await frame.locator('#notice').textContent());
@@ -120,6 +126,17 @@ async function verifyWorkbench(runner, first, second, currentVersion) {
     await siteLane.getByRole('button', { name: `Expand ${site.name}` }).click();
     await siteLane.locator('.column.done').getByRole('button', { name: 'Sample task' }).waitFor();
     await runner.call('settings', { settings: { maxConcurrent: 7, dispatchEnabled: false } });
+    if (currentVersion) {
+      await runner.call('stop');
+      await frame.getByRole('button', { name: 'Start Runner', exact: true }).click();
+      await siteLane.locator('.column.done').getByRole('button', { name: 'Details', exact: true }).click();
+      const completed = frame.getByRole('dialog', { name: 'Sample task' });
+      await completed.getByRole('heading', { name: 'Accepted handoff' }).waitFor();
+      assert.ok((await completed.locator('p.preserve').allTextContents()).includes(handoff));
+      await completed.getByText(`Integrated at ${commit}`, { exact: true }).waitFor();
+      await completed.getByText(`Source run ${run.id}`, { exact: false }).waitFor();
+      await completed.getByRole('button', { name: 'Close details' }).click();
+    }
 
     const outside = lane(frame, 'Unassigned').locator('article.card').filter({ hasText: 'Outside test session' });
     await outside.getByRole('button', { name: 'Details', exact: true }).click();

@@ -92,7 +92,7 @@ func (e *Engine) Details(ctx context.Context, key string) (SessionDetails, error
 	if err != nil {
 		return SessionDetails{}, err
 	}
-	_, run, err := runForTask(state, key)
+	task, run, err := runForTask(state, key)
 	if err != nil {
 		return SessionDetails{}, err
 	}
@@ -101,9 +101,37 @@ func (e *Engine) Details(ctx context.Context, key string) (SessionDetails, error
 		return SessionDetails{}, err
 	}
 	if provider := e.providers[run.Agent]; provider != nil {
-		return provider.Details(ctx, session)
+		details, err := provider.Details(ctx, session)
+		if task.Status == Review && task.ReviewKind == "final" {
+			details.HandoffDraft = handoffDraft(details.Activity)
+		}
+		return details, err
 	}
 	return SessionDetails{Session: session}, nil
+}
+
+func handoffDraft(activity []Activity) string {
+	for i := len(activity) - 1; i >= 0; i-- {
+		entry := activity[i]
+		if entry.Kind == "user" {
+			break
+		}
+		if entry.Kind != "assistant" {
+			continue
+		}
+		lines := strings.Split(strings.ReplaceAll(entry.Text, "\r\n", "\n"), "\n")
+		end := len(lines)
+		for j := end - 1; j >= 0; j-- {
+			line := strings.TrimSpace(lines[j])
+			if strings.EqualFold(line, "## Handoff") {
+				return strings.TrimSpace(strings.Join(lines[j+1:end], "\n"))
+			}
+			if strings.HasPrefix(line, "## ") || strings.HasPrefix(line, "# ") {
+				end = j
+			}
+		}
+	}
+	return ""
 }
 
 func (e *Engine) Reply(ctx context.Context, key string, reply Reply) error {

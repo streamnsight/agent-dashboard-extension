@@ -156,6 +156,18 @@ func recordObservation(state *State, session Session, projectID string) error {
 		if run.Imported && task.Source == "imported" && task.ProjectID == "" && projectID != "" {
 			task.ProjectID = projectID
 		}
+		if run.Imported && run.Phase == phaseDone && session.Status == SessionActive {
+			// An imported chat can resume outside the board after acceptance.
+			// Keep its accepted run intact even though the card returns to In Progress.
+			id, err := newID()
+			if err != nil {
+				return err
+			}
+			run = &Run{ID: id, TaskKey: task.Key, Spec: task.Spec, Revision: task.Revision, Agent: run.Agent,
+				SessionID: run.SessionID, Worktree: run.Worktree, Imported: true, Created: nowMillis()}
+			resetTask(task)
+			state.Runs[id], task.RunID = run, id
+		}
 		session.Managed = !run.Imported
 		session.Owned = !run.Imported && session.Agent == CodexAgent
 		if run.SessionID != session.ID {
@@ -177,6 +189,13 @@ func recordObservation(state *State, session Session, projectID string) error {
 		candidate := state.Tasks[projectTaskKey(projectID, session.TaskID)]
 		if candidate != nil && candidate.Status == TODO && candidate.RunID == "" && candidate.Published && len(prerequisites(*state, candidate)) == 0 {
 			task = candidate
+			for _, run := range state.Runs {
+				if run.TaskKey == task.Key && run.Agent == session.Agent && run.SessionID == session.ID {
+					// A prior attempt's session cannot claim the new definition automatically.
+					task = nil
+					break
+				}
+			}
 		}
 	}
 	if task == nil {
@@ -190,14 +209,14 @@ func recordObservation(state *State, session Session, projectID string) error {
 		return err
 	}
 	run := &Run{ID: id, TaskKey: task.Key, SessionID: session.ID, Worktree: session.CWD, Agent: session.Agent,
-		Spec: task.Spec, Imported: true, Created: nowMillis(), Updated: nowMillis()}
+		Spec: task.Spec, Revision: task.Revision, Imported: true, Created: nowMillis(), Updated: nowMillis()}
 	state.Runs[id], state.Sessions[key], task.RunID = run, &session, id
 	updateRunFromSession(state, task, run, session)
 	return nil
 }
 
 func updateRunFromSession(state *State, task *Task, run *Run, session Session) {
-	if run.Phase == phaseDone && (!run.Imported || session.Status != SessionActive) {
+	if run.Phase == phaseDone {
 		return
 	}
 	phase, status, kind, reason := run.Phase, task.Status, task.ReviewKind, task.Reason

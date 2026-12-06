@@ -390,14 +390,14 @@ class Dashboard {
     await vscode.commands.executeCommand('vscode.diff', before, after, `${file.path} · ${task.spec.id}`, { viewColumn: vscode.ViewColumn.One });
   }
 
-  async accept(task) {
+  async accept(task, { runId, runUpdated, handoff }) {
     const kind = await vscode.window.showQuickPick([
       { label: 'Record an integration commit', commit: true }, { label: 'Record an accepted deliverable', commit: false }
     ], { title: `Accept ${task.spec.id}` });
     if (!kind) return;
     const value = await vscode.window.showInputBox({ title: kind.commit ? 'Integration commit SHA' : 'Accepted deliverable', ignoreFocusOut: true });
     if (!value?.trim()) return;
-    await this.runner.call('accept', { taskKey: task.key, [kind.commit ? 'commit' : 'deliverable']: value });
+    await this.runner.call('accept', { taskKey: task.key, runId, runUpdated, handoff, [kind.commit ? 'commit' : 'deliverable']: value });
   }
 
   async recordCompleted(task) {
@@ -445,7 +445,7 @@ class Dashboard {
       case 'worktree': if (task && connection.state.runs[task.runId]?.worktree) await this.openFolder(connection.state.runs[task.runId].worktree); break;
       case 'changes': if (task) await this.showChanges(connection, task); break;
       case 'reply': if (task) await this.runner.call('reply', { taskKey: task.key, reply: msg.reply }); break;
-      case 'accept': if (task) await this.accept(task); break;
+      case 'accept': if (task) await this.accept(task, msg); break;
       case 'recordCompleted': if (task) await this.recordCompleted(task); break;
       case 'retry': if (task) await this.runner.call('retry', { taskKey: task.key }); break;
       case 'link': if (task) await this.link(task); break;

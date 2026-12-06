@@ -57,10 +57,11 @@ type Request struct {
 }
 
 type SessionDetails struct {
-	Session  Session    `json:"session"`
-	Activity []Activity `json:"activity"`
-	Requests []Request  `json:"requests"`
-	Tests    []string   `json:"tests"`
+	Session      Session    `json:"session"`
+	Activity     []Activity `json:"activity"`
+	Requests     []Request  `json:"requests"`
+	Tests        []string   `json:"tests"`
+	HandoffDraft string     `json:"handoffDraft,omitempty"`
 }
 
 type HoldError struct {
@@ -141,6 +142,7 @@ Acceptance criteria:
 Review instructions:
 - Work on the current task branch. Keep unrelated changes out of this task. Commit completed code changes to this branch.
 - Run the relevant tests and record their command and result in your final response under "Tests".
+- In your normal completion response, include a short "## Handoff" section summarizing decisions, changed files or deliverables, test results, and any open caveats.
 - If human input is needed and a native question or approval is unavailable, end your response with [[dashboard:needs-input]] and state the question.
 - Leave integration with %s to the reviewer.`, task.Spec.ID, task.Spec.Title, task.Spec.Description,
 		strings.Join(task.Spec.Acceptance, "\n- "), firstNonempty(project.IntegrationBranch, "the integration branch"))
