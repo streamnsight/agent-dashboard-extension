@@ -240,7 +240,7 @@ func (q codexQuota) holdReason(allowWorkspaceCredits bool) string {
 		if allowWorkspaceCredits {
 			return ""
 		}
-		return "Codex can use shared workspace credits. Runner Settings currently require included usage only."
+		return "New runs are on hold because they may use shared workspace credits. You're signed in with ChatGPT, and Runner Settings allow only usage included in your plan."
 	}
 	if (q.Allowed != nil && !*q.Allowed) ||
 		(q.Limit.Primary != nil && q.Limit.Primary.UsedPercent >= 100) || (q.Limit.Secondary != nil && q.Limit.Secondary.UsedPercent >= 100) {

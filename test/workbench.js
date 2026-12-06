@@ -50,6 +50,7 @@ async function verifyWorkbench(runner, first, second, currentVersion) {
       await vscode.commands.executeCommand('agentDashboard.openBoard');
     }
     let { page, frame } = await findBoard(browser);
+    if (currentVersion) await verifyDispatchWaiting(frame, await runner.call('board'), tool.id);
     let preview = await checkPlan(frame, site.name);
     await preview.getByText('Resolve these issues before publishing').waitFor();
     assert.ok(await preview.getByRole('button', { name: 'Publish Plan' }).isDisabled());
@@ -154,6 +155,45 @@ async function verifyWorkbench(runner, first, second, currentVersion) {
   } finally {
     await browser.close();
   }
+}
+
+async function verifyDispatchWaiting(frame, board, projectId) {
+  const reason = "New runs are on hold because they may use shared workspace credits. You're signed in with ChatGPT.";
+  const empty = { ...board, tasks: {}, blocked: {}, providers: { codex: { ready: false, reason } },
+    settings: { ...board.settings, dispatchEnabled: false } };
+  const readyKey = `${projectId}:TEST-01`;
+  const blockedKey = `${projectId}:TEST-02`;
+  const queued = { ...empty,
+    tasks: {
+      [readyKey]: { key: readyKey, projectId, status: 'todo', spec: { id: 'TEST-01', title: 'Ready task' } },
+      [blockedKey]: { key: blockedKey, projectId, status: 'todo', spec: { id: 'TEST-02', title: 'Blocked task', dependencies: ['TEST-01'] } }
+    },
+    blocked: { [readyKey]: 'Ready · dispatch paused', [blockedKey]: 'Waiting for TEST-01' }
+  };
+  const budgetReached = { ...empty, settings: { ...empty.settings, tokenLimit: 100 }, budgetTokensUsed: 100 };
+  const displays = await frame.evaluate(({ board, fixtures }) => {
+    const render = state => window.dispatchEvent(new MessageEvent('message', { data: { type: 'board', state } }));
+    try {
+      return fixtures.map(state => {
+        render(state);
+        const hold = document.querySelector('.providers p');
+        return {
+          dispatch: document.querySelector('.dispatch').innerText,
+          hold: hold?.checkVisibility() ? hold.innerText : '',
+          cardNotes: Array.from(document.querySelectorAll('.todo .card-note'), note => note.innerText)
+        };
+      });
+    } finally {
+      render(board);
+    }
+  }, { board, fixtures: [empty, queued, budgetReached] });
+  for (const display of displays) {
+    assert.match(display.dispatch, /New starts are paused.*Enable automatic dispatch.*off in Settings/);
+    assert.ok(display.hold.includes(reason), 'the Codex usage hold is visible without opening a disclosure');
+  }
+  assert.deepEqual(displays[0].cardNotes, []);
+  assert.deepEqual(displays[1].cardNotes, ['Ready · dispatch paused', 'Waiting for TEST-01']);
+  assert.match(displays[2].dispatch, /Token limit reached/);
 }
 
 async function verifyPlanningReopen(runner, first) {

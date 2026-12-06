@@ -47,8 +47,8 @@ textarea { min-height: 78px; resize: vertical; }
 .in_progress .indicator { background: var(--accent); }
 .review .indicator { background: var(--amber); }
 .providers { color: var(--muted); margin: -5px 0 17px; }
-.providers summary { cursor: pointer; color: var(--amber); }
-.providers p { padding: 3px 0 0 15px; overflow-wrap: anywhere; }
+.providers strong { color: var(--amber); }
+.providers p { padding-top: 3px; overflow-wrap: anywhere; }
 .lanes { display: grid; gap: 15px; }
 .lane { min-width: 0; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); }
 .lane-header { padding: 10px 11px; flex-wrap: wrap; }
