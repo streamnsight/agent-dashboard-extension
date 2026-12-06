@@ -115,6 +115,20 @@ func (s *Store) ConfigureProject(ctx context.Context, id, agent, branch string) 
 	})
 }
 
+func (s *Store) ConfigureCodexReviewer(ctx context.Context, id, reviewer string) error {
+	if reviewer != "" && reviewer != "auto_review" && reviewer != "user" {
+		return errors.New("choose Match Planning Chat, Auto-review, or Manual approval")
+	}
+	return s.Change(ctx, func(state *State) error {
+		project := state.Projects[id]
+		if project == nil {
+			return errors.New("project is unavailable")
+		}
+		project.CodexApprovalReviewer = reviewer
+		return nil
+	})
+}
+
 func (s *Store) Preview(ctx context.Context, projectID string) (PlanPreview, error) {
 	state, err := s.Read(ctx)
 	if err != nil {

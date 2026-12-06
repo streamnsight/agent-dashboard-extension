@@ -339,6 +339,19 @@ class Dashboard {
     await this.runner.call('projectSettings', { projectId: project.id, agent: agent.id, branch: branch.trim() });
   }
 
+  async projectCodexApprovals(project) {
+    const modes = [
+      { label: 'Match Planning Chat', reviewer: '', detail: 'Use the pinned Codex chat’s saved approval reviewer, or the project’s Codex default.' },
+      { label: 'Auto-review', reviewer: 'auto_review', detail: 'Let Codex review eligible tool requests.' },
+      { label: 'Manual approval', reviewer: 'user', detail: 'Send tool approval requests to Review.' }
+    ];
+    for (const mode of modes) {
+      if (mode.reviewer === project.codexApprovalReviewer) mode.description = 'Current';
+    }
+    const mode = await vscode.window.showQuickPick(modes, { title: `Codex approvals for ${project.name}` });
+    if (mode) await this.runner.call('projectCodexApprovals', { projectId: project.id, codexApprovalReviewer: mode.reviewer });
+  }
+
   async discoverySetup() {
     if (!(await this.requireRunner())) return;
     const config = await this.runner.call('discoveryConfig');
@@ -440,6 +453,7 @@ class Dashboard {
       case 'projectWindow': if (project) await this.openFolder(project.path); break;
       case 'planning': if (project) await this.planning(project, msg.choose === true); break;
       case 'projectSettings': if (project) await this.projectSettings(project); break;
+      case 'projectCodexApprovals': if (project) await this.projectCodexApprovals(project); break;
       case 'preview': if (project) await this.preview(connection, project.id); break;
       case 'publish':
         if (project && connection.preview === project.id) {

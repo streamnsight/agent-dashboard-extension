@@ -29,6 +29,8 @@ If a managed Claude session reports a usage limit, its card shows the reason in 
 
 Click a stopped Codex **Review** card to open the saved conversation in the current window's Codex sidebar. The **Review** panel shows available history, changed files, test evidence, and live questions or permission requests. Reply there or use **Open in Terminal** to continue a runner-owned session on its original App Server. The same terminal is reused in that window. Continuing from that session moves the same card back to **In Progress**. Claude Code background jobs open through `claude attach`. For Claude Code worktree trust, use **Open Claude Code to Trust Worktree**, accept native workspace trust, and retry the task.
 
+Managed Codex uses the approval settings from the pinned Planning Chat’s latest saved turn. When the chat has no saved settings, the runner reads Codex’s defaults for the project folder. Use **More → Codex Approvals** to choose the reviewer for a project. **Auto-review** lets Codex evaluate eligible requests, including sandboxed commands that need approval. Codex still routes questions and final task validation to Review. A saved change applies on the next runner-managed turn. [Codex Auto-review](https://learn.chatgpt.com/docs/sandboxing/auto-review)
+
 **Accept & Mark Done** records an accepted deliverable or validates that the reviewed code is available on the integration branch. The reviewer integrates code through their normal Git workflow. Prerequisites release after acceptance.
 
 When publishing a plan that includes work completed earlier, open its queued card and choose **Record Completed Work**. Enter the integration commit and how you verified the result. The board records Done without starting an agent session.

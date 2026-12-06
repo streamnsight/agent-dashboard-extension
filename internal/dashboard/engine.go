@@ -13,7 +13,7 @@ import (
 	"time"
 )
 
-const Version = "0.1.19"
+const Version = "0.1.20"
 
 const (
 	phasePreparing = "preparing"
@@ -269,7 +269,7 @@ func (e *Engine) launch(ctx context.Context, run Run) {
 		return
 	}
 	launch := Launch{RunID: run.ID, Token: run.Token, Title: run.Spec.ID + " " + run.Spec.Title,
-		Directory: run.Worktree, Prompt: workerPrompt(&Task{Spec: run.Spec}, project)}
+		Directory: run.Worktree, Prompt: workerPrompt(&Task{Spec: run.Spec}, project), project: &project}
 	startAuthorized := false
 	bind := func(session Session) error {
 		err := e.store.Change(ctx, func(state *State) error {
@@ -318,7 +318,7 @@ func (e *Engine) launch(ctx context.Context, run Run) {
 	if run.Agent == CodexAgent && run.SessionID != "" {
 		session := Session{Agent: run.Agent, ID: run.SessionID, CWD: run.Worktree, Title: launch.Title, Launcher: "codex-app-server", Owned: true, Managed: true, Status: SessionUnknown, Updated: nowMillis()}
 		if err = bind(session); err == nil {
-			err = provider.Reply(ctx, session, Reply{Text: launch.Prompt})
+			err = provider.Reply(ctx, session, Reply{Text: launch.Prompt, project: &project})
 		}
 		if err == nil {
 			session.Status, session.Updated = SessionActive, nowMillis()

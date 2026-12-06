@@ -26,6 +26,7 @@ type Launch struct {
 	Title     string
 	Directory string
 	Prompt    string
+	project   *Project
 }
 
 type Reply struct {
@@ -33,6 +34,7 @@ type Reply struct {
 	RequestID string              `json:"requestId"`
 	Decision  string              `json:"decision"`
 	Answers   map[string][]string `json:"answers"`
+	project   *Project
 }
 
 type Activity struct {

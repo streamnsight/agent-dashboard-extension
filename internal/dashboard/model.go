@@ -28,14 +28,15 @@ func (s Settings) codexWorkspaceCreditsAllowed() bool {
 }
 
 type Project struct {
-	ID                string `json:"id"`
-	Name              string `json:"name"`
-	Path              string `json:"path"`
-	DefaultAgent      string `json:"defaultAgent"`
-	IntegrationBranch string `json:"integrationBranch,omitempty"`
-	Revision          string `json:"revision,omitempty"`
-	PlanningAgent     string `json:"planningAgent,omitempty"`
-	PlanningSession   string `json:"planningSession,omitempty"`
+	ID                    string `json:"id"`
+	Name                  string `json:"name"`
+	Path                  string `json:"path"`
+	DefaultAgent          string `json:"defaultAgent"`
+	IntegrationBranch     string `json:"integrationBranch,omitempty"`
+	Revision              string `json:"revision,omitempty"`
+	PlanningAgent         string `json:"planningAgent,omitempty"`
+	PlanningSession       string `json:"planningSession,omitempty"`
+	CodexApprovalReviewer string `json:"codexApprovalReviewer"`
 }
 
 type Task struct {

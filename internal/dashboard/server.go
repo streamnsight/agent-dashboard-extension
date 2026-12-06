@@ -126,21 +126,22 @@ type localAPI struct {
 }
 
 type apiRequest struct {
-	Action      string   `json:"action"`
-	ProjectID   string   `json:"projectId"`
-	TaskKey     string   `json:"taskKey"`
-	TargetKey   string   `json:"targetKey"`
-	Path        string   `json:"path"`
-	Agent       string   `json:"agent"`
-	Title       string   `json:"title"`
-	SessionID   string   `json:"sessionId"`
-	Replace     bool     `json:"replace"`
-	Revision    string   `json:"revision"`
-	Branch      string   `json:"branch"`
-	Commit      string   `json:"commit"`
-	Deliverable string   `json:"deliverable"`
-	Settings    Settings `json:"settings"`
-	Reply       Reply    `json:"reply"`
+	Action                string   `json:"action"`
+	ProjectID             string   `json:"projectId"`
+	TaskKey               string   `json:"taskKey"`
+	TargetKey             string   `json:"targetKey"`
+	Path                  string   `json:"path"`
+	Agent                 string   `json:"agent"`
+	Title                 string   `json:"title"`
+	SessionID             string   `json:"sessionId"`
+	Replace               bool     `json:"replace"`
+	Revision              string   `json:"revision"`
+	Branch                string   `json:"branch"`
+	Commit                string   `json:"commit"`
+	Deliverable           string   `json:"deliverable"`
+	Settings              Settings `json:"settings"`
+	Reply                 Reply    `json:"reply"`
+	CodexApprovalReviewer string   `json:"codexApprovalReviewer"`
 }
 
 func (api *localAPI) ServeHTTP(w http.ResponseWriter, req *http.Request) {
@@ -184,6 +185,8 @@ func (api *localAPI) invoke(ctx context.Context, in apiRequest) (any, error) {
 		err := e.store.ConfigureProject(ctx, in.ProjectID, in.Agent, in.Branch)
 		e.Signal()
 		return nil, err
+	case "projectCodexApprovals":
+		return nil, e.store.ConfigureCodexReviewer(ctx, in.ProjectID, in.CodexApprovalReviewer)
 	case "resolveProject":
 		state, err := e.store.Read(ctx)
 		if err != nil {

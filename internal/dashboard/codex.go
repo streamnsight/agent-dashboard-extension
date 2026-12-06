@@ -259,6 +259,7 @@ func (q codexQuota) holdReason(allowWorkspaceCredits bool) string {
 
 type codexThread struct {
 	ID         string          `json:"id"`
+	Path       string          `json:"path"`
 	Name       string          `json:"name"`
 	Preview    string          `json:"preview"`
 	CWD        string          `json:"cwd"`
@@ -417,8 +418,10 @@ func (c *Codex) Start(ctx context.Context, launch Launch, bind func(Session) err
 	var started struct {
 		Thread codexThread `json:"thread"`
 	}
-	if err := client.call(ctx, "thread/start", map[string]any{"cwd": launch.Directory, "modelProvider": "openai",
-		"approvalPolicy": "on-request", "sandbox": "workspace-write", "ephemeral": false}, &started); err != nil {
+	approvals := c.projectApprovals(ctx, client, launch.project)
+	params := map[string]any{"cwd": launch.Directory, "modelProvider": "openai", "sandbox": "workspace-write", "ephemeral": false}
+	approvals.apply(params)
+	if err := client.call(ctx, "thread/start", params, &started); err != nil {
 		return err
 	}
 	if started.Thread.ID == "" {
@@ -436,7 +439,7 @@ func (c *Codex) Start(ctx context.Context, launch Launch, bind func(Session) err
 	if launch.Prompt == "" {
 		return nil
 	}
-	if err := c.startTurn(ctx, client, session, launch.Prompt); err != nil {
+	if err := c.startTurn(ctx, client, session, launch.Prompt, approvals); err != nil {
 		if quotaMessage(err.Error()) {
 			return &HoldError{Kind: "quota", Reason: "Codex subscription usage limit reached"}
 		}
@@ -446,13 +449,14 @@ func (c *Codex) Start(ctx context.Context, launch Launch, bind func(Session) err
 	return bind(session)
 }
 
-func (c *Codex) startTurn(ctx context.Context, client *rpcSocket, session Session, text string) error {
+func (c *Codex) startTurn(ctx context.Context, client *rpcSocket, session Session, text string, approvals codexApprovals) error {
 	if err := c.checkTurn(ctx, session.CWD); err != nil {
 		return err
 	}
 	params := map[string]any{"threadId": session.ID, "cwd": session.CWD, "input": []map[string]any{
 		{"type": "text", "text": text, "textElements": []any{}},
 	}}
+	approvals.apply(params)
 	return client.call(ctx, "turn/start", params, nil)
 }
 
@@ -599,10 +603,12 @@ func (c *Codex) Reply(ctx context.Context, session Session, reply Reply) error {
 	if err != nil {
 		return err
 	}
-	if err := client.call(ctx, "thread/resume", map[string]any{"threadId": session.ID, "modelProvider": "openai",
-		"cwd": session.CWD, "approvalPolicy": "on-request", "sandbox": "workspace-write"}, nil); err != nil {
+	approvals := c.projectApprovals(ctx, client, reply.project)
+	params := map[string]any{"threadId": session.ID, "modelProvider": "openai", "cwd": session.CWD, "sandbox": "workspace-write"}
+	approvals.apply(params)
+	if err := client.call(ctx, "thread/resume", params, nil); err != nil {
 		return err
 	}
 	c.recordSubscription(client, session.ID)
-	return c.startTurn(ctx, client, session, reply.Text)
+	return c.startTurn(ctx, client, session, reply.Text, approvals)
 }

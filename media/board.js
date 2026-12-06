@@ -149,6 +149,9 @@ function lane(project, tasks, collapsible) {
     const options = node('div', 'more-options');
     options.append(button('Pin Planning Chat', () => { more.removeAttribute('open'); send('planning', { projectId: project.id, choose: true }); }),
       button('Project Settings', () => { more.removeAttribute('open'); send('projectSettings', { projectId: project.id }); }));
+    if (Object.hasOwn(project, 'codexApprovalReviewer')) {
+      options.append(button('Codex Approvals', () => { more.removeAttribute('open'); send('projectCodexApprovals', { projectId: project.id }); }));
+    }
     more.append(options);
     actions.append(more);
     heading.append(actions);

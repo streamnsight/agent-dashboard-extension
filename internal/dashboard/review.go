@@ -75,7 +75,7 @@ func (e *Engine) Planning(ctx context.Context, projectID, agent, id string, repl
 		return session, save(session)
 	}
 	var session Session
-	err = e.providers[agent].Start(ctx, Launch{Title: project.Name + " planning", Directory: project.Path}, func(started Session) error {
+	err = e.providers[agent].Start(ctx, Launch{Title: project.Name + " planning", Directory: project.Path, project: project}, func(started Session) error {
 		session = started
 		return save(session)
 	})
@@ -111,7 +111,7 @@ func (e *Engine) Reply(ctx context.Context, key string, reply Reply) error {
 	if err != nil {
 		return err
 	}
-	_, run, err := runForTask(state, key)
+	task, run, err := runForTask(state, key)
 	if err != nil {
 		return err
 	}
@@ -124,6 +124,9 @@ func (e *Engine) Reply(ctx context.Context, key string, reply Reply) error {
 	session, err := sessionForRun(state, run)
 	if err != nil {
 		return err
+	}
+	if !run.Imported {
+		reply.project = state.Projects[task.ProjectID]
 	}
 	if err := e.providers[run.Agent].Reply(ctx, session, reply); err != nil {
 		return err
