@@ -245,7 +245,7 @@ func (q codexQuota) holdReason(allowWorkspaceCredits bool) string {
 		if allowWorkspaceCredits {
 			return ""
 		}
-		return "Save a Runner token limit in Settings to run Codex under your workspace billing."
+		return "You're signed in with ChatGPT. New runs may use shared workspace credits. Set a positive Runner token limit in Settings to start them."
 	}
 	if (q.Allowed != nil && !*q.Allowed) ||
 		(q.Limit.Primary != nil && q.Limit.Primary.UsedPercent >= 100) || (q.Limit.Secondary != nil && q.Limit.Secondary.UsedPercent >= 100) {

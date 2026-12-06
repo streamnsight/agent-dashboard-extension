@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -244,9 +245,6 @@ func TestCodexDispatchWithTokenBudget(t *testing.T) {
 	ctx := context.Background()
 	store, root := testStore(t)
 	project := registerTestProject(t, store, filepath.Join(root, "app"), CodexAgent)
-	write(t, filepath.Join(project.Path, "PLAN.md"), "## Tasks\n"+taskMarkdown("APP-01", "none", "codex")+
-		taskMarkdown("APP-02", "none", "codex")+taskMarkdown("APP-03", "APP-01", "codex"))
-	publishTestPlan(t, store, project)
 	socketDir, err := os.MkdirTemp("/tmp", "ade-billing-")
 	must(t, err)
 	t.Cleanup(func() { _ = os.RemoveAll(socketDir) })
@@ -311,14 +309,34 @@ func TestCodexDispatchWithTokenBudget(t *testing.T) {
 			_ = codex.client.conn.Close()
 		}
 	}()
+	runCycle(t, engine)
+	empty, err := engine.Board(ctx, project.ID)
+	must(t, err)
+	health := empty.Providers[CodexAgent]
+	if len(empty.Tasks) != 0 || empty.Settings.DispatchEnabled || health.Ready ||
+		!strings.Contains(health.Reason, "signed in with ChatGPT") || !strings.Contains(health.Reason, "shared workspace credits") ||
+		!strings.Contains(health.Reason, "Runner token limit") {
+		t.Fatalf("the paused empty board should explain the Codex hold: %+v", health)
+	}
+
+	write(t, filepath.Join(project.Path, "PLAN.md"), "## Tasks\n"+taskMarkdown("APP-01", "none", "codex")+
+		taskMarkdown("APP-02", "none", "codex")+taskMarkdown("APP-03", "APP-01", "codex"))
+	publishTestPlan(t, store, project)
 	first := projectTaskKey(project.ID, "APP-01")
 	second := projectTaskKey(project.ID, "APP-02")
 	dependent := projectTaskKey(project.ID, "APP-03")
+	paused, err := engine.Board(ctx, project.ID)
+	must(t, err)
+	if paused.Providers[CodexAgent] != health || paused.Blocked[first] != "Ready · dispatch paused" || paused.Blocked[dependent] != "Waiting for APP-01" {
+		t.Fatalf("the paused board should retain the hold and both card reasons: %+v", paused.Blocked)
+	}
 
 	must(t, engine.Settings(ctx, Settings{MaxConcurrent: 1, DispatchEnabled: true}))
 	runCycle(t, engine)
-	if state := readState(t, store); state.Providers[CodexAgent].Ready || len(state.Runs) != 0 || turns.Load() != 0 {
-		t.Fatal("the included-only policy started a worker on the Business credit fixture")
+	held, err := engine.Board(ctx, project.ID)
+	must(t, err)
+	if held.Blocked[first] != health.Reason || len(held.Runs) != 0 || turns.Load() != 0 {
+		t.Fatalf("the eligible card should explain the hold without starting a worker: %+v", held.Blocked)
 	}
 
 	limit := int64(100)

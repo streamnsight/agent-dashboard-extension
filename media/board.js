@@ -5,6 +5,7 @@ const root = document.getElementById('board');
 const drawer = document.getElementById('drawer');
 const notice = document.getElementById('notice');
 const columns = [['todo', 'TODO'], ['in_progress', 'In Progress'], ['review', 'Review'], ['done', 'Done']];
+const dispatchSetting = 'Enable automatic dispatch';
 const projectId = document.body.dataset.projectId;
 const saved = vscode.getState() || {};
 const collapsed = new Set(saved.collapsed || []);
@@ -74,8 +75,10 @@ function renderBoard() {
   const reached = limit > 0 && used >= limit;
   if (limit > 0) capacity.append(stat('Budget tokens used', `${used.toLocaleString()} / ${limit.toLocaleString()}`, reached ? 'waiting' : ''));
   const dispatch = node('div', `dispatch ${state.settings.dispatchEnabled && !reached ? 'enabled' : ''}`);
-  const dispatchStatus = state.settings.dispatchEnabled ? 'Automatic dispatch on' : 'Dispatch paused';
-  dispatch.append(node('span', 'indicator'), node('span', '', reached ? 'Token limit reached' : dispatchStatus));
+  const dispatchStatus = [];
+  if (!state.settings.dispatchEnabled) dispatchStatus.push(`New starts are paused. “${dispatchSetting}” is off in Settings.`);
+  if (reached) dispatchStatus.push('Token limit reached.');
+  dispatch.append(node('span', 'indicator'), node('span', '', dispatchStatus.join(' ') || 'Automatic dispatch on'));
   capacity.append(dispatch);
   const usage = drawer.querySelector('#recorded-budget-tokens');
   if (usage && used !== undefined) usage.textContent = `${used.toLocaleString()} tokens used since the last reset.`;
@@ -84,11 +87,11 @@ function renderBoard() {
   root.replaceChildren(header, capacity);
   const providerProblems = Object.entries(state.providers || {}).filter(([, result]) => !result.ready && result.reason);
   if (providerProblems.length) {
-    const provider = node('details', 'providers');
-    provider.append(node('summary', '', `${providerProblems.length} ${providerProblems.length === 1 ? 'agent needs' : 'agents need'} attention`));
+    const provider = node('section', 'providers');
+    provider.setAttribute('aria-label', 'Agent status');
     for (const [agent, result] of providerProblems) {
       const row = node('p');
-      row.append(node('strong', '', agentName(agent) + ' '), document.createTextNode(result.reason));
+      row.append(node('strong', '', `${agentName(agent)} · `), document.createTextNode(result.reason));
       provider.append(row);
     }
     root.append(provider);
@@ -233,7 +236,7 @@ function renderSettings() {
   label.append(number);
   const check = node('label', 'check');
   const enabled = node('input'); enabled.type = 'checkbox'; enabled.checked = state.settings.dispatchEnabled;
-  check.append(enabled, document.createTextNode('Enable automatic dispatch'));
+  check.append(enabled, document.createTextNode(dispatchSetting));
   const save = node('button', 'primary', 'Save Settings');
   form.append(label, node('p', 'subtle', 'The limit applies across all project windows.'), check);
   const supportsBudget = Object.hasOwn(state.settings, 'tokenLimit');
