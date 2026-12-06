@@ -40,6 +40,55 @@ func TestPlanValidation(t *testing.T) {
 	}
 }
 
+func TestBundledPlanningExample(t *testing.T) {
+	guide, err := os.ReadFile("../../templates/AGENTS.md")
+	must(t, err)
+	_, example, found := strings.Cut(string(guide), "```markdown\n")
+	markdown, _, closed := strings.Cut(example, "\n```")
+	if !found || !closed {
+		t.Fatal("the planning guide needs a fenced example")
+	}
+	draft := ParsePlan([]byte(markdown))
+	if len(draft.Issues) != 0 || len(draft.Tasks) != 2 {
+		t.Fatalf("the example should describe two valid tasks: %+v", draft)
+	}
+	first, second := draft.Tasks[0], draft.Tasks[1]
+	if len(first.Dependencies) != 0 || len(second.Dependencies) != 1 || second.Dependencies[0] != first.ID {
+		t.Fatalf("the example should show a prerequisite: %+v", draft.Tasks)
+	}
+}
+
+func TestRegisterUsesSelectedFolderInsideRepository(t *testing.T) {
+	ctx := context.Background()
+	store, root := testStore(t)
+	repo := registerTestProject(t, store, filepath.Join(root, "repository"), CodexAgent)
+	folder := filepath.Join(repo.Path, "project with spaces")
+	must(t, os.Mkdir(folder, 0o700))
+	want := "## Tasks\n" + taskMarkdown("LOCAL-01", "none", "claude")
+	write(t, filepath.Join(folder, "PLAN.md"), want)
+	project, err := store.Register(ctx, folder, ClaudeAgent)
+	must(t, err)
+	if project.Path != folder || project.ID == repo.ID || project.IntegrationBranch != "main" {
+		t.Fatalf("the selected folder should register within its repository: %+v", project)
+	}
+	preview, err := store.Preview(ctx, project.ID)
+	must(t, err)
+	if preview.Revision != revisionOf([]byte(want)) || len(preview.Changes) != 1 || preview.Changes[0].ID != "LOCAL-01" {
+		t.Fatalf("the preview should use the selected folder's existing PLAN.md: %+v", preview)
+	}
+	parent, err := store.Preview(ctx, repo.ID)
+	must(t, err)
+	state := readState(t, store)
+	resolved := resolveProject(ctx, state, folder)
+	if len(parent.Changes) != 0 || resolved == nil || resolved.ID != project.ID {
+		t.Fatal("the parent project and selected folder should keep separate plans")
+	}
+	delete(state.Projects, repo.ID)
+	if resolveProject(ctx, state, repo.Path) != nil {
+		t.Fatal("the selected folder should not claim the entire repository")
+	}
+}
+
 func TestPublishRequiresExactValidRevision(t *testing.T) {
 	ctx := context.Background()
 	store, root := testStore(t)
@@ -300,7 +349,7 @@ func TestPinnedPlanningAndQuotaHold(t *testing.T) {
 	write(t, filepath.Join(project.Path, "PLAN.md"), "## Tasks\n"+taskMarkdown("APP-01", "none", "claude"))
 	publishTestPlan(t, store, project)
 	engine, _, claude := simulatedEngine(store)
-	session, err := engine.Planning(ctx, project.ID, ClaudeAgent, "", false)
+	session, err := engine.Planning(ctx, project.ID, ClaudeAgent, "", "", false)
 	must(t, err)
 	claude.add(Session{ID: session.ID, Agent: ClaudeAgent, Title: "Planning session", Status: SessionActive, CWD: project.Path})
 	claude.hold = "Subscription usage limit reached"
@@ -388,7 +437,7 @@ func TestClosedClaudePlanningChatFreesDispatchSlot(t *testing.T) {
 	write(t, filepath.Join(project.Path, "PLAN.md"), "## Tasks\n"+taskMarkdown("APP-01", "none", "claude"))
 	publishTestPlan(t, store, project)
 	engine, _, claude := simulatedEngine(store)
-	planning, err := engine.Planning(ctx, project.ID, ClaudeAgent, "", false)
+	planning, err := engine.Planning(ctx, project.ID, ClaudeAgent, "", "", false)
 	must(t, err)
 	planning.Status, planning.Launcher = SessionActive, "claude-interactive"
 	claude.add(planning)

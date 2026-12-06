@@ -64,6 +64,7 @@ async function main() {
         'agentDashboard.codexExecutable': path.join(root, 'no-codex'),
         'agentDashboard.claudeExecutable': claude,
         'workbench.startupEditor': 'none', 'telemetry.telemetryLevel': 'off', 'window.restoreWindows': 'none',
+        'files.simpleDialog.enable': true,
         'git.openRepositoryInParentFolders': 'never'
       }));
       let updatedVersion = '';
@@ -100,6 +101,9 @@ async function main() {
     await fs.writeFile(claudeState, JSON.stringify([{
       id: 'outside', sessionId: 'outside-fixture', name: 'Outside test session', cwd: unassigned,
       kind: 'background', state: 'working', startedAt: Date.now()
+    }, {
+      sessionId: '36a3e04c-795e-4b7f-908b-0a8c7a864e42', name: 'Existing planning chat', cwd: first,
+      kind: 'interactive', status: 'idle', startedAt: Date.now()
     }]));
     for (const directory of [first, second]) {
       await fs.mkdir(directory, { recursive: true });

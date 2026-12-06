@@ -46,7 +46,9 @@ if (args[0] === '--version') {
   if (sessions.some(session => session.sessionId === sessionId)) throw new Error('A saved planning session was started again.');
   sessions.push({ sessionId, cwd, name: 'Test planning chat', kind: 'interactive', status: 'idle', startedAt: Date.now() });
   saveInventory(sessions);
-  fs.writeFileSync(stateFile + '.planning-started', JSON.stringify({ sessionId, cwd }));
+  const append = args.indexOf('--append-system-prompt');
+  const instructions = append < 0 ? undefined : args[append + 1];
+  fs.writeFileSync(stateFile + '.planning-started', JSON.stringify({ sessionId, cwd, instructions }));
 } else if (args[0] === '--resume') {
   if (!inventory().some(session => session.sessionId === args[1])) throw new Error('The planning chat ID is missing.');
   fs.writeFileSync(stateFile + '.planning-resumed', JSON.stringify({ sessionId: args[1], cwd: fs.realpathSync(process.cwd()) }));

@@ -8,7 +8,7 @@ import (
 	"strings"
 )
 
-func (e *Engine) Planning(ctx context.Context, projectID, agent, id string, replace bool) (Session, error) {
+func (e *Engine) Planning(ctx context.Context, projectID, agent, id, instructions string, replace bool) (Session, error) {
 	e.planningMu.Lock()
 	defer e.planningMu.Unlock()
 	state, err := e.store.Read(ctx)
@@ -75,7 +75,7 @@ func (e *Engine) Planning(ctx context.Context, projectID, agent, id string, repl
 		return session, save(session)
 	}
 	var session Session
-	err = e.providers[agent].Start(ctx, Launch{Title: project.Name + " planning", Directory: project.Path}, func(started Session) error {
+	err = e.providers[agent].Start(ctx, Launch{Title: project.Name + " planning", Directory: project.Path, Instructions: instructions}, func(started Session) error {
 		session = started
 		return save(session)
 	})

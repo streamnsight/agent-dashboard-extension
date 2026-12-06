@@ -148,6 +148,7 @@ function lane(project, tasks, collapsible) {
     more.append(node('summary', '', 'More'));
     const options = node('div', 'more-options');
     options.append(button('Pin Planning Chat', () => { more.removeAttribute('open'); send('planning', { projectId: project.id, choose: true }); }),
+      button('Planning Instructions', () => { more.removeAttribute('open'); send('planningInstructions', { projectId: project.id }); }),
       button('Project Settings', () => { more.removeAttribute('open'); send('projectSettings', { projectId: project.id }); }));
     more.append(options);
     actions.append(more);

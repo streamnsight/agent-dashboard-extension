@@ -8,6 +8,7 @@ const { Runner } = require('./runner');
 const { Sessions } = require('./sessions');
 
 const panelType = 'agentDashboard.board';
+const planningGuideScheme = 'agent-dashboard-planning';
 const agents = [{ label: 'Codex', id: 'codex' }, { label: 'Claude Code', id: 'claude' }];
 
 function activate(context) {
@@ -23,7 +24,7 @@ function activate(context) {
     publishPlan: () => controller.checkPlan(),
     globalPlan: () => controller.openFile(path.join(controller.runner.dataDir, 'GLOBAL_PLAN.md')),
     discoverySetup: () => controller.discoverySetup(),
-    planningInstructions: () => controller.openFile(path.join(context.extensionPath, 'templates', 'AGENTS.md'))
+    planningInstructions: () => controller.showPlanningInstructions()
   };
   for (const [name, action] of Object.entries(commands)) {
     context.subscriptions.push(vscode.commands.registerCommand(`agentDashboard.${name}`, () => controller.guard(action)));
@@ -47,6 +48,9 @@ function activate(context) {
       const options = JSON.parse(uri.query);
       return options.empty ? '' : controller.runner.call('originalFile', { taskKey: options.taskKey, path: options.path });
     }
+  }));
+  context.subscriptions.push(vscode.workspace.registerTextDocumentContentProvider(planningGuideScheme, {
+    provideTextDocumentContent: uri => controller.planningInstructions(uri.query)
   }));
   context.subscriptions.push(vscode.workspace.onDidSaveTextDocument(document => controller.planSaved(document)));
   context.subscriptions.push(vscode.workspace.onDidChangeWorkspaceFolders(() => controller.guard(() => controller.resumeNewProject())));
@@ -257,14 +261,13 @@ class Dashboard {
   }
 
   async openNewProjectPlan(project, agent, runtime) {
-    await this.openFile(path.join(project.path, 'PLAN.md'));
-    const session = await this.runner.call('planning', { projectId: project.id, agent });
-    await this.sessions.open(session, runtime);
+    await this.openFile(path.join(project.path, 'PLAN.md'), { preview: false });
+    await this.openPlanning(project, runtime, { agent });
   }
 
-  async openFile(filename) {
+  async openFile(filename, options) {
     const document = await vscode.workspace.openTextDocument(vscode.Uri.file(filename));
-    return vscode.window.showTextDocument(document, { viewColumn: vscode.ViewColumn.One });
+    return vscode.window.showTextDocument(document, { viewColumn: vscode.ViewColumn.One, ...options });
   }
 
   async openFolder(filename) {
@@ -309,7 +312,7 @@ class Dashboard {
   async planning(project, choose) {
     const runtime = await this.runner.health();
     if (!runtime) throw new Error('Start the runner to open the planning chat.');
-    let selection = { projectId: project.id };
+    let selection;
     if (choose) {
       const options = await this.runner.call('planningChoices', { projectId: project.id });
       const items = [{ label: 'Start a new planning chat', newChat: true }, ...(options || []).map(session => ({
@@ -320,15 +323,32 @@ class Dashboard {
       if (item.newChat) {
         const agent = await vscode.window.showQuickPick(agents, { title: 'Planning agent' });
         if (!agent) return;
-        selection = { ...selection, agent: agent.id, replace: true };
+        selection = { agent: agent.id, replace: true };
       } else {
-        selection = { ...selection, agent: item.session.agent, sessionId: item.session.id };
+        selection = { agent: item.session.agent, sessionId: item.session.id };
       }
     }
-    const session = await this.runner.call('planning', selection);
-    if (!(await this.sessions.open(session, runtime))) {
+    await this.openPlanning(project, runtime, selection);
+  }
+
+  async openPlanning(project, runtime, selection = {}) {
+    const instructions = await this.planningInstructions(project.path);
+    const session = await this.runner.call('planning', { projectId: project.id, ...selection, instructions });
+    if (session.id !== project.planningSession || selection.sessionId) await this.showPlanningInstructions(project);
+    if (!(await this.sessions.open(session, runtime, { planningInstructions: instructions }))) {
       void vscode.window.showInformationMessage(`Open the saved ${session.agent} planning conversation ${session.title || session.id} in its native session picker.`);
     }
+  }
+
+  async planningInstructions(directory) {
+    const guide = await fs.readFile(path.join(this.context.extensionPath, 'templates', 'AGENTS.md'), 'utf8');
+    return directory ? `Use ${JSON.stringify(path.join(directory, 'PLAN.md'))} as the project plan.\n\n${guide}` : guide;
+  }
+
+  async showPlanningInstructions(project) {
+    const uri = vscode.Uri.from({ scheme: planningGuideScheme, path: '/Planning Instructions.md', query: project?.path || '' });
+    const document = await vscode.workspace.openTextDocument(uri);
+    return vscode.window.showTextDocument(document, { viewColumn: vscode.ViewColumn.One });
   }
 
   async projectSettings(project) {
@@ -431,6 +451,7 @@ class Dashboard {
       case 'plan': if (project) await this.openFile(path.join(project.path, 'PLAN.md')); break;
       case 'projectWindow': if (project) await this.openFolder(project.path); break;
       case 'planning': if (project) await this.planning(project, msg.choose === true); break;
+      case 'planningInstructions': if (project) await this.showPlanningInstructions(project); break;
       case 'projectSettings': if (project) await this.projectSettings(project); break;
       case 'preview': if (project) await this.preview(connection, project.id); break;
       case 'publish':

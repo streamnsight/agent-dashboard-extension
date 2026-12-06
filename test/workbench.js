@@ -36,28 +36,41 @@ async function verifyBoardLaunchers(page, document) {
 }
 
 async function verifyWorkbench(runner, first, second, currentVersion) {
-  const site = await runner.call('register', { path: first, agent: 'claude' });
-  const tool = await runner.call('register', { path: second, agent: 'codex' });
   const firstPlan = path.join(first, 'PLAN.md');
-  await fs.writeFile(firstPlan, draft.replace('Draft text.', '- Depends on: TEST-99\n\nDraft text.'));
-  await fs.writeFile(path.join(second, 'PLAN.md'), draft);
+  const invalidDraft = draft.replace('Draft text.', '- Depends on: TEST-99\n\nDraft text.');
+  const projectInstructions = 'Keep the instructions for this project.\n';
+  await fs.writeFile(firstPlan, invalidDraft);
+  for (const filename of ['AGENTS.md', 'CLAUDE.md']) await fs.writeFile(path.join(first, filename), projectInstructions);
   const browser = await connectWorkbench();
   try {
+    let site, guide;
     if (currentVersion) {
       const { page } = await findBoard(browser);
       await verifyBoardLaunchers(page, await vscode.workspace.openTextDocument(firstPlan));
+      const { frame } = await findBoard(browser);
+      ({ site, guide } = await verifyNewProjectPlanning(runner, page, frame, first));
+      assert.equal(await fs.readFile(firstPlan, 'utf8'), invalidDraft);
+      for (const filename of ['AGENTS.md', 'CLAUDE.md']) {
+        assert.equal(await fs.readFile(path.join(first, filename), 'utf8'), projectInstructions);
+      }
     } else {
-      await vscode.commands.executeCommand('agentDashboard.openBoard');
+      site = await runner.call('register', { path: first, agent: 'claude' });
     }
+    const tool = await runner.call('register', { path: second, agent: 'codex' });
+    await fs.writeFile(path.join(second, 'PLAN.md'), draft.replaceAll('TEST-01', 'TOOL-01'));
+    await vscode.commands.executeCommand('agentDashboard.openBoard');
     let { page, frame } = await findBoard(browser);
     let preview = await checkPlan(frame, site.name);
-    await preview.getByText('Resolve these issues before publishing').waitFor();
+    await preview.getByText(/TEST-01 · Prerequisite TEST-99 is missing from this plan\./).waitFor();
     assert.ok(await preview.getByRole('button', { name: 'Publish Plan' }).isDisabled());
     await preview.getByRole('button', { name: 'Close details' }).click();
 
     await fs.writeFile(firstPlan, draft);
     preview = await checkPlan(frame, site.name);
     await preview.getByText('TEST-01 Sample task', { exact: true }).waitFor();
+    assert.equal(await preview.getByText('TOOL-01 Sample task', { exact: true }).count(), 0);
+    assert.equal((await runner.call('board')).projects[site.id].revision || '', '');
+    assert.ok(!(await runner.call('board')).tasks[`${site.id}:TEST-01`]);
     await fs.writeFile(firstPlan, draft.replace('Draft text.', 'Saved after opening the preview.'));
     await preview.getByRole('button', { name: 'Publish Plan' }).click();
     await frame.locator('#notice').filter({ hasText: 'the saved plan changed since preview' }).waitFor();
@@ -143,17 +156,69 @@ async function verifyWorkbench(runner, first, second, currentVersion) {
       assert.equal(await history.isVisible(), false, 'a late details refresh leaves the dismissed drawer closed');
     }
     await capture(page, 'global-done.png');
-    await verifyPlanningButton(frame, runner, site, first, 'started');
+    if (!currentVersion) await verifyPlanningButton(frame, runner, site, first, 'started');
     await outside.getByRole('button', { name: 'Outside test session', exact: true }).click();
     const receipt = process.env.AGENT_DASHBOARD_TEST_CLAUDE_STATE + '.attached';
     await until(() => fs.access(receipt).then(() => true, () => false), 'the imported card did not launch Claude attach');
     const attached = JSON.parse(await fs.readFile(receipt, 'utf8'));
     assert.equal(attached.id, 'outside');
     assert.equal(attached.cwd, await fs.realpath(path.join(path.dirname(receipt), 'unassigned')));
+    if (currentVersion) await verifyPinExisting(runner, browser, site, guide);
     console.log('Workbench actions passed through the VS Code webview');
   } finally {
     await browser.close();
   }
+}
+
+async function verifyNewProjectPlanning(runner, page, frame, folder) {
+  await frame.getByRole('button', { name: 'New Project Plan' }).click();
+  const picker = page.locator('.quick-input-widget');
+  await picker.getByText('Use an existing folder', { exact: true }).click();
+  const input = picker.locator('input:visible');
+  await input.fill(folder + path.sep);
+  await input.press('Enter');
+  await picker.getByText('Claude Code', { exact: true }).click();
+  await picker.getByText('Show on Board', { exact: true }).click();
+
+  const planning = await planningReceipt('started');
+  const site = await runner.call('resolveProject', { path: folder });
+  assert.equal(planning.sessionId, site.planningSession);
+  assert.equal(planning.cwd, await fs.realpath(folder));
+  assert.ok(vscode.window.tabGroups.all.some(group => group.tabs.some(tab => tab.input?.uri?.fsPath === path.join(site.path, 'PLAN.md'))));
+  const guide = await visiblePlanningGuide();
+  assert.equal(guide, planning.instructions);
+  assert.ok(guide.includes(path.join(site.path, 'PLAN.md')));
+  for (const text of ['## Tasks', 'Depends on: TASK-01', '#### Acceptance criteria', 'Check Plan', 'Publish Plan']) {
+    assert.ok(guide.includes(text), `the planning guide includes ${text}`);
+  }
+  return { site, guide };
+}
+
+async function verifyPinExisting(runner, browser, site, guide) {
+  const { page, frame } = await findBoard(browser);
+  const project = lane(frame, site.name);
+  await project.getByText('More', { exact: true }).click();
+  await project.getByRole('button', { name: 'Pin Planning Chat', exact: true }).click();
+  const picker = page.locator('.quick-input-widget');
+  await picker.getByText('Existing planning chat', { exact: true }).click();
+  const resumed = await planningReceipt('resumed');
+  const latest = (await runner.call('board')).projects[site.id];
+  assert.equal(resumed.sessionId, latest.planningSession);
+  assert.notEqual(resumed.sessionId, site.planningSession);
+  assert.equal(resumed.cwd, site.path);
+  assert.equal(await visiblePlanningGuide(), guide);
+
+  await vscode.commands.executeCommand('agentDashboard.openBoard');
+  const reopened = lane((await findBoard(browser)).frame, site.name);
+  await reopened.getByText('More', { exact: true }).click();
+  await reopened.getByRole('button', { name: 'Planning Instructions', exact: true }).click();
+  assert.equal(await visiblePlanningGuide(), guide);
+}
+
+async function visiblePlanningGuide() {
+  const find = () => vscode.window.visibleTextEditors.find(editor => editor.document.uri.scheme === 'agent-dashboard-planning');
+  await until(find, 'the planning instructions did not open beside the chat');
+  return find().document.getText();
 }
 
 async function verifyPlanningReopen(runner, first) {
@@ -174,11 +239,20 @@ function connectWorkbench() {
   return chromium.connectOverCDP(`http://127.0.0.1:${port}`, { timeout: 15000 });
 }
 
-async function verifyPlanningButton(frame, runner, project, folder, action) {
-  await lane(frame, project.name).getByRole('button', { name: 'Planning Chat', exact: true }).click();
-  const receipt = `${process.env.AGENT_DASHBOARD_TEST_CLAUDE_STATE}.planning-${action}`;
+function planningReceiptFile(action) {
+  return `${process.env.AGENT_DASHBOARD_TEST_CLAUDE_STATE}.planning-${action}`;
+}
+
+async function planningReceipt(action) {
+  const receipt = planningReceiptFile(action);
   await until(() => fs.access(receipt).then(() => true, () => false), `the planning chat was not ${action}`);
-  const planning = JSON.parse(await fs.readFile(receipt, 'utf8'));
+  return JSON.parse(await fs.readFile(receipt, 'utf8'));
+}
+
+async function verifyPlanningButton(frame, runner, project, folder, action) {
+  await fs.rm(planningReceiptFile(action), { force: true });
+  await lane(frame, project.name).getByRole('button', { name: 'Planning Chat', exact: true }).click();
+  const planning = await planningReceipt(action);
   const { projects } = await runner.call('board');
   assert.equal(planning.sessionId, projects[project.id].planningSession);
   assert.equal(planning.cwd, await fs.realpath(folder));

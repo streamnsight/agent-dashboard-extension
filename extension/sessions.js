@@ -58,7 +58,9 @@ class Sessions {
     }
     if (session.agent === 'claude') {
       if (session.launcher === 'claude-new') {
-        return this.terminal(session, runtime.claude, ['--session-id', session.id, '--permission-mode', 'manual']);
+        const args = ['--session-id', session.id, '--permission-mode', 'manual'];
+        if (options.planningInstructions) args.push('--append-system-prompt', options.planningInstructions);
+        return this.terminal(session, runtime.claude, args);
       }
       if (session.launcher === 'claude-background' && (session.managed || ['active', 'waiting'].includes(session.status))) {
         const jobId = session.token || session.id;

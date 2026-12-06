@@ -157,6 +157,81 @@ func TestCodexWebSocketKeepsRequestOnOwningConnection(t *testing.T) {
 	waitFor(t, turns, "exact-thread")
 }
 
+func TestCodexPlanningSeedsPinnedThreadWithoutATurn(t *testing.T) {
+	ctx := context.Background()
+	store, root := testStore(t)
+	project, err := store.Register(ctx, root, CodexAgent)
+	must(t, err)
+	socketDir, err := os.MkdirTemp("/tmp", "ade-planning-")
+	must(t, err)
+	t.Cleanup(func() { _ = os.RemoveAll(socketDir) })
+	socket := filepath.Join(socketDir, "codex.sock")
+	listener, err := net.Listen("unix", socket)
+	must(t, err)
+	defer listener.Close()
+	requests := make(chan rpcMessage, 8)
+	upgrader := websocket.Upgrader{}
+	server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		client, err := upgrader.Upgrade(w, req, nil)
+		if err != nil {
+			return
+		}
+		defer client.Close()
+		for {
+			var message rpcMessage
+			if client.ReadJSON(&message) != nil {
+				return
+			}
+			if len(message.ID) == 0 {
+				continue
+			}
+			result := json.RawMessage(`{}`)
+			if message.Method != "initialize" {
+				requests <- message
+			}
+			if message.Method == "thread/start" {
+				result = json.RawMessage(`{"thread":{"id":"project-planning"}}`)
+			}
+			if client.WriteJSON(map[string]any{"id": message.ID, "result": result}) != nil {
+				return
+			}
+		}
+	})}
+	go func() { _ = server.Serve(listener) }()
+	defer server.Close()
+	provider := &Codex{socket: socket, version: "fixture", events: map[string]*codexEvents{}}
+	defer func() {
+		if provider.client != nil {
+			_ = provider.client.conn.Close()
+		}
+	}()
+	api := localAPI{engine: &Engine{store: store, providers: map[string]Provider{CodexAgent: provider}}}
+	request := apiRequest{Action: "planning", ProjectID: project.ID, Instructions: "Draft tasks in PLAN.md.\nWait for the user's brief."}
+	opened, err := api.invoke(ctx, request)
+	must(t, err)
+	session := opened.(Session)
+	if session.ID != "project-planning" || session.CWD != root || !session.Owned || session.Managed {
+		t.Fatalf("unexpected planning session: %+v", session)
+	}
+	if len(requests) != 3 {
+		t.Fatalf("want start, instructions, and name with no model turn, got %d requests", len(requests))
+	}
+	start, inject, name := <-requests, <-requests, <-requests
+	want := map[string]any{"threadId": session.ID, "items": []map[string]any{{
+		"type": "message", "role": "developer", "content": []map[string]string{{"type": "input_text", "text": request.Instructions}},
+	}}}
+	wantJSON, err := json.Marshal(want)
+	must(t, err)
+	if start.Method != "thread/start" || inject.Method != "thread/inject_items" || string(inject.Params) != string(wantJSON) || name.Method != "thread/name/set" {
+		t.Fatalf("wrong planning context or request order: %s, %s %s, %s", start.Method, inject.Method, inject.Params, name.Method)
+	}
+	reopened, err := api.invoke(ctx, request)
+	must(t, err)
+	if reopened.(Session).ID != session.ID || len(requests) != 0 {
+		t.Fatal("reopening should reuse the pinned session and its instructions")
+	}
+}
+
 func TestCodexApprovalShowsOnlySupportedOfferedDecisions(t *testing.T) {
 	message := rpcMessage{ID: json.RawMessage("7"), Method: "item/commandExecution/requestApproval", Params: json.RawMessage(`{
 		"command":"printf fixture",
