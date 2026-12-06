@@ -74,6 +74,7 @@ type Run struct {
 	Imported       bool     `json:"imported,omitempty"`
 	Integration    string   `json:"integration,omitempty"`
 	Deliverable    string   `json:"deliverable,omitempty"`
+	Handoff        string   `json:"handoff,omitempty"`
 	AcceptedAt     int64    `json:"acceptedAt,omitempty"`
 	TokensUsed     int64    `json:"tokensUsed,omitempty"`
 

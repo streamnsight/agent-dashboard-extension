@@ -480,7 +480,15 @@ func (e *Engine) Board(ctx context.Context, projectID string) (Board, error) {
 	return board, nil
 }
 
-func (e *Engine) accept(ctx context.Context, key, commit, deliverable string) error {
+type acceptance struct {
+	RunID       string `json:"runId"`
+	RunUpdated  *int64 `json:"runUpdated"`
+	Commit      string `json:"commit"`
+	Deliverable string `json:"deliverable"`
+	Handoff     string `json:"handoff"`
+}
+
+func (e *Engine) accept(ctx context.Context, key string, review acceptance) error {
 	state, err := e.store.Read(ctx)
 	if err != nil {
 		return err
@@ -490,29 +498,46 @@ func (e *Engine) accept(ctx context.Context, key, commit, deliverable string) er
 		return errors.New("the task must be ready for final review")
 	}
 	run := state.Runs[task.RunID]
-	accepted, err := verifyIntegration(ctx, state.Projects[task.ProjectID], run, strings.TrimSpace(commit), deliverable)
+	if (review.RunID != "" && review.RunID != task.RunID) ||
+		(review.RunUpdated != nil && (run == nil || *review.RunUpdated != run.Updated)) {
+		return errors.New("the run changed while you were reviewing it; review the current run")
+	}
+	if run == nil && review.Handoff != "" {
+		return errors.New("there is no recorded run for this handoff")
+	}
+	project := state.Projects[task.ProjectID]
+	deliverable := strings.TrimSpace(review.Deliverable)
+	accepted, err := verifyIntegration(ctx, project, run, strings.TrimSpace(review.Commit), deliverable)
 	if err != nil {
 		return err
 	}
 	err = e.store.Change(ctx, func(state *State) error {
 		current := state.Tasks[key]
-		if current == nil || current.Status != Review || current.RunID != task.RunID || current.ReviewKind != task.ReviewKind {
+		if current == nil || current.Status != Review || current.RunID != task.RunID ||
+			current.ReviewKind != task.ReviewKind || current.ProjectID != task.ProjectID {
 			return errors.New("the task changed while you were reviewing it")
+		}
+		if accepted != "" {
+			currentProject := state.Projects[current.ProjectID]
+			if currentProject == nil || currentProject.IntegrationBranch != project.IntegrationBranch {
+				return errors.New("the integration branch changed while you were reviewing the task")
+			}
 		}
 		if run != nil {
 			stored := state.Runs[run.ID]
-			if stored.Phase != run.Phase || stored.Updated != run.Updated {
+			if stored == nil || stored.Phase != run.Phase || stored.Updated != run.Updated {
 				return errors.New("the session changed while you were reviewing it")
 			}
 			stored.Phase = phaseDone
-			stored.AcceptedAt, stored.Integration, stored.Deliverable = nowMillis(), accepted, strings.TrimSpace(deliverable)
+			stored.AcceptedAt, stored.Integration, stored.Deliverable = nowMillis(), accepted, deliverable
+			stored.Handoff = review.Handoff
 		}
-		if run != nil && current.Published && !current.Spec.equal(run.Spec) && current.Source == "plan" && !run.Imported {
+		if run != nil && current.Published && current.Source == "plan" && !current.Spec.equal(run.Spec) {
 			resetTask(current)
 			current.Reason = "A newer task definition is queued"
 		} else {
 			current.Status, current.ReviewKind, current.Reason = Done, "", ""
-			current.Integration, current.Deliverable = accepted, strings.TrimSpace(deliverable)
+			current.Integration, current.Deliverable = accepted, deliverable
 		}
 		return nil
 	})

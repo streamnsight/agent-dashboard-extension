@@ -202,13 +202,20 @@ func TestDispatchReviewAndIntegration(t *testing.T) {
 	codex.status(firstRun.SessionID, SessionDone)
 	runCycle(t, engine)
 	commit := gitMust(t, firstRun.Worktree, "rev-parse", "HEAD")
-	if err := engine.accept(ctx, key, commit, ""); err == nil {
+	review := acceptance{RunID: firstRun.ID, Commit: commit, Handoff: "Updated tracked.txt. Repository check passed."}
+	if err := engine.accept(ctx, key, review); err == nil {
 		t.Fatal("accepted a worktree commit before integration")
 	}
+	if run := readState(t, store).Runs[firstRun.ID]; run.Handoff != "" || run.AcceptedAt != 0 {
+		t.Fatalf("a failed acceptance recorded a handoff: %+v", run)
+	}
 	gitMust(t, first.Path, "merge", "--ff-only", firstRun.Branch)
-	must(t, engine.accept(ctx, key, commit, ""))
+	must(t, engine.accept(ctx, key, review))
 	runCycle(t, engine)
 	state = readState(t, store)
+	if run := state.Runs[firstRun.ID]; run.Handoff != review.Handoff || run.Integration != commit || run.AcceptedAt == 0 {
+		t.Fatalf("the reviewed run lost its accepted result: %+v", run)
+	}
 	successor := state.Runs[state.Tasks[dependent].RunID]
 	if state.Tasks[key].Status != Done || successor == nil || successor.Base != commit {
 		t.Fatalf("accepted prerequisite did not unlock the successor from the accepted revision: %+v", successor)

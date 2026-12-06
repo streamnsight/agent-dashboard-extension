@@ -337,21 +337,47 @@ function usageDetails(attempts) {
   return section;
 }
 
+function appendAcceptedResult(body, result, run) {
+  if (result.integration) body.append(node('p', 'subtle', `Integrated at ${result.integration}`));
+  if (result.deliverable) body.append(node('p', 'preserve', result.deliverable));
+  if (run?.handoff) body.append(node('h3', '', 'Accepted handoff'), node('p', 'preserve', run.handoff));
+  if (run?.acceptedAt) {
+    const revision = run.revision ? ` · Plan revision ${run.revision.slice(0, 12)}` : '';
+    body.append(node('p', 'subtle', `Source run ${run.id}${revision}`));
+  }
+}
+
 function renderDetails(task, run, details) {
   if (!task) return;
   const attempts = runsByTask.get(task.key) || [];
-  const raw = JSON.stringify([task, run, details, attempts]);
+  const previous = Object.values(state?.runs || {})
+    .filter(attempt => attempt.taskKey === task.key && attempt.acceptedAt && attempt.id !== run?.id)
+    .sort((a, b) => b.acceptedAt - a.acceptedAt || a.id.localeCompare(b.id));
+  const raw = JSON.stringify([task, run, details, attempts, previous]);
   if (overlay === 'details' && raw === lastDetails) return;
-  const draft = new Map(Array.from(drawer.querySelectorAll('[data-draft]')).map(input => [input.dataset.draft, input.value]));
-  const focus = document.activeElement?.dataset?.draft;
+  const draft = new Map(Array.from(drawer.querySelectorAll('[data-draft]'))
+    .filter(input => !input.hasAttribute('data-handoff') || input.value !== input.defaultValue)
+    .map(input => [input.dataset.draft, input.value]));
+  const focused = document.activeElement;
+  const selection = focused instanceof HTMLTextAreaElement ? [focused.selectionStart, focused.selectionEnd] : null;
   const scroll = drawer.querySelector('.drawer-body')?.scrollTop || 0;
+  const historyOpen = drawer.querySelector('.result-history')?.open || false;
   lastDetails = raw;
   const body = showDrawer(task.spec.title, 'details', `${task.spec.id} · ${statusName(task.status)}`);
   if (task.reason) body.append(node('p', 'review-reason', task.reason));
   if (run?.revision && task.revision !== run.revision) body.append(node('p', 'subtle', 'This run uses the task definition from the earlier published revision.'));
-  if (task.status === 'done') {
-    if (task.integration) body.append(node('p', 'subtle', `Integrated at ${task.integration.slice(0, 12)}`));
-    if (task.deliverable) body.append(node('p', 'subtle', task.deliverable));
+  if (task.status === 'done') appendAcceptedResult(body, task, run);
+  if (previous.length) {
+    const history = node('details', 'result-history');
+    history.open = historyOpen;
+    history.append(node('summary', '', 'Previous accepted results'));
+    for (const attempt of previous) {
+      const entry = node('article', 'activity');
+      entry.append(node('strong', '', attempt.spec.title));
+      appendAcceptedResult(entry, attempt, attempt);
+      history.append(entry);
+    }
+    body.append(history);
   }
   if (attempts.length || task.status === 'done') body.append(usageDetails(attempts));
   const spec = run?.spec || task.spec;
@@ -371,13 +397,29 @@ function renderDetails(task, run, details) {
   }
   if (run?.worktree) actions.append(button('View Changes', () => send('changes', { taskKey: task.key })), button('Open Worktree', () => send('worktree', { taskKey: task.key })));
   if (task.reviewKind === 'trust' || (task.status === 'todo' && run?.phase === 'setup')) actions.append(button('Retry Task', () => send('retry', { taskKey: task.key })));
-  if (task.status === 'review' && ['final', 'interrupted'].includes(task.reviewKind)) actions.append(button('Accept & Mark Done', () => send('accept', { taskKey: task.key }), 'primary'));
   if (task.status === 'todo' && task.published && !run) actions.append(button('Record Completed Work', () => send('recordCompleted', { taskKey: task.key })));
   if (task.source === 'imported') {
     actions.append(button('Rename Card', () => send('rename', { taskKey: task.key })));
     if (task.status !== 'done') actions.append(button('Link to Plan Task', () => send('link', { taskKey: task.key })));
   }
   if (actions.children.length) body.append(actions);
+  if (task.status === 'review' && ['final', 'interrupted'].includes(task.reviewKind)) {
+    const form = node('form', 'reply');
+    const label = node('label', '', 'Handoff');
+    const input = node('textarea');
+    input.rows = 6;
+    input.placeholder = 'Decisions, changed files or deliverables, test results, and open caveats';
+    input.defaultValue = details?.handoffDraft || '';
+    input.dataset.draft = `${task.key}/${run?.id}/${run?.updated}/handoff`;
+    input.dataset.handoff = '';
+    label.append(input);
+    form.append(label, node('button', 'primary', 'Accept & Mark Done'));
+    form.addEventListener('submit', event => {
+      event.preventDefault();
+      send('accept', { taskKey: task.key, runId: run?.id, runUpdated: run?.updated, handoff: input.value });
+    });
+    body.append(form);
+  }
   if (details?.requests?.length) {
     body.append(node('h3', '', 'Pending requests'));
     for (const request of details.requests) body.append(requestBlock(task, request));
@@ -410,7 +452,10 @@ function renderDetails(task, run, details) {
   }
   for (const input of body.querySelectorAll('[data-draft]')) {
     if (draft.has(input.dataset.draft)) input.value = draft.get(input.dataset.draft);
-    if (input.dataset.draft === focus) input.focus({ preventScroll: true });
+    if (input.dataset.draft === focused?.dataset?.draft) {
+      input.focus({ preventScroll: true });
+      if (selection && input instanceof HTMLTextAreaElement) input.setSelectionRange(...selection);
+    }
   }
   body.scrollTop = scroll;
 }
