@@ -374,7 +374,6 @@ class Dashboard {
       if (open) await this.post(connection, { type: 'details', open: true, key, task, run, details: { session } });
       const details = run?.sessionId ? await this.runner.call('details', { taskKey: key }).catch(() => ({ session })) : {};
       if (connection.detail === key && connection.fetchingDetail === request) await this.post(connection, { type: 'details', key, task, run, details });
-      return details;
     } finally {
       if (connection.fetchingDetail === request) connection.fetchingDetail = false;
     }
@@ -382,17 +381,11 @@ class Dashboard {
 
   async openSession(connection, task, terminal = false) {
     const run = connection.state?.runs[task.runId];
-    let session = run?.sessionId && connection.state.sessions[`${run.agent}:${run.sessionId}`];
+    const session = run?.sessionId && connection.state.sessions[`${run.agent}:${run.sessionId}`];
     const projectPath = task.source === 'imported' ? connection.state?.projects[task.projectId]?.path : undefined;
     const runtime = await this.runner.health();
     const review = task.status === 'review';
-    const managedReview = runtime && review && !terminal && session?.owned && session.agent === 'codex';
-    if (managedReview) {
-      const details = await this.showDetails(connection, task.key);
-      session = details?.session || session;
-    }
     if (session && runtime && await this.sessions.open(session, runtime, { terminal, review, projectPath, boardColumn: connection.panel.viewColumn })) return;
-    if (managedReview) return;
     if (run && task.reviewKind === 'trust' && runtime) return this.sessions.trust(run, runtime);
     return this.showDetails(connection, task.key);
   }

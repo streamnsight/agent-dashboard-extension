@@ -32,17 +32,15 @@ class Sessions {
   async open(session, runtime, options = {}) {
     if (!session?.id) return false;
     if (session.agent === 'codex') {
-      const saved = ['done', 'failed', 'idle'].includes(session.status);
-      if (!options.terminal && (session.launcher === 'codex-vscode' || (options.review && session.owned && saved)) &&
-          vscode.extensions?.getExtension('openai.chatgpt')) {
+      if (session.owned) {
+        if (options.review && !options.terminal) return false;
+        return this.terminal(session, runtime.codex, ['resume', '--remote', `unix://${runtime.codexSocket}`, session.id]);
+      }
+      if (!options.terminal && session.launcher === 'codex-vscode' && vscode.extensions?.getExtension('openai.chatgpt')) {
         const uri = vscode.Uri.parse(`${vscode.env.uriScheme}://openai.chatgpt/local/${encodeURIComponent(session.id)}`);
         await vscode.commands.executeCommand('chatgpt.openSidebar');
         await vscode.commands.executeCommand('vscode.open', await vscode.env.asExternalUri(uri));
         return true;
-      }
-      if (session.owned) {
-        if (options.review && !options.terminal) return false;
-        return this.terminal(session, runtime.codex, ['resume', '--remote', `unix://${runtime.codexSocket}`, session.id]);
       }
       if (session.launcher === 'codex-daemon' && runtime.codexDaemonSocket) {
         const endpoint = await fs.realpath(runtime.codexDaemonSocket).catch(() => null);
@@ -56,7 +54,7 @@ class Sessions {
       }
       // Commencing a second client for an outside live Codex CLI thread can contend with the original.
       if (session.status === 'active' || session.status === 'waiting') return false;
-      if (options.terminal || saved) {
+      if (options.terminal || ['done', 'failed', 'idle'].includes(session.status)) {
         return this.terminal(session, runtime.codex, ['resume', session.id]);
       }
       return false;

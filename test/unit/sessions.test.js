@@ -62,7 +62,7 @@ test('a runner-owned Codex thread reuses its terminal on the original App Server
   assert.equal(reveals, 2);
 });
 
-test('a stopped Codex review opens the exact thread in the current sidebar', async () => {
+test('a runner-owned Codex review falls back to board details while native IDE chats open in the sidebar', async () => {
   const calls = [];
   const launcher = createLauncher({
     window: { onDidCloseTerminal: () => ({ dispose() {} }), createTerminal: () => assert.fail('opened a terminal') },
@@ -71,13 +71,15 @@ test('a stopped Codex review opens the exact thread in the current sidebar', asy
     Uri: { parse: uri => uri },
     env: { uriScheme: 'vscode', asExternalUri: async uri => uri + '?windowId=2' }
   });
-  const session = { id: 'original-thread', agent: 'codex', owned: true, status: 'failed' };
-  assert.equal(await launcher.open(session, {}, { review: true }), true);
-  assert.equal(await launcher.open(session, {}, { review: true }), true);
-  const open = [
+  const session = { id: 'original-thread', agent: 'codex' };
+  for (const status of ['idle', 'done', 'failed', 'waiting']) {
+    assert.equal(await launcher.open({ ...session, owned: true, status }, {}, { review: true }), false);
+  }
+  assert.deepEqual(calls, []);
+  assert.equal(await launcher.open({ ...session, launcher: 'codex-vscode', status: 'idle' }, {}, { review: true }), true);
+  assert.deepEqual(calls, [
     ['chatgpt.openSidebar'], ['vscode.open', 'vscode://openai.chatgpt/local/original-thread?windowId=2']
-  ];
-  assert.deepEqual(calls, [...open, ...open]);
+  ]);
 });
 
 test('the same Claude terminal stays open when inventory reports the full session ID', async () => {
