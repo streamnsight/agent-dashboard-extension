@@ -461,8 +461,10 @@ class Dashboard {
         const enablingCredits = allowsCredits && !current.allowCodexWorkspaceCredits;
         const enablingDispatch = msg.settings.dispatchEnabled && !current.dispatchEnabled;
         if (enablingCredits || enablingDispatch) {
+          const limit = msg.settings.tokenLimit ?? current.tokenLimit;
+          const budget = limit > 0 ? ` The runner token limit is ${limit.toLocaleString()}.` : ' The runner token limit is unlimited.';
           const billing = allowsCredits
-            ? 'Codex will use your ChatGPT workspace billing for all projects. Unattended tasks can draw from shared workspace credits when the workspace allows it.'
+            ? 'Codex will use your ChatGPT workspace billing for all projects. Unattended tasks can draw from shared workspace credits when the workspace allows it.' + budget
             : 'Check billing for the agents your tasks use. For Codex, verify that automatic reload is off and there are no spendable usage credits. For Claude Code, verify that Usage credits are off.';
           const action = enablingCredits ? 'Allow Workspace Credits' : 'Enable Dispatch';
           const confirm = await vscode.window.showInformationMessage(
@@ -470,6 +472,12 @@ class Dashboard {
           if (!confirm) { await this.post(connection, { type: 'notice', message: 'Kept previous settings.' }); break; }
         }
         await this.runner.call('settings', { settings: msg.settings });
+        break;
+      }
+      case 'resetBudget': {
+        const confirm = await vscode.window.showInformationMessage(
+          'Reset the shared token counter? Queued work can resume under your current billing settings.', { modal: true }, 'Reset Token Counter');
+        if (confirm) await this.runner.call('resetBudget');
         break;
       }
     }

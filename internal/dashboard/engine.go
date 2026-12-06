@@ -38,10 +38,7 @@ func NewEngine(store *Store, paths ProviderConfig) *Engine {
 	e := &Engine{store: store, notify: make(chan struct{}, 1)}
 	paths.Signal = e.Signal
 	codex := newCodex(paths)
-	codex.allowWorkspaceCredits = func(ctx context.Context) bool {
-		state, err := store.Read(ctx)
-		return err == nil && state.Settings.codexWorkspaceCreditsAllowed()
-	}
+	codex.store = store
 	e.providers = map[string]Provider{CodexAgent: codex, ClaudeAgent: newClaude(paths.Claude)}
 	return e
 }
@@ -115,7 +112,14 @@ func (e *Engine) reconcile(ctx context.Context) {
 
 func (e *Engine) dispatch(ctx context.Context) {
 	state, err := e.store.Read(ctx)
-	if err != nil || !state.Settings.DispatchEnabled || remainingCapacity(state) == 0 {
+	if err != nil {
+		return
+	}
+	if state.tokenBudgetHold(CodexAgent) != "" {
+		e.stopAtTokenLimit(ctx, state)
+		return
+	}
+	if !state.Settings.DispatchEnabled || remainingCapacity(state) == 0 {
 		return
 	}
 	var claims []Run
@@ -182,7 +186,11 @@ func taskReady(state State, task *Task) bool {
 		return false
 	}
 	project := state.Projects[task.ProjectID]
-	if project == nil || !state.Providers[chosenAgent(project, task)].Ready || len(prerequisites(state, task)) != 0 {
+	if project == nil || len(prerequisites(state, task)) != 0 {
+		return false
+	}
+	agent := chosenAgent(project, task)
+	if !state.Providers[agent].Ready || state.tokenBudgetHold(agent) != "" {
 		return false
 	}
 	run := state.Runs[task.RunID]
@@ -273,7 +281,7 @@ func (e *Engine) launch(ctx context.Context, run Run) {
 				running, _ := activeCounts(*state)
 				if !state.Settings.DispatchEnabled || !state.Providers[run.Agent].Ready || running > state.Settings.MaxConcurrent ||
 					stored.Phase != phaseStarting || task.Status != TODO || !task.Published ||
-					!run.Spec.equal(task.Spec) || len(prerequisites(*state, task)) != 0 {
+					!run.Spec.equal(task.Spec) || len(prerequisites(*state, task)) != 0 || state.tokenBudgetHold(run.Agent) != "" {
 					return &HoldError{Kind: "deferred", Reason: "The task is no longer eligible for automatic dispatch"}
 				}
 			}
@@ -369,9 +377,15 @@ func (e *Engine) Settings(ctx context.Context, value Settings) error {
 	if value.MaxConcurrent < 1 {
 		return errors.New("Max Concurrent Agents must be a positive whole number")
 	}
+	if value.TokenLimit != nil && *value.TokenLimit < 0 {
+		return errors.New("the token limit must be zero or a positive whole number")
+	}
 	err := e.store.Change(ctx, func(state *State) error {
 		if value.AllowCodexWorkspaceCredits == nil {
 			value.AllowCodexWorkspaceCredits = state.Settings.AllowCodexWorkspaceCredits
+		}
+		if value.TokenLimit == nil {
+			value.TokenLimit = state.Settings.TokenLimit
 		}
 		if value.codexWorkspaceCreditsAllowed() != state.Settings.codexWorkspaceCreditsAllowed() {
 			health := state.Providers[CodexAgent]
@@ -433,15 +447,23 @@ func (e *Engine) Board(ctx context.Context, projectID string) (Board, error) {
 			continue
 		}
 		if task.Status == TODO {
+			agent := ""
+			if project := state.Projects[task.ProjectID]; project != nil {
+				agent = chosenAgent(project, task)
+			}
+			blockedBy := prerequisites(state, task)
+			budgetHold := state.tokenBudgetHold(agent)
 			switch {
-			case len(prerequisites(state, task)) > 0:
-				board.Blocked[key] = "Waiting for " + strings.Join(prerequisites(state, task), ", ")
+			case len(blockedBy) > 0:
+				board.Blocked[key] = "Waiting for " + strings.Join(blockedBy, ", ")
+			case agent != "" && budgetHold != "":
+				board.Blocked[key] = budgetHold
 			case task.Reason != "":
 				board.Blocked[key] = task.Reason
 			case !state.Settings.DispatchEnabled:
 				board.Blocked[key] = "Ready · dispatch paused"
-			case state.Projects[task.ProjectID] != nil && !state.Providers[chosenAgent(state.Projects[task.ProjectID], task)].Ready:
-				board.Blocked[key] = firstNonempty(state.Providers[chosenAgent(state.Projects[task.ProjectID], task)].Reason, "Checking agent sign-in")
+			case agent != "" && !state.Providers[agent].Ready:
+				board.Blocked[key] = firstNonempty(state.Providers[agent].Reason, "Checking agent sign-in")
 			case board.Available == 0:
 				board.Blocked[key] = "Ready · waiting for a slot"
 			default:

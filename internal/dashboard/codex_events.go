@@ -11,13 +11,18 @@ var codexApprovalDecisions = []string{"accept", "decline", "cancel"}
 
 func (c *Codex) event(client *rpcSocket, message rpcMessage) {
 	var event struct {
-		ThreadID string          `json:"threadId"`
-		Request  json.RawMessage `json:"requestId"`
-		ItemID   string          `json:"itemId"`
-		Item     json.RawMessage `json:"item"`
-		Delta    string          `json:"delta"`
-		Turn     codexTurn       `json:"turn"`
-		Status   struct {
+		ThreadID   string          `json:"threadId"`
+		Request    json.RawMessage `json:"requestId"`
+		ItemID     string          `json:"itemId"`
+		Item       json.RawMessage `json:"item"`
+		Delta      string          `json:"delta"`
+		Turn       codexTurn       `json:"turn"`
+		TokenUsage struct {
+			Total struct {
+				Tokens int64 `json:"totalTokens"`
+			} `json:"total"`
+		} `json:"tokenUsage"`
+		Status struct {
 			Type  string   `json:"type"`
 			Flags []string `json:"activeFlags"`
 		} `json:"status"`
@@ -36,12 +41,12 @@ func (c *Codex) event(client *rpcSocket, message rpcMessage) {
 		}
 		return
 	}
-	c.eventsMu.Lock()
-	entry := c.events[event.ThreadID]
-	if entry == nil {
-		entry = &codexEvents{items: map[string]Activity{}, requests: map[string]codexRequest{}}
-		c.events[event.ThreadID] = entry
+	if message.Method == "thread/tokenUsage/updated" && len(message.ID) == 0 {
+		c.recordTokenUsage(event.ThreadID, event.TokenUsage.Total.Tokens)
+		return
 	}
+	c.eventsMu.Lock()
+	entry := c.threadEvents(event.ThreadID)
 	if len(message.ID) != 0 {
 		request := requestFrom(message, client)
 		entry.requests[request.ID] = request
@@ -57,6 +62,9 @@ func (c *Codex) event(client *rpcSocket, message rpcMessage) {
 				entry.status, entry.reason = SessionFailed, "Codex turn "+event.Turn.Status
 				if event.Turn.Error != nil {
 					entry.reason = bounded(event.Turn.Error.Message, 650)
+				}
+				if event.Turn.Status == "interrupted" && event.Turn.ID != "" && event.Turn.ID == entry.budgetStopTurn {
+					entry.reason = tokenLimitReached
 				}
 			} else if len(entry.order) > 0 {
 				for i := len(entry.order) - 1; i >= 0; i-- {
@@ -108,6 +116,16 @@ func (c *Codex) event(client *rpcSocket, message rpcMessage) {
 	if c.signal != nil && !strings.HasSuffix(message.Method, "/delta") && !strings.HasSuffix(message.Method, "Delta") {
 		c.signal()
 	}
+}
+
+// The caller holds eventsMu.
+func (c *Codex) threadEvents(threadID string) *codexEvents {
+	entry := c.events[threadID]
+	if entry == nil {
+		entry = &codexEvents{items: map[string]Activity{}, requests: map[string]codexRequest{}}
+		c.events[threadID] = entry
+	}
+	return entry
 }
 
 func (e *codexEvents) setItem(id string, activity Activity) {

@@ -69,9 +69,16 @@ function renderBoard() {
   capacity.setAttribute('aria-label', 'Agent activity across projects');
   capacity.append(stat('Agents active', state.running, 'active'), stat('Waiting for input', state.waiting, 'waiting'),
     stat('Slots available', `${state.available} / ${state.settings.maxConcurrent}`, 'available'));
-  const dispatch = node('div', `dispatch ${state.settings.dispatchEnabled ? 'enabled' : ''}`);
-  dispatch.append(node('span', 'indicator'), node('span', '', state.settings.dispatchEnabled ? 'Automatic dispatch on' : 'Dispatch paused'));
+  const limit = state.settings.tokenLimit;
+  const used = state.budgetTokensUsed;
+  const reached = limit > 0 && used >= limit;
+  if (limit > 0) capacity.append(stat('Budget tokens used', `${used.toLocaleString()} / ${limit.toLocaleString()}`, reached ? 'waiting' : ''));
+  const dispatch = node('div', `dispatch ${state.settings.dispatchEnabled && !reached ? 'enabled' : ''}`);
+  const dispatchStatus = state.settings.dispatchEnabled ? 'Automatic dispatch on' : 'Dispatch paused';
+  dispatch.append(node('span', 'indicator'), node('span', '', reached ? 'Token limit reached' : dispatchStatus));
   capacity.append(dispatch);
+  const usage = drawer.querySelector('#recorded-budget-tokens');
+  if (usage && used !== undefined) usage.textContent = `${used.toLocaleString()} tokens used since the last reset.`;
 
   const scroll = new Map(Array.from(root.querySelectorAll('.columns')).map(grid => [grid.dataset.lane, grid.scrollLeft]));
   root.replaceChildren(header, capacity);
@@ -231,6 +238,18 @@ function renderSettings() {
   creditsLabel.append(credits, document.createTextNode('Allow Codex to use workspace credits'));
   const save = node('button', 'primary', 'Save Settings');
   form.append(label, node('p', 'subtle', 'The limit applies across all project windows.'), check);
+  const supportsBudget = Object.hasOwn(state.settings, 'tokenLimit');
+  const limit = node('input');
+  if (supportsBudget) {
+    const limitLabel = node('label', '', 'Runner token limit');
+    const usage = node('p', 'subtle', `${state.budgetTokensUsed.toLocaleString()} tokens used since the last reset.`);
+    usage.id = 'recorded-budget-tokens';
+    limit.type = 'number'; limit.min = '0'; limit.max = String(Number.MAX_SAFE_INTEGER); limit.step = '1'; limit.required = true;
+    limit.value = state.settings.tokenLimit ?? 0;
+    limitLabel.append(limit);
+    form.append(limitLabel, node('p', 'subtle', 'Enter 0 for unlimited. The limit covers dashboard-managed Codex work across projects. In-flight requests can take usage over the limit.'),
+      usage, button('Reset Token Counter', () => send('resetBudget')));
+  }
   if (supportsCredits) {
     form.append(creditsLabel, node('p', 'subtle', 'Codex uses your ChatGPT sign-in across projects. Runs can draw from shared workspace credits when allowed by your workspace.'));
   }
@@ -239,6 +258,7 @@ function renderSettings() {
     event.preventDefault();
     const settings = { maxConcurrent: Number(number.value), dispatchEnabled: enabled.checked };
     if (supportsCredits) settings.allowCodexWorkspaceCredits = credits.checked;
+    if (supportsBudget) settings.tokenLimit = Number(limit.value);
     send('settings', { settings });
     closeDrawer();
   });

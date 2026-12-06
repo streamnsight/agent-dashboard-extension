@@ -229,6 +229,8 @@ func TestCodexDispatchWithWorkspaceCreditOptIn(t *testing.T) {
 	must(t, err)
 	defer listener.Close()
 	var turns atomic.Int32
+	var interrupts atomic.Int32
+	interrupted := make(chan map[string]string, 2)
 	var apiKey atomic.Bool
 	upgrader := websocket.Upgrader{}
 	server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -256,8 +258,16 @@ func TestCodexDispatchWithWorkspaceCreditOptIn(t *testing.T) {
 				result = json.RawMessage(`{"ordinaryUsageAllowed":null,"rateLimits":{"primary":null,"secondary":null,"credits":{"hasCredits":true,"unlimited":true},"spendControlReached":false}}`)
 			case "thread/start":
 				result = json.RawMessage(`{"thread":{"id":"fixture-worker"}}`)
+			case "thread/read":
+				result = json.RawMessage(`{"thread":{"id":"fixture-worker","status":{"type":"active"},"turns":[{"id":"fixture-turn","status":"inProgress"}]}}`)
 			case "turn/start":
 				turns.Add(1)
+			case "turn/interrupt":
+				var params map[string]string
+				_ = json.Unmarshal(message.Params, &params)
+				if interrupts.Add(1) == 1 {
+					interrupted <- params
+				}
 			}
 			if connection.WriteJSON(map[string]any{"id": message.ID, "result": result}) != nil {
 				return
@@ -311,6 +321,22 @@ func TestCodexDispatchWithWorkspaceCreditOptIn(t *testing.T) {
 	if state := readState(t, store); state.Providers[CodexAgent].Ready || state.Tasks[second].RunID != "" || turns.Load() != 1 {
 		t.Fatal("removing authorization should hold new work even with a free slot")
 	}
+
+	t.Run("token budget interrupts the active turn once", func(t *testing.T) {
+		limit := int64(100)
+		must(t, engine.Settings(ctx, Settings{MaxConcurrent: 2, TokenLimit: &limit}))
+		codex.recordTokenUsage("fixture-worker", 123)
+		engine.dispatch(ctx)
+		engine.dispatch(ctx)
+		select {
+		case params := <-interrupted:
+			if params["threadId"] != "fixture-worker" || params["turnId"] != "fixture-turn" || interrupts.Load() != 1 {
+				t.Fatalf("expected one interruption on the managed turn, got %v after %d calls", params, interrupts.Load())
+			}
+		default:
+			t.Fatal("reaching the budget did not interrupt the managed turn")
+		}
+	})
 }
 
 func TestClaudeVSCodeOriginRequiresTheMatchingNativePIDRecord(t *testing.T) {

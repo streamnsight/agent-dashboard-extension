@@ -17,9 +17,10 @@ const (
 )
 
 type Settings struct {
-	MaxConcurrent              int   `json:"maxConcurrent"`
-	DispatchEnabled            bool  `json:"dispatchEnabled"`
-	AllowCodexWorkspaceCredits *bool `json:"allowCodexWorkspaceCredits"`
+	MaxConcurrent              int    `json:"maxConcurrent"`
+	DispatchEnabled            bool   `json:"dispatchEnabled"`
+	AllowCodexWorkspaceCredits *bool  `json:"allowCodexWorkspaceCredits"`
+	TokenLimit                 *int64 `json:"tokenLimit"`
 }
 
 func (s Settings) codexWorkspaceCreditsAllowed() bool {
@@ -73,6 +74,7 @@ type Run struct {
 	Integration    string   `json:"integration,omitempty"`
 	Deliverable    string   `json:"deliverable,omitempty"`
 	AcceptedAt     int64    `json:"acceptedAt,omitempty"`
+	TokensUsed     int64    `json:"tokensUsed,omitempty"`
 }
 
 type Session struct {
@@ -110,12 +112,13 @@ type ProviderHealth struct {
 }
 
 type State struct {
-	Settings  Settings                  `json:"settings"`
-	Projects  map[string]*Project       `json:"projects"`
-	Tasks     map[string]*Task          `json:"tasks"`
-	Runs      map[string]*Run           `json:"runs"`
-	Sessions  map[string]*Session       `json:"sessions"`
-	Providers map[string]ProviderHealth `json:"providers"`
+	Settings         Settings                  `json:"settings"`
+	Projects         map[string]*Project       `json:"projects"`
+	Tasks            map[string]*Task          `json:"tasks"`
+	Runs             map[string]*Run           `json:"runs"`
+	Sessions         map[string]*Session       `json:"sessions"`
+	Providers        map[string]ProviderHealth `json:"providers"`
+	BudgetTokensUsed int64                     `json:"budgetTokensUsed"`
 }
 
 func initialState() State {

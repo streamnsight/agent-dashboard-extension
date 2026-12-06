@@ -198,6 +198,8 @@ func (api *localAPI) invoke(ctx context.Context, in apiRequest) (any, error) {
 		return revision, err
 	case "settings":
 		return nil, e.Settings(ctx, in.Settings)
+	case "resetBudget":
+		return nil, e.resetTokenBudget(ctx)
 	case "planning":
 		return e.Planning(ctx, in.ProjectID, in.Agent, in.SessionID, in.Replace)
 	case "planningChoices":

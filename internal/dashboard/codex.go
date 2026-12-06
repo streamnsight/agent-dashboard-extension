@@ -25,29 +25,30 @@ type codexRequest struct {
 }
 
 type codexEvents struct {
-	requests map[string]codexRequest
-	items    map[string]Activity
-	order    []string
-	status   string
-	reason   string
+	requests       map[string]codexRequest
+	items          map[string]Activity
+	order          []string
+	status         string
+	reason         string
+	budgetStopTurn string
 }
 
 type Codex struct {
-	binary                string
-	socket                string
-	dataDir               string
-	signal                func()
-	connectMu             sync.Mutex
-	client                *rpcSocket
-	subscribed            map[string]bool // Subscriptions on client, guarded by connectMu.
-	version               string
-	quotaMu               sync.Mutex
-	quotaAt               time.Time
-	quota                 codexQuota
-	allowWorkspaceCredits func(context.Context) bool
-	eventsMu              sync.Mutex
-	events                map[string]*codexEvents
-	replyMu               sync.Mutex
+	binary     string
+	socket     string
+	dataDir    string
+	signal     func()
+	connectMu  sync.Mutex
+	client     *rpcSocket
+	subscribed map[string]bool // Subscriptions on client, guarded by connectMu.
+	version    string
+	quotaMu    sync.Mutex
+	quotaAt    time.Time
+	quota      codexQuota
+	store      *Store
+	eventsMu   sync.Mutex
+	events     map[string]*codexEvents
+	replyMu    sync.Mutex
 }
 
 const codexDaemonLauncher = "codex-daemon"
@@ -196,7 +197,15 @@ func (c *Codex) Check(ctx context.Context, _ string) ProviderHealth {
 		c.quotaAt, c.quota = time.Now(), quota
 		c.quotaMu.Unlock()
 	}
-	allowCredits := c.allowWorkspaceCredits != nil && c.allowWorkspaceCredits(ctx)
+	allowCredits := false
+	if c.store != nil {
+		state, err := c.store.Read(ctx)
+		if err != nil {
+			health.Reason = "Runner usage settings could not be read"
+			return health
+		}
+		allowCredits = state.Settings.codexWorkspaceCreditsAllowed()
+	}
 	health.Reason = quota.holdReason(allowCredits)
 	health.Ready = health.Reason == ""
 	return health
@@ -260,6 +269,7 @@ type codexThread struct {
 }
 
 type codexTurn struct {
+	ID     string            `json:"id"`
 	Status string            `json:"status"`
 	Items  []json.RawMessage `json:"items"`
 	Error  *struct {
@@ -391,8 +401,8 @@ func (c *Codex) Inventory(ctx context.Context, tracked []Session) ([]Session, er
 
 func (c *Codex) Start(ctx context.Context, launch Launch, bind func(Session) error) error {
 	if launch.Prompt != "" {
-		if health := c.Check(ctx, launch.Directory); !health.Ready {
-			return &HoldError{Kind: "subscription", Reason: health.Reason}
+		if err := c.checkTurn(ctx, launch.Directory); err != nil {
+			return err
 		}
 	}
 	client, err := c.connected(ctx)
@@ -432,13 +442,30 @@ func (c *Codex) Start(ctx context.Context, launch Launch, bind func(Session) err
 }
 
 func (c *Codex) startTurn(ctx context.Context, client *rpcSocket, session Session, text string) error {
-	if health := c.Check(ctx, session.CWD); !health.Ready {
-		return &HoldError{Kind: "subscription", Reason: health.Reason}
+	if err := c.checkTurn(ctx, session.CWD); err != nil {
+		return err
 	}
 	params := map[string]any{"threadId": session.ID, "cwd": session.CWD, "input": []map[string]any{
 		{"type": "text", "text": text, "textElements": []any{}},
 	}}
 	return client.call(ctx, "turn/start", params, nil)
+}
+
+func (c *Codex) checkTurn(ctx context.Context, directory string) error {
+	health := c.Check(ctx, directory)
+	if !health.Ready {
+		return &HoldError{Kind: "subscription", Reason: health.Reason}
+	}
+	if c.store != nil {
+		state, err := c.store.Read(ctx)
+		if err != nil {
+			return err
+		}
+		if reason := state.tokenBudgetHold(CodexAgent); reason != "" {
+			return &HoldError{Kind: "deferred", Reason: reason}
+		}
+	}
+	return nil
 }
 
 func (c *Codex) readThread(ctx context.Context, client *rpcSocket, session Session, turns bool) (SessionDetails, error) {
@@ -557,8 +584,8 @@ func (c *Codex) Reply(ctx context.Context, session Session, reply Reply) error {
 	if strings.TrimSpace(reply.Text) == "" {
 		return errors.New("enter a follow-up message")
 	}
-	if health := c.Check(ctx, session.CWD); !health.Ready {
-		return errors.New(health.Reason)
+	if err := c.checkTurn(ctx, session.CWD); err != nil {
+		return err
 	}
 	client, err := c.connected(ctx)
 	if err != nil {

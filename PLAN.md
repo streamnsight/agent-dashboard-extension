@@ -99,6 +99,8 @@ Require verified subscription authentication for automatic dispatch and keep run
 
 Codex dispatch defaults to verified included usage. A confirmed **Allow Codex to use workspace credits** setting lets the signed-in Codex account follow its workspace billing rules across projects. The runner still checks the ChatGPT sign-in and applies reported usage and spending limits. [Business workspace spend controls](https://help.openai.com/en/articles/20001155-managing-credits-and-spend-controls-in-chatgpt-business)
 
+**Runner token limit** sets one budget for the input and output tokens reported by dashboard-managed Codex sessions across all projects. Keep the counter in the runner database and increment it from advances in each native thread's cumulative total. On exhaustion, hold queued work and interrupt active managed turns. In-flight model requests can overshoot before usage arrives. A manual reset clears the shared counter and preserves per-run usage. With a positive limit, hold automatic work from unmetered agents. Planning and imported sessions run independently. [Codex App Server turn events](https://learn.chatgpt.com/docs/app-server#turn-events) · [Interrupt a turn](https://learn.chatgpt.com/docs/app-server#interrupt-a-turn)
+
 Check the accounts' paid usage settings before unattended dispatch. Business Standard and Premium seats use the included allowance first, then eligible Codex usage can draw on shared workspace credits. Existing credits can be spent with automatic reload off. For included-allowance-only validation, use Claude with Usage credits disabled and verify that Codex has automatic reload off and zero spendable usage credits. [Claude usage credits](https://support.claude.com/en/articles/12429409-manage-usage-credits-for-paid-claude-plans) · [ChatGPT Business credits and spend controls](https://help.openai.com/en/articles/20001155-managing-credits-and-spend-controls-in-chatgpt-business)
 
 ## Installation and storage
@@ -222,6 +224,7 @@ Graph validation takes `O(tasks + dependency links)` time and space per publish.
 - [ ] **ADE-18** Include accepted handoffs when starting dependent work. Depends on `ADE-17`.
 - [ ] **ADE-19** Give each new planning chat the project task-writing instructions.
 - [ ] **ADE-20** Roll up recorded task usage at the project level. Depends on `ADE-16`.
+- [x] **ADE-21** Enforce a shared token budget for managed Codex work. Depends on `ADE-07` and `ADE-08`.
 
 ### Implementation verification
 
@@ -234,6 +237,8 @@ Graph validation takes `O(tasks + dependency links)` time and space per publish.
 - A Codex-only pilot published a task from VS Code and ran one authorized turn using the installed Codex executable and ChatGPT Business sign-in. The runner created a disposable worktree, recorded the native session, and moved the task through TODO and In Progress to Review with the expected output. The pilot used a separate test runner that allowed a single turn with shared workspace credits if needed. A follow-up restored the saved thread in the packaged runner with dispatch paused, opened its exact session in a native Codex terminal editor from the card, and accepted the result into Done. A second App Server client verified that the thread contained one completed turn. The packaged runner holds dispatch for this account because its usage response reports workspace credits and omits included-usage status.
 - The installed Codex App Server `0.174.0-alpha.17` leaves billing to the signed-in account and its workspace controls. A fresh Business usage read reported available workspace credits and returned empty fields for included-usage counters and the individual spend cap. The installed runner kept this project's eligible Codex cards in TODO with automatic dispatch enabled. [Codex App Server protocol](https://learn.chatgpt.com/docs/app-server) · [Business workspace spend controls](https://help.openai.com/en/articles/20001155-managing-credits-and-spend-controls-in-chatgpt-business)
 - A Codex protocol fixture reproduced the Business usage response. Included-only dispatch kept every task queued. Enabling workspace credits started one eligible worker, filled its configured slot, and kept the dependent task queued. The same fixture verified that turning the setting off held new work and that API-key sign-in and reported spend limits remained ineligible.
+- With a limit of 100 tokens, the native Codex App Server reported 123 from a loopback model. The runner interrupted the original turn and held the next card in TODO. Resetting the counter kept the run's 123 tokens. A targeted scheduler test verified that two projects share the counter, repeated updates count once, imported and planning threads are excluded, the limit survives reopening SQLite, and the queue resumes after reset.
+- In an isolated VS Code profile, the v0.1.18 VSIX saved and displayed a 1,000-token limit. Canceling workspace credit authorization kept the previous setting. Confirming authorization saved it, and resetting the counter kept the limit. The profile used no real agent account.
 - The packaged runner discovered the saved test thread from a separate native Codex App Server. Its Unassigned card exposed the original history and appeared once in the global plan after a runner restart.
 - In isolated VS Code, a standalone shell turn on a native Codex daemon was already active when the runner started. The correct project showed one active card and four available slots. Clicking the card launched the native Codex terminal with the original socket and thread ID. The original output appeared in Review and the global plan kept one entry after restart.
 - The installed Codex App Server accepted the generated discovery hook configuration in a fresh profile, including the SessionEnd hook.
@@ -548,3 +553,16 @@ Show a total for recorded task tokens and available cost in the project's header
 - Both board views display the same sum for the project, including completed tasks and retries.
 - Aggregate costs by provider and unit. Label estimates and indicate when some tasks have no reported cost or usage.
 - Verify that repeated updates and linked imported sessions count each attributed run once, and that usage from another project stays out of the total.
+
+### ADE-21 Limit total tokens for managed Codex work
+
+- Depends on: ADE-07, ADE-08
+- Agent: codex
+
+Add a shared token limit and counter to Runner Settings. Enforce the limit across projects using the usage updates from managed Codex sessions.
+
+#### Acceptance criteria
+
+- Save and display the budget in the Global and Project Boards. Keep the counter across runner restarts.
+- Hold queued work and interrupt the runner's active Codex turns when reported usage reaches the limit. Show the reason on affected cards.
+- Confirm that a budget reset clears the shared counter, preserves each managed run's measured usage, and permits eligible work to resume.

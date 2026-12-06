@@ -118,6 +118,9 @@ func (e *Engine) Reply(ctx context.Context, key string, reply Reply) error {
 	if run.Phase == phaseDone {
 		return errors.New("this task was accepted")
 	}
+	if reason := state.tokenBudgetHold(run.Agent); !run.Imported && reason != "" {
+		return errors.New(reason)
+	}
 	session, err := sessionForRun(state, run)
 	if err != nil {
 		return err
