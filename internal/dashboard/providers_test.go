@@ -202,7 +202,9 @@ func TestCodexWorkspaceCreditLimits(t *testing.T) {
 		{"workspace limit", `{"rateLimits":{"credits":{"hasCredits":true},"spendControlReached":true}}`, true, false},
 		{"reported limit", `{"rateLimits":{"credits":{"hasCredits":true},"rateLimitReachedType":"workspace_member_usage_limit_reached"}}`, true, false},
 		{"included allowance exhausted", `{"ordinaryUsageAllowed":false,"rateLimits":{"credits":{"hasCredits":true},"primary":{"usedPercent":100}}}`, true, true},
-		{"no credits or quota data", `{"rateLimits":{}}`, true, false},
+		{"no credits or quota data with a budget", `{"rateLimits":{}}`, true, true},
+		{"no usage response with a budget", `{}`, true, true},
+		{"no usage response without a budget", `{}`, false, false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			var quota codexQuota
@@ -214,7 +216,7 @@ func TestCodexWorkspaceCreditLimits(t *testing.T) {
 	}
 }
 
-func TestCodexDispatchWithWorkspaceCreditOptIn(t *testing.T) {
+func TestCodexDispatchWithTokenBudget(t *testing.T) {
 	ctx := context.Background()
 	store, root := testStore(t)
 	project := registerTestProject(t, store, filepath.Join(root, "app"), CodexAgent)
@@ -295,15 +297,15 @@ func TestCodexDispatchWithWorkspaceCreditOptIn(t *testing.T) {
 		t.Fatal("the included-only policy started a worker on the Business credit fixture")
 	}
 
-	allowed := true
-	must(t, engine.Settings(ctx, Settings{MaxConcurrent: 1, DispatchEnabled: true, AllowCodexWorkspaceCredits: &allowed}))
+	limit := int64(100)
+	must(t, engine.Settings(ctx, Settings{MaxConcurrent: 1, DispatchEnabled: true, TokenLimit: &limit}))
 	runCycle(t, engine)
 	runCycle(t, engine)
 	board, err := engine.Board(ctx, project.ID)
 	must(t, err)
 	if turns.Load() != 1 || board.Tasks[first].Status != InProgress ||
 		board.Blocked[second] != "Ready · waiting for a slot" || board.Blocked[dependent] != "Waiting for APP-01" {
-		t.Fatalf("authorization should start one eligible task and preserve the queue limits: turns=%d blocked=%v", turns.Load(), board.Blocked)
+		t.Fatalf("saving a budget should start one eligible task and preserve queue limits: turns=%d blocked=%v", turns.Load(), board.Blocked)
 	}
 
 	must(t, engine.Settings(ctx, Settings{MaxConcurrent: 1, DispatchEnabled: true}))
@@ -315,15 +317,14 @@ func TestCodexDispatchWithWorkspaceCreditOptIn(t *testing.T) {
 		t.Fatal("workspace credits must still require a ChatGPT sign-in")
 	}
 	apiKey.Store(false)
-	allowed = false
-	must(t, engine.Settings(ctx, Settings{MaxConcurrent: 2, DispatchEnabled: true, AllowCodexWorkspaceCredits: &allowed}))
+	zero := int64(0)
+	must(t, engine.Settings(ctx, Settings{MaxConcurrent: 2, DispatchEnabled: true, TokenLimit: &zero}))
 	runCycle(t, engine)
 	if state := readState(t, store); state.Providers[CodexAgent].Ready || state.Tasks[second].RunID != "" || turns.Load() != 1 {
-		t.Fatal("removing authorization should hold new work even with a free slot")
+		t.Fatal("removing the limit should hold new work even with a free slot")
 	}
 
 	t.Run("token budget interrupts the active turn once", func(t *testing.T) {
-		limit := int64(100)
 		must(t, engine.Settings(ctx, Settings{MaxConcurrent: 2, TokenLimit: &limit}))
 		codex.recordTokenUsage("fixture-worker", 123)
 		engine.dispatch(ctx)

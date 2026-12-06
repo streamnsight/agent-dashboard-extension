@@ -184,19 +184,6 @@ func (c *Codex) Check(ctx context.Context, _ string) ProviderHealth {
 		health.Reason = "Sign in to Codex with ChatGPT to use subscription dispatch"
 		return health
 	}
-	c.quotaMu.Lock()
-	quota, fresh := c.quota, time.Since(c.quotaAt) < 25*time.Second
-	c.quotaMu.Unlock()
-	if !fresh {
-		quota = codexQuota{}
-		if err := client.call(ctx, "account/rateLimits/read", nil, &quota); err != nil {
-			health.Reason = "Codex usage could not be verified"
-			return health
-		}
-		c.quotaMu.Lock()
-		c.quotaAt, c.quota = time.Now(), quota
-		c.quotaMu.Unlock()
-	}
 	allowCredits := false
 	if c.store != nil {
 		state, err := c.store.Read(ctx)
@@ -205,6 +192,21 @@ func (c *Codex) Check(ctx context.Context, _ string) ProviderHealth {
 			return health
 		}
 		allowCredits = state.Settings.codexWorkspaceCreditsAllowed()
+	}
+	c.quotaMu.Lock()
+	quota, fresh := c.quota, time.Since(c.quotaAt) < 25*time.Second
+	c.quotaMu.Unlock()
+	if !fresh {
+		var latest codexQuota
+		if err := client.call(ctx, "account/rateLimits/read", nil, &latest); err == nil {
+			quota = latest
+			c.quotaMu.Lock()
+			c.quotaAt, c.quota = time.Now(), quota
+			c.quotaMu.Unlock()
+		} else if !allowCredits {
+			health.Reason = "Codex usage could not be verified"
+			return health
+		}
 	}
 	health.Reason = quota.holdReason(allowCredits)
 	health.Ready = health.Reason == ""
@@ -231,7 +233,10 @@ type codexQuota struct {
 
 func (q codexQuota) holdReason(allowWorkspaceCredits bool) string {
 	if q.Limit == nil {
-		return "Codex usage could not be verified"
+		if allowWorkspaceCredits {
+			return ""
+		}
+		return "Set a Runner token limit in Settings to run Codex when included usage is unknown."
 	}
 	if q.Limit.SpendControlReached || q.Limit.RateLimitReachedType != "" {
 		return "Codex reported a usage or spending limit"
@@ -240,14 +245,14 @@ func (q codexQuota) holdReason(allowWorkspaceCredits bool) string {
 		if allowWorkspaceCredits {
 			return ""
 		}
-		return "Codex can use shared workspace credits. Runner Settings currently require included usage only."
+		return "Save a Runner token limit in Settings to run Codex under your workspace billing."
 	}
 	if (q.Allowed != nil && !*q.Allowed) ||
 		(q.Limit.Primary != nil && q.Limit.Primary.UsedPercent >= 100) || (q.Limit.Secondary != nil && q.Limit.Secondary.UsedPercent >= 100) {
 		return "Codex subscription usage limit reached"
 	}
-	if q.Allowed == nil && q.Limit.Primary == nil && q.Limit.Secondary == nil {
-		return "Included Codex usage could not be verified"
+	if !allowWorkspaceCredits && q.Allowed == nil && q.Limit.Primary == nil && q.Limit.Secondary == nil {
+		return "Set a Runner token limit in Settings to run Codex when included usage is unknown."
 	}
 	return ""
 }

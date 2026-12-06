@@ -381,11 +381,14 @@ func (e *Engine) Settings(ctx context.Context, value Settings) error {
 		return errors.New("the token limit must be zero or a positive whole number")
 	}
 	err := e.store.Change(ctx, func(state *State) error {
-		if value.AllowCodexWorkspaceCredits == nil {
-			value.AllowCodexWorkspaceCredits = state.Settings.AllowCodexWorkspaceCredits
-		}
 		if value.TokenLimit == nil {
 			value.TokenLimit = state.Settings.TokenLimit
+		} else if value.AllowCodexWorkspaceCredits == nil {
+			allowWorkspaceBilling := *value.TokenLimit > 0
+			value.AllowCodexWorkspaceCredits = &allowWorkspaceBilling
+		}
+		if value.AllowCodexWorkspaceCredits == nil {
+			value.AllowCodexWorkspaceCredits = state.Settings.AllowCodexWorkspaceCredits
 		}
 		if value.codexWorkspaceCreditsAllowed() != state.Settings.codexWorkspaceCreditsAllowed() {
 			health := state.Providers[CodexAgent]

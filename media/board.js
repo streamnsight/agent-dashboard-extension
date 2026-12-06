@@ -230,12 +230,6 @@ function renderSettings() {
   const check = node('label', 'check');
   const enabled = node('input'); enabled.type = 'checkbox'; enabled.checked = state.settings.dispatchEnabled;
   check.append(enabled, document.createTextNode('Enable automatic dispatch'));
-  const supportsCredits = Object.hasOwn(state.settings, 'allowCodexWorkspaceCredits');
-  const credits = node('input');
-  credits.type = 'checkbox';
-  credits.checked = state.settings.allowCodexWorkspaceCredits === true;
-  const creditsLabel = node('label', 'check');
-  creditsLabel.append(credits, document.createTextNode('Allow Codex to use workspace credits'));
   const save = node('button', 'primary', 'Save Settings');
   form.append(label, node('p', 'subtle', 'The limit applies across all project windows.'), check);
   const supportsBudget = Object.hasOwn(state.settings, 'tokenLimit');
@@ -247,18 +241,17 @@ function renderSettings() {
     limit.type = 'number'; limit.min = '0'; limit.max = String(Number.MAX_SAFE_INTEGER); limit.step = '1'; limit.required = true;
     limit.value = state.settings.tokenLimit ?? 0;
     limitLabel.append(limit);
-    form.append(limitLabel, node('p', 'subtle', 'Enter 0 for unlimited. The limit covers dashboard-managed Codex work across projects. In-flight requests can take usage over the limit.'),
+    form.append(limitLabel, node('p', 'subtle', 'A positive limit lets managed Codex tasks across projects use your ChatGPT workspace billing, including eligible shared credits. Enter 0 for included usage only. In-flight requests can exceed the token limit.'),
       usage, button('Reset Token Counter', () => send('resetBudget')));
-  }
-  if (supportsCredits) {
-    form.append(creditsLabel, node('p', 'subtle', 'Codex uses your ChatGPT sign-in across projects. Runs can draw from shared workspace credits when allowed by your workspace.'));
   }
   form.append(save);
   form.addEventListener('submit', event => {
     event.preventDefault();
     const settings = { maxConcurrent: Number(number.value), dispatchEnabled: enabled.checked };
-    if (supportsCredits) settings.allowCodexWorkspaceCredits = credits.checked;
-    if (supportsBudget) settings.tokenLimit = Number(limit.value);
+    if (supportsBudget) {
+      settings.tokenLimit = Number(limit.value);
+      settings.allowCodexWorkspaceCredits = settings.tokenLimit > 0;
+    }
     send('settings', { settings });
     closeDrawer();
   });

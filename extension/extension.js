@@ -457,16 +457,15 @@ class Dashboard {
         break;
       case 'settings': {
         const current = (await this.runner.call('board', { projectId: connection.projectId })).settings;
-        const allowsCredits = msg.settings.allowCodexWorkspaceCredits ?? current.allowCodexWorkspaceCredits;
-        const enablingCredits = allowsCredits && !current.allowCodexWorkspaceCredits;
+        const limit = msg.settings.tokenLimit ?? current.tokenLimit;
+        const allowsCredits = limit > 0 && (msg.settings.allowCodexWorkspaceCredits ?? current.allowCodexWorkspaceCredits);
+        const enablingCredits = allowsCredits && !(current.tokenLimit > 0 && current.allowCodexWorkspaceCredits);
         const enablingDispatch = msg.settings.dispatchEnabled && !current.dispatchEnabled;
         if (enablingCredits || enablingDispatch) {
-          const limit = msg.settings.tokenLimit ?? current.tokenLimit;
-          const budget = limit > 0 ? ` The runner token limit is ${limit.toLocaleString()}.` : ' The runner token limit is unlimited.';
           const billing = allowsCredits
-            ? 'Codex will use your ChatGPT workspace billing for all projects. Unattended tasks can draw from shared workspace credits when the workspace allows it.' + budget
-            : 'Check billing for the agents your tasks use. For Codex, verify that automatic reload is off and there are no spendable usage credits. For Claude Code, verify that Usage credits are off.';
-          const action = enablingCredits ? 'Allow Workspace Credits' : 'Enable Dispatch';
+            ? `Managed Codex tasks will use your ChatGPT workspace billing with a shared ${limit.toLocaleString()}-token limit. Eligible usage can draw from shared workspace credits.`
+            : 'With a token limit of 0, Codex dispatch requires verified included usage. For Claude Code, check your Usage credits setting.';
+          const action = enablingDispatch ? 'Enable Dispatch' : 'Save Token Limit';
           const confirm = await vscode.window.showInformationMessage(
             billing, { modal: true }, action);
           if (!confirm) { await this.post(connection, { type: 'notice', message: 'Kept previous settings.' }); break; }

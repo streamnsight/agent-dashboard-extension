@@ -97,7 +97,7 @@ Use each vendor's installed tool and native login flow. The runner starts work i
 
 Require verified subscription authentication for automatic dispatch and keep runs queued when login needs attention or the provider reports a quota limit. Accept only the native subscription sign-ins for runner-managed work, including when an environment or profile supplies a different credential. Check the effective credentials in the worktree and background process during the pilot. [Claude Code CLI reference](https://code.claude.com/docs/en/cli-reference) · [App Server account methods](https://learn.chatgpt.com/docs/app-server#auth-endpoints)
 
-Codex dispatch defaults to verified included usage. A confirmed **Allow Codex to use workspace credits** setting lets the signed-in Codex account follow its workspace billing rules across projects. The runner still checks the ChatGPT sign-in and applies reported usage and spending limits. [Business workspace spend controls](https://help.openai.com/en/articles/20001155-managing-credits-and-spend-controls-in-chatgpt-business)
+Saving a positive **Runner token limit** allows signed-in Codex tasks to follow the workspace's billing rules across projects. The runner checks the ChatGPT sign-in and applies reported usage and spending limits. A limit of `0` requires verified included usage. [Business workspace spend controls](https://help.openai.com/en/articles/20001155-managing-credits-and-spend-controls-in-chatgpt-business)
 
 **Runner token limit** sets one budget for the input and output tokens reported by dashboard-managed Codex sessions across all projects. Keep the counter in the runner database and increment it from advances in each native thread's cumulative total. On exhaustion, hold queued work and interrupt active managed turns. In-flight model requests can overshoot before usage arrives. A manual reset clears the shared counter and preserves per-run usage. With a positive limit, hold automatic work from unmetered agents. Planning and imported sessions run independently. [Codex App Server turn events](https://learn.chatgpt.com/docs/app-server#turn-events) · [Interrupt a turn](https://learn.chatgpt.com/docs/app-server#interrupt-a-turn)
 
@@ -239,6 +239,7 @@ Graph validation takes `O(tasks + dependency links)` time and space per publish.
 - A Codex protocol fixture reproduced the Business usage response. Included-only dispatch kept every task queued. Enabling workspace credits started one eligible worker, filled its configured slot, and kept the dependent task queued. The same fixture verified that turning the setting off held new work and that API-key sign-in and reported spend limits remained ineligible.
 - With a limit of 100 tokens, the native Codex App Server reported 123 from a loopback model. The runner interrupted the original turn and held the next card in TODO. Resetting the counter kept the run's 123 tokens. A targeted scheduler test verified that two projects share the counter, repeated updates count once, imported and planning threads are excluded, the limit survives reopening SQLite, and the queue resumes after reset.
 - In an isolated VS Code profile, the v0.1.18 VSIX saved and displayed a 1,000-token limit. Canceling workspace credit authorization kept the previous setting. Confirming authorization saved it, and resetting the counter kept the limit. The profile used no real agent account.
+- On the live project board, five eligible tasks launched through the signed-in Codex App Server at once. All five moved to Review when the first shared 1,000,000-token budget was reached. The runner recorded 1,080,588 tokens after the in-flight requests completed.
 - The packaged runner discovered the saved test thread from a separate native Codex App Server. Its Unassigned card exposed the original history and appeared once in the global plan after a runner restart.
 - In isolated VS Code, a standalone shell turn on a native Codex daemon was already active when the runner started. The correct project showed one active card and four available slots. Clicking the card launched the native Codex terminal with the original socket and thread ID. The original output appeared in Review and the global plan kept one entry after restart.
 - The installed Codex App Server accepted the generated discovery hook configuration in a fresh profile, including the SessionEnd hook.
@@ -266,7 +267,7 @@ Graph validation takes `O(tasks + dependency links)` time and space per publish.
 - The Global Board showed history for the imported fixture and launched `claude attach` with its original session ID. The Planning Chat shortcut started a fixture session in the registered project folder and reopened the same session from the project window.
 - Upgrading from 0.1.0 to 0.1.1 and then from 0.1.1 to 0.1.2 loaded the bundled runner for each upgrade with accepted work, settings, and the single imported card intact.
 - The 0.1.10 to 0.1.11 upgrade passed the packaged workbench flow with the same accepted work, settings, and discovered card after switching runner versions.
-- Approval and clarification handling with a ChatGPT-hosted model and unattended dispatch with verified included usage remain open. The current pilot focuses on Codex. Signed-in Claude Code validation and the paired subscription run are deferred.
+- Approval and clarification handling with a ChatGPT-hosted model remains open. The current pilot focuses on Codex dispatch under the workspace billing rules and the runner token budget. Signed-in Claude Code validation and the paired subscription run are deferred.
 
 ## End-to-end validation
 
@@ -314,7 +315,7 @@ The implementation phases above summarize the milestones. This section defines t
 - Depends on: none
 - Agent: codex
 
-Validate managed work under a ChatGPT sign-in that reports included usage. The previous Business pilot completed one hosted turn. Use its evidence for launch and review and verify the remaining live behavior when the account can run under the included-usage guard.
+Validate managed work under the native ChatGPT sign-in with the runner's shared token budget. Use the live board and the earlier authorized Business pilot to verify launch and review. Use a local model fixture for additional protocol checks that would otherwise start separate hosted runs.
 
 #### Acceptance criteria
 
@@ -447,7 +448,7 @@ Run the Codex portion of End-to-end validation with the native ChatGPT sign-in, 
 
 #### Acceptance criteria
 
-- Verify Codex authentication and included usage, cross-window review, discovery, reconnect, and restart.
+- Verify native Codex authentication and the runner's token budget, cross-window review, discovery, reconnect, and restart.
 - Accept an integrated prerequisite and confirm its successor starts from that revision.
 - Check the behavior of queued work when auth or quota holds apply.
 

@@ -24,7 +24,7 @@ type Settings struct {
 }
 
 func (s Settings) codexWorkspaceCreditsAllowed() bool {
-	return s.AllowCodexWorkspaceCredits != nil && *s.AllowCodexWorkspaceCredits
+	return s.TokenLimit != nil && *s.TokenLimit > 0 && s.AllowCodexWorkspaceCredits != nil && *s.AllowCodexWorkspaceCredits
 }
 
 type Project struct {
