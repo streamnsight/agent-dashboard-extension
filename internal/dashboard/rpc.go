@@ -38,7 +38,7 @@ type rpcSocket struct {
 	onEvent func(*rpcSocket, rpcMessage)
 }
 
-func dialRPC(ctx context.Context, socket string, onEvent func(*rpcSocket, rpcMessage)) (*rpcSocket, error) {
+func dialCodexSocket(ctx context.Context, socket string) (*websocket.Conn, error) {
 	dialer := websocket.Dialer{HandshakeTimeout: 3 * time.Second, NetDialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 		return (&net.Dialer{}).DialContext(ctx, "unix", socket)
 	}}
@@ -50,6 +50,14 @@ func dialRPC(ctx context.Context, socket string, onEvent func(*rpcSocket, rpcMes
 		return nil, err
 	}
 	conn.SetReadLimit(32 << 20)
+	return conn, nil
+}
+
+func dialRPC(ctx context.Context, socket string, onEvent func(*rpcSocket, rpcMessage)) (*rpcSocket, error) {
+	conn, err := dialCodexSocket(ctx, socket)
+	if err != nil {
+		return nil, err
+	}
 	r := &rpcSocket{conn: conn, pending: make(map[string]chan rpcMessage), done: make(chan struct{}), onEvent: onEvent}
 	go r.read()
 	return r, nil

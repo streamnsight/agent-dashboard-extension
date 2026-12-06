@@ -49,6 +49,7 @@
       { "command": "agentDashboard.checkPlan", "title": "Check Plan", "category": "Agent Dashboard" },
       { "command": "agentDashboard.publishPlan", "title": "Publish Plan", "category": "Agent Dashboard" },
       { "command": "agentDashboard.globalPlan", "title": "Open Global Plan", "category": "Agent Dashboard" },
+      { "command": "agentDashboard.codexSidebar", "title": "Connect or Disconnect Codex Sidebar", "category": "Agent Dashboard" },
       { "command": "agentDashboard.discoverySetup", "title": "Set Up Codex Discovery", "category": "Agent Dashboard" },
       { "command": "agentDashboard.planningInstructions", "title": "Open Planning Instructions", "category": "Agent Dashboard" }
     ],

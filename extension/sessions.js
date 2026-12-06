@@ -33,14 +33,14 @@ class Sessions {
     if (!session?.id) return false;
     if (session.agent === 'codex') {
       if (session.owned) {
-        if (options.review && !options.terminal) return false;
+        if (!options.terminal) {
+          if (await this.sharedCodex(runtime)) return this.codexSidebar(session.id);
+          if (options.card) return false;
+        }
         return this.terminal(session, runtime.codex, ['resume', '--remote', `unix://${runtime.codexSocket}`, session.id]);
       }
       if (!options.terminal && session.launcher === 'codex-vscode' && vscode.extensions?.getExtension('openai.chatgpt')) {
-        const uri = vscode.Uri.parse(`${vscode.env.uriScheme}://openai.chatgpt/local/${encodeURIComponent(session.id)}`);
-        await vscode.commands.executeCommand('chatgpt.openSidebar');
-        await vscode.commands.executeCommand('vscode.open', await vscode.env.asExternalUri(uri));
-        return true;
+        return this.codexSidebar(session.id);
       }
       if (session.launcher === 'codex-daemon' && runtime.codexDaemonSocket) {
         const endpoint = await fs.realpath(runtime.codexDaemonSocket).catch(() => null);
@@ -89,6 +89,28 @@ class Sessions {
       return this.terminal(session, runtime.claude, ['--resume', session.id, '--permission-mode', 'manual']);
     }
     return false;
+  }
+
+  async sharedCodex(runtime) {
+    if (!runtime?.codexSocket || !vscode.extensions?.getExtension('openai.chatgpt')) return false;
+    try {
+      const marker = path.join(path.dirname(runtime.codexSocket), `codex-sidebar-${process.pid}`);
+      const info = await fs.stat(marker);
+      if (info.mtimeMs < Date.now() - process.uptime() * 1000 - 1000) return false;
+      const pid = Number(await fs.readFile(marker, 'utf8'));
+      if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+      process.kill(pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async codexSidebar(id) {
+    const uri = vscode.Uri.parse(`${vscode.env.uriScheme}://openai.chatgpt/local/${encodeURIComponent(id)}`);
+    await vscode.commands.executeCommand('chatgpt.openSidebar');
+    await vscode.commands.executeCommand('vscode.open', await vscode.env.asExternalUri(uri));
+    return true;
   }
 
   trust(run, runtime) {

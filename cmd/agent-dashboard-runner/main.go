@@ -54,6 +54,8 @@ func run(args []string) error {
 			return err
 		}
 		return dashboard.SaveHook(*dataDir, input)
+	case "codex-sidebar":
+		return dashboard.CodexSidebar(*dataDir, *codex, flags.Args())
 	default:
 		return fmt.Errorf("unknown runner command %q", args[0])
 	}

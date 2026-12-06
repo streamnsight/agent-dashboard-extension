@@ -50,8 +50,8 @@ test('a runner-owned Codex thread reuses its terminal on the original App Server
   const launcher = createLauncher(vscode);
   const session = { id: 'original-thread', agent: 'codex', launcher: 'codex-app-server', owned: true, status: 'waiting', cwd: '/task/worktree' };
   const runtime = { codex: '/bin/codex', codexSocket: '/runner/codex.sock' };
-  assert.equal(await launcher.open(session, runtime, { review: true }), false);
-  assert.equal(await launcher.open(session, runtime, { review: true, terminal: true }), true);
+  assert.equal(await launcher.open(session, runtime, { card: true }), false);
+  assert.equal(await launcher.open(session, runtime, { card: true, terminal: true }), true);
   assert.equal(await createLauncher(vscode).open({ ...session, status: 'active' }, runtime), true);
   assert.equal(terminals.length, 1);
   const launch = terminals[0].creationOptions;
@@ -73,12 +73,29 @@ test('a runner-owned Codex review falls back to board details while native IDE c
   });
   const session = { id: 'original-thread', agent: 'codex' };
   for (const status of ['idle', 'done', 'failed', 'waiting']) {
-    assert.equal(await launcher.open({ ...session, owned: true, status }, {}, { review: true }), false);
+    assert.equal(await launcher.open({ ...session, owned: true, status }, {}, { card: true }), false);
   }
   assert.deepEqual(calls, []);
-  assert.equal(await launcher.open({ ...session, launcher: 'codex-vscode', status: 'idle' }, {}, { review: true }), true);
+  assert.equal(await launcher.open({ ...session, launcher: 'codex-vscode', status: 'idle' }, {}, { card: true }), true);
   assert.deepEqual(calls, [
     ['chatgpt.openSidebar'], ['vscode.open', 'vscode://openai.chatgpt/local/original-thread?windowId=2']
+  ]);
+});
+
+test('managed task cards open the exact thread only when this window shares its Codex App Server', async () => {
+  const calls = [];
+  const launcher = createLauncher({
+    window: { onDidCloseTerminal: () => ({ dispose() {} }), createTerminal: () => assert.fail('opened a terminal') },
+    commands: { executeCommand: async (...args) => calls.push(args) },
+    Uri: { parse: uri => uri },
+    env: { uriScheme: 'vscode', asExternalUri: async uri => uri + '?windowId=3' }
+  });
+  const session = { id: 'managed-thread', agent: 'codex', owned: true, status: 'active' };
+  assert.equal(await launcher.open(session, {}, { card: true }), false);
+  launcher.sharedCodex = async runtime => runtime.codexSocket === '/shared/codex.sock';
+  assert.equal(await launcher.open(session, { codexSocket: '/shared/codex.sock' }, { card: true }), true);
+  assert.deepEqual(calls, [
+    ['chatgpt.openSidebar'], ['vscode.open', 'vscode://openai.chatgpt/local/managed-thread?windowId=3']
   ]);
 });
 

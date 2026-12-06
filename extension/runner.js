@@ -80,20 +80,9 @@ class Runner {
       throw new Error('This Agent Dashboard VSIX runs on Apple silicon macOS.');
     }
     const directory = path.dirname(await this.workspaceFile());
-    const binDir = path.join(directory, 'bin');
+    const target = await this.installBundledRunner(directory);
     const logs = path.join(directory, 'logs');
-    await fs.mkdir(binDir, { recursive: true, mode: 0o700 });
     await fs.mkdir(logs, { recursive: true, mode: 0o700 });
-    const source = path.join(this.extensionPath, 'dist', 'agent-dashboard-runner');
-    const target = path.join(binDir, 'agent-dashboard-runner');
-    const temporary = `${target}.${crypto.randomUUID()}`;
-    try {
-      await fs.copyFile(source, temporary);
-      await fs.chmod(temporary, 0o700);
-      await fs.rename(temporary, target);
-    } finally {
-      await fs.rm(temporary, { force: true });
-    }
 
     const args = ['serve', '--data-dir', directory];
     for (const [agent, executable] of Object.entries(this.configuredAgents())) {
@@ -115,6 +104,21 @@ class Runner {
       await new Promise(resolve => setTimeout(resolve, 150));
     }
     throw new Error(`The runner could not start. See ${path.join(logs, 'runner.log')}.`);
+  }
+
+  async installBundledRunner(directory) {
+    const binDir = path.join(directory, 'bin');
+    await fs.mkdir(binDir, { recursive: true, mode: 0o700 });
+    const target = path.join(binDir, 'agent-dashboard-runner');
+    const temporary = `${target}.${crypto.randomUUID()}`;
+    try {
+      await fs.copyFile(path.join(this.extensionPath, 'dist', 'agent-dashboard-runner'), temporary);
+      await fs.chmod(temporary, 0o700);
+      await fs.rename(temporary, target);
+    } finally {
+      await fs.rm(temporary, { force: true });
+    }
+    return target;
   }
 }
 

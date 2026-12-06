@@ -23,6 +23,7 @@ function activate(context) {
     publishPlan: () => controller.checkPlan(),
     globalPlan: () => controller.openFile(path.join(controller.runner.dataDir, 'GLOBAL_PLAN.md')),
     discoverySetup: () => controller.discoverySetup(),
+    codexSidebar: () => controller.configureCodexSidebar(),
     planningInstructions: () => controller.openFile(path.join(context.extensionPath, 'templates', 'AGENTS.md'))
   };
   for (const [name, action] of Object.entries(commands)) {
@@ -360,6 +361,42 @@ class Dashboard {
     void vscode.window.showInformationMessage('Merge these hooks into your Codex hooks.json to observe sessions from other Codex clients.');
   }
 
+  async configureCodexSidebar() {
+    const codex = vscode.extensions.getExtension('openai.chatgpt');
+    if (!codex) throw new Error('Install the official Codex VS Code extension to connect its sidebar.');
+    const directory = path.dirname(await this.runner.workspaceFile());
+    const launcher = path.join(directory, 'bin', 'codex-sidebar');
+    const config = vscode.workspace.getConfiguration('chatgpt');
+    const previous = config.inspect('cliExecutable')?.globalValue;
+    const enabled = previous === launcher;
+    const action = enabled ? 'Disconnect & Reload' : 'Connect & Reload';
+    const message = enabled
+      ? 'Restore the prior Codex CLI setting for VS Code and reload this window?'
+      : 'Use Codex’s experimental CLI setting to share one App Server with Agent Dashboard? This setting applies to all VS Code windows when they reload.';
+    if (await vscode.window.showInformationMessage(message, { modal: true }, action) !== action) return;
+    const restoreKey = 'previousCodexSidebarExecutable';
+    if (enabled) {
+      await config.update('cliExecutable', this.context.globalState.get(restoreKey), vscode.ConfigurationTarget.Global);
+      await this.context.globalState.update(restoreKey, undefined);
+    } else {
+      await this.runner.start();
+      const runner = await this.runner.installBundledRunner(directory);
+      const executable = previous || path.join(codex.extensionPath, 'bin', 'macos-aarch64', 'codex');
+      const args = [runner, 'codex-sidebar', '--data-dir', directory, '--codex', executable, '--'];
+      const command = args.map(arg => "'" + arg.replaceAll("'", "'\\''") + "'").join(' ');
+      const temporary = `${launcher}.${crypto.randomUUID()}`;
+      try {
+        await fs.writeFile(temporary, `#!/bin/sh\nexec ${command} "$@"\n`, { mode: 0o700, flag: 'wx' });
+        await fs.rename(temporary, launcher);
+      } finally {
+        await fs.rm(temporary, { force: true });
+      }
+      await this.context.globalState.update(restoreKey, previous);
+      await config.update('cliExecutable', launcher, vscode.ConfigurationTarget.Global);
+    }
+    await vscode.commands.executeCommand('workbench.action.reloadWindow');
+  }
+
   async showDetails(connection, key, open = true) {
     const task = connection.state?.tasks[key];
     if (!task) return;
@@ -371,9 +408,10 @@ class Dashboard {
     connection.fetchingDetail = request;
     try {
       const session = run?.sessionId ? connection.state.sessions[`${run.agent}:${run.sessionId}`] : null;
-      if (open) await this.post(connection, { type: 'details', open: true, key, task, run, details: { session } });
+      const codexSidebar = session?.agent === 'codex' && session.owned && await this.sessions.sharedCodex(await this.runner.health());
+      if (open) await this.post(connection, { type: 'details', open: true, key, task, run, details: { session, codexSidebar } });
       const details = run?.sessionId ? await this.runner.call('details', { taskKey: key }).catch(() => ({ session })) : {};
-      if (connection.detail === key && connection.fetchingDetail === request) await this.post(connection, { type: 'details', key, task, run, details });
+      if (connection.detail === key && connection.fetchingDetail === request) await this.post(connection, { type: 'details', key, task, run, details: { ...details, codexSidebar } });
     } finally {
       if (connection.fetchingDetail === request) connection.fetchingDetail = false;
     }
@@ -384,8 +422,7 @@ class Dashboard {
     const session = run?.sessionId && connection.state.sessions[`${run.agent}:${run.sessionId}`];
     const projectPath = task.source === 'imported' ? connection.state?.projects[task.projectId]?.path : undefined;
     const runtime = await this.runner.health();
-    const review = task.status === 'review';
-    if (session && runtime && await this.sessions.open(session, runtime, { terminal, review, projectPath, boardColumn: connection.panel.viewColumn })) return;
+    if (session && runtime && await this.sessions.open(session, runtime, { terminal, card: true, projectPath, boardColumn: connection.panel.viewColumn })) return;
     if (run && task.reviewKind === 'trust' && runtime) return this.sessions.trust(run, runtime);
     return this.showDetails(connection, task.key);
   }

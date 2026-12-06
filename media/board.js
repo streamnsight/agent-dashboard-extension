@@ -316,9 +316,9 @@ function renderDetails(task, run, details) {
   const actions = node('div', 'actions detail-actions');
   const session = details?.session;
   const live = ['active', 'waiting'].includes(session?.status);
-  const managedCodexReview = task.status === 'review' && run?.agent === 'codex' && !run.imported;
-  if ((run?.sessionId && !managedCodexReview) || task.reviewKind === 'trust') actions.append(button(task.reviewKind === 'trust' ? 'Open Claude Code to Trust Worktree' : 'Open Session', () => send('session', { taskKey: task.key }), 'primary'));
-  if ((managedCodexReview && run.sessionId) || (session?.launcher === 'codex-vscode' && !live)) {
+  const managedCodex = run?.agent === 'codex' && !run.imported;
+  if ((run?.sessionId && (!managedCodex || details?.codexSidebar)) || task.reviewKind === 'trust') actions.append(button(task.reviewKind === 'trust' ? 'Open Claude Code to Trust Worktree' : 'Open Session', () => send('session', { taskKey: task.key }), 'primary'));
+  if ((managedCodex && run.sessionId) || (session?.launcher === 'codex-vscode' && !live)) {
     actions.append(button('Open in Terminal', () => send('session', { taskKey: task.key, terminal: true })));
   }
   if (run?.worktree) actions.append(button('View Changes', () => send('changes', { taskKey: task.key })), button('Open Worktree', () => send('worktree', { taskKey: task.key })));
