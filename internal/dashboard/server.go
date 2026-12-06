@@ -141,6 +141,7 @@ type apiRequest struct {
 	Reply                 Reply    `json:"reply"`
 	CodexApprovalReviewer string   `json:"codexApprovalReviewer"`
 	RefreshCost           bool     `json:"refreshCost"`
+	Instructions          string   `json:"instructions"`
 	acceptance
 }
 
@@ -204,7 +205,7 @@ func (api *localAPI) invoke(ctx context.Context, in apiRequest) (any, error) {
 	case "resetBudget":
 		return nil, e.resetTokenBudget(ctx)
 	case "planning":
-		return e.Planning(ctx, in.ProjectID, in.Agent, in.SessionID, in.Replace)
+		return e.Planning(ctx, in.ProjectID, in.Agent, in.SessionID, in.Instructions, in.Replace)
 	case "planningChoices":
 		return e.SessionsForPlanning(ctx, in.ProjectID)
 	case "details":

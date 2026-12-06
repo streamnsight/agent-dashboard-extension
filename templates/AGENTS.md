@@ -1,8 +1,32 @@
 # Agent Dashboard project planning
 
-- Draft product decisions, dependencies, and acceptance criteria in this project's `PLAN.md`.
-- Place executable work beneath one `## Tasks` heading. Use `### TASK-01 Clear title` with a unique, stable ID for each task.
-- Describe the work and list verifiable bullets under `#### Acceptance criteria`.
-- Use `- Depends on: TASK-02, TASK-03` for prerequisites in this project, or `- Depends on: none`.
-- Supply `- Agent: codex` or `- Agent: claude` only to override the project's default agent.
-- Open **Check Plan** to find structural errors. When the draft is ready for review, ask the human to review the preview and click **Publish Plan** to activate it.
+- Start with the user's planning brief. Clarify open questions about the goal, scope, and how to verify the result.
+- Read the project's `PLAN.md` and apply the brief to the existing draft. Reuse IDs for tasks you revise and keep planning edits in that file.
+- Place executable work under a single `## Tasks` heading. Use `### TASK-01 Clear title` with a unique ID that stays the same across revisions.
+- List prerequisites as `- Depends on: TASK-01, TASK-02`, or use `- Depends on: none`. Reference IDs in this plan and keep the dependency graph acyclic.
+- Describe the work and put observable outcomes or checks in bullets under `#### Acceptance criteria`. Place dependency and agent fields above that heading. Use `- Agent: codex` or `- Agent: claude` only to override the project's default agent.
+- Save the draft and ask the user to click **Check Plan**. Fix any reported issues in `PLAN.md`. The user reviews the preview and clicks **Publish Plan** when ready to activate the tasks.
+
+```markdown
+## Tasks
+
+### TASK-01 Add a health endpoint
+
+- Depends on: none
+
+Expose application readiness at `/health`.
+
+#### Acceptance criteria
+
+- `GET /health` returns HTTP 200 when the application is ready.
+
+### TASK-02 Configure the readiness probe
+
+- Depends on: TASK-01
+
+Configure deployment readiness checks to use `/health`.
+
+#### Acceptance criteria
+
+- The deployment keeps traffic away from instances whose readiness checks fail.
+```

@@ -21,12 +21,13 @@ type Provider interface {
 }
 
 type Launch struct {
-	RunID     string
-	Token     string
-	Title     string
-	Directory string
-	Prompt    string
-	project   *Project
+	RunID        string
+	Token        string
+	Title        string
+	Directory    string
+	Prompt       string
+	Instructions string
+	project      *Project
 }
 
 type Reply struct {

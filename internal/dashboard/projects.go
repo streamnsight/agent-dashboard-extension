@@ -32,22 +32,9 @@ func (s *Store) Register(ctx context.Context, dir, agent string) (Project, error
 	if err != nil {
 		return Project{}, err
 	}
-	if gitRoot, err := gitText(ctx, root, "rev-parse", "--show-toplevel"); err == nil {
-		if root, err = canonicalDirectory(gitRoot); err != nil {
-			return Project{}, err
-		}
-	}
 	state, err := s.Read(ctx)
 	if err != nil {
 		return Project{}, err
-	}
-	for _, run := range state.Runs {
-		if run.Worktree == root && !run.Imported {
-			if task := state.Tasks[run.TaskKey]; task != nil && state.Projects[task.ProjectID] != nil {
-				root = state.Projects[task.ProjectID].Path
-				break
-			}
-		}
 	}
 	if err := createFile(filepath.Join(root, "PLAN.md"), []byte(DraftTemplate)); err != nil {
 		return Project{}, fmt.Errorf("create plan: %w", err)
@@ -239,6 +226,15 @@ func resolveProject(ctx context.Context, state State, directory string) *Project
 	if err != nil {
 		return nil
 	}
+	var closest *Project
+	for _, project := range state.Projects {
+		if project.Path == dir {
+			return project
+		}
+		if inside(project.Path, dir) && (closest == nil || len(project.Path) > len(closest.Path)) {
+			closest = project
+		}
+	}
 	for _, run := range state.Runs {
 		if run.Worktree == dir || (!run.Imported && inside(run.Worktree, dir)) {
 			if task := state.Tasks[run.TaskKey]; task != nil && state.Projects[task.ProjectID] != nil {
@@ -246,26 +242,21 @@ func resolveProject(ctx context.Context, state State, directory string) *Project
 			}
 		}
 	}
-	var closest *Project
-	for _, project := range state.Projects {
-		if inside(project.Path, dir) && (closest == nil || len(project.Path) > len(closest.Path)) {
-			closest = project
-		}
-	}
 	if closest != nil || len(state.Projects) == 0 {
 		return closest
 	}
-	common, err := gitText(ctx, dir, "rev-parse", "--path-format=absolute", "--git-common-dir")
-	if err != nil {
+	common, prefix := gitLocation(ctx, dir)
+	if common == "" {
 		return nil
 	}
+	var bestPrefix string
 	for _, project := range state.Projects {
-		projectCommon, err := gitText(ctx, project.Path, "rev-parse", "--path-format=absolute", "--git-common-dir")
-		if err == nil && common == projectCommon {
-			return project
+		projectCommon, projectPrefix := gitLocation(ctx, project.Path)
+		if common == projectCommon && strings.HasPrefix(prefix, projectPrefix) && (closest == nil || len(projectPrefix) > len(bestPrefix)) {
+			closest, bestPrefix = project, projectPrefix
 		}
 	}
-	return nil
+	return closest
 }
 
 func prerequisites(state State, task *Task) []string {

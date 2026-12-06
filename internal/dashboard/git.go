@@ -38,6 +38,15 @@ func gitText(ctx context.Context, root string, args ...string) (string, error) {
 	return strings.TrimSpace(string(out)), err
 }
 
+func gitLocation(ctx context.Context, directory string) (commonDir, prefix string) {
+	out, err := gitOutput(ctx, directory, "rev-parse", "--path-format=absolute", "--git-common-dir", "--show-prefix")
+	if err != nil {
+		return "", ""
+	}
+	commonDir, prefix, _ = strings.Cut(strings.TrimSuffix(string(out), "\n"), "\n")
+	return commonDir, prefix
+}
+
 func defaultIntegration(ctx context.Context, root string) string {
 	for _, branch := range []string{"dev", "main", "master"} {
 		if _, err := gitText(ctx, root, "show-ref", "--verify", "refs/heads/"+branch); err == nil {
@@ -170,7 +179,7 @@ func verifyIntegration(ctx context.Context, project *Project, run *Run, commit, 
 	}
 	args := []string{"diff", "--quiet", last, accepted, "--"}
 	for _, file := range files {
-		args = append(args, ":(literal)"+file.Path)
+		args = append(args, ":(top,literal)"+file.Path)
 	}
 	if _, err := gitOutput(ctx, project.Path, args...); err != nil {
 		return "", errors.New("the accepted commit does not contain the reviewed worktree changes")

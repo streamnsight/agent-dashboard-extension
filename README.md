@@ -7,7 +7,7 @@ Agent Dashboard tracks local Codex and Claude Code work in VS Code. The Global B
 1. In VS Code, run **Extensions: Install from VSIX** and choose `agent-dashboard-darwin-arm64.vsix`.
 2. Use Codex, Claude Code, or both. On Apple silicon, the runner can use the Codex executable bundled with the official VS Code extension or the ChatGPT desktop app in `/Applications`. Sign in to Codex with ChatGPT or to Claude Code with your Claude subscription. Set the executable path in VS Code Settings if the runner can't find your agent. [Codex CLI](https://learn.chatgpt.com/docs/cli) · [Claude Code setup](https://code.claude.com/docs/en/setup)
 3. Click the **Agent Dashboard** icon in the left Activity Bar, then click **Open Board** to show the Kanban board in the center editor. Click **Start Runner** if prompted. You can also open the board from the status bar or run **Agent Dashboard: Open Board** from the Command Palette. Run **Agent Dashboard: Open Master Workspace** for a separate window with all projects.
-4. Click **New Project Plan**, select a repository or create a folder, and choose your agent. Use **Planning Chat** to return to the saved conversation. The master workspace can display any folders you add to its Explorer.
+4. Click **New Project Plan**, select a folder or create one, and choose your agent. The dashboard opens that folder's `PLAN.md` and loads the planning instructions into the new chat. Read the guide beside the chat, then send your planning brief. Use **Planning Chat** to return to the saved conversation. The master workspace can display any folders you add to its Explorer.
 
 The runner starts as a separate local process and keeps dispatching while VS Code is closed and the Mac is awake. Use **Agent Dashboard: Stop Runner** to stop the scheduler. You can view a project board by running **Agent Dashboard: Open Board** in that project's folder or worktree.
 
@@ -15,7 +15,7 @@ After installing an updated VSIX, use **Stop Runner** and **Start Runner** when 
 
 ## Publish work and review it
 
-**Check Plan** previews the saved `PLAN.md`, reports validation issues by line, and shows what cards would change. **Publish Plan** activates that exact revision. The command **Agent Dashboard: Open Planning Instructions** provides guidance you can add to a project's `AGENTS.md`.
+**Check Plan** previews the saved `PLAN.md`, reports validation issues by line, and shows what cards would change. **Publish Plan** activates that exact revision. When you use **More → Pin Planning Chat** with an existing chat, the dashboard opens the guide for you to copy into that conversation. Reopen the guide from **More → Planning Instructions** or the **Agent Dashboard: Open Planning Instructions** command.
 
 Enable dispatch in the board's settings after checking the billing settings for the agents your tasks use. Workers start only for published TODO cards whose prerequisites are Done. The local queue check starts zero workers when the queue is empty or every card is blocked. The default maximum is five concurrent agents across all projects. Repositories need an initial commit and an integration branch before the runner can create worktrees.
 
