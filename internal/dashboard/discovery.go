@@ -49,7 +49,7 @@ func (e *Engine) applySnapshot(ctx context.Context, snapshot providerSnapshot) e
 				if previous.FromHook && !session.FromHook && session.Status == SessionUnknown && fresh(previous.Updated) {
 					session.FromHook, session.Status, session.Reason, session.Updated = true, previous.Status, previous.Reason, previous.Updated
 				}
-				if session.FromHook && previous.FromHook && session.Updated < previous.Updated {
+				if session.Updated < previous.Updated && (previous.Owned || (session.FromHook && previous.FromHook)) {
 					continue
 				}
 			}

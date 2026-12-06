@@ -175,6 +175,30 @@ func TestCodexApprovalShowsOnlySupportedOfferedDecisions(t *testing.T) {
 	}
 }
 
+func TestCodexNativeFollowUpUpdatesReviewCardBeforeNextPoll(t *testing.T) {
+	ctx := context.Background()
+	store, _ := testStore(t)
+	engine := NewEngine(store, ProviderConfig{})
+	const thread = "worker-thread"
+	const task = "project:TEST-01"
+	previous := Session{ID: thread, Agent: CodexAgent, Owned: true, Managed: true, Status: SessionDone, Updated: nowMillis() - 1000}
+	must(t, store.Change(ctx, func(state *State) error {
+		state.Tasks[task] = &Task{Key: task, RunID: "run", Status: Review, ReviewKind: "final"}
+		state.Runs["run"] = &Run{ID: "run", TaskKey: task, Agent: CodexAgent, SessionID: thread, Phase: phaseReview}
+		state.Sessions[sessionKey(CodexAgent, thread)] = &previous
+		return nil
+	}))
+	codex := engine.providers[CodexAgent].(*Codex)
+	codex.event(nil, rpcMessage{Method: "turn/started", Params: json.RawMessage(`{"threadId":"worker-thread","turn":{"id":"native-follow-up","status":"inProgress"}}`)})
+	if state := readState(t, store); state.Tasks[task].Status != InProgress || state.Runs["run"].Phase != phaseActive {
+		t.Fatal("the native turn should make the original card In Progress before the next inventory check")
+	}
+	must(t, engine.applySnapshot(ctx, providerSnapshot{agent: CodexAgent, sessions: []Session{previous}}))
+	if state := readState(t, store); state.Tasks[task].Status != InProgress {
+		t.Fatal("an inventory response from before the turn started should not move it back to Review")
+	}
+}
+
 func TestProviderSubscriptionAndClaudeInventory(t *testing.T) {
 	var credits, exhausted, available codexQuota
 	must(t, json.Unmarshal([]byte(`{"rateLimits":{"credits":{"hasCredits":true}}}`), &credits))

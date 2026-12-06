@@ -509,6 +509,9 @@ func (c *Codex) Details(ctx context.Context, session Session) (SessionDetails, e
 	if err != nil {
 		return SessionDetails{Session: session}, nil
 	}
+	if session.Owned && session.Managed {
+		c.restoreSubscription(ctx, client, session.ID)
+	}
 	result, err := c.readThread(ctx, client, session, true)
 	if err != nil {
 		result = SessionDetails{Session: session}

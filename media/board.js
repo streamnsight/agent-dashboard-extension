@@ -310,8 +310,11 @@ function renderDetails(task, run, details) {
     body.append(node('h3', '', 'Acceptance criteria'), criteria);
   }
   const actions = node('div', 'actions detail-actions');
-  if (run?.sessionId || task.reviewKind === 'trust') actions.append(button(task.reviewKind === 'trust' ? 'Open Claude Code to Trust Worktree' : 'Open Session', () => send('session', { taskKey: task.key }), 'primary'));
-  if (details?.session?.launcher === 'codex-vscode' && !['active', 'waiting'].includes(details.session.status)) {
+  const session = details?.session;
+  const live = ['active', 'waiting'].includes(session?.status);
+  const managedCodexReview = task.status === 'review' && session?.agent === 'codex' && session.owned;
+  if ((run?.sessionId && !(managedCodexReview && live)) || task.reviewKind === 'trust') actions.append(button(task.reviewKind === 'trust' ? 'Open Claude Code to Trust Worktree' : 'Open Session', () => send('session', { taskKey: task.key }), 'primary'));
+  if (managedCodexReview || (session?.launcher === 'codex-vscode' && !live)) {
     actions.append(button('Open in Terminal', () => send('session', { taskKey: task.key, terminal: true })));
   }
   if (run?.worktree) actions.append(button('View Changes', () => send('changes', { taskKey: task.key })), button('Open Worktree', () => send('worktree', { taskKey: task.key })));

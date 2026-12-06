@@ -32,7 +32,16 @@ class Sessions {
   async open(session, runtime, options = {}) {
     if (!session?.id) return false;
     if (session.agent === 'codex') {
+      const saved = ['done', 'failed', 'idle'].includes(session.status);
+      if (!options.terminal && (session.launcher === 'codex-vscode' || (options.review && session.owned && saved)) &&
+          vscode.extensions?.getExtension('openai.chatgpt')) {
+        const uri = vscode.Uri.parse(`${vscode.env.uriScheme}://openai.chatgpt/local/${encodeURIComponent(session.id)}`);
+        await vscode.commands.executeCommand('chatgpt.openSidebar');
+        await vscode.commands.executeCommand('vscode.open', await vscode.env.asExternalUri(uri));
+        return true;
+      }
       if (session.owned) {
+        if (options.review && !options.terminal) return false;
         return this.terminal(session, runtime.codex, ['resume', '--remote', `unix://${runtime.codexSocket}`, session.id]);
       }
       if (session.launcher === 'codex-daemon' && runtime.codexDaemonSocket) {
@@ -41,17 +50,13 @@ class Sessions {
           return this.terminal(session, runtime.codex, ['resume', '--remote', `unix://${endpoint}`, session.id]);
         }
       }
-      if (!options.terminal && session.launcher === 'codex-vscode' && vscode.extensions.getExtension('openai.chatgpt')) {
-        const uri = vscode.Uri.parse(`${vscode.env.uriScheme}://openai.chatgpt/local/${encodeURIComponent(session.id)}`);
-        if (await vscode.env.openExternal(await vscode.env.asExternalUri(uri))) return true;
-      }
       if (!options.terminal && session.launcher === 'codex-desktop') {
         const uri = vscode.Uri.parse(`codex://threads/${encodeURIComponent(session.id)}`);
         if (await vscode.env.openExternal(uri)) return true;
       }
       // Commencing a second client for an outside live Codex CLI thread can contend with the original.
       if (session.status === 'active' || session.status === 'waiting') return false;
-      if (options.terminal || ['done', 'failed', 'idle'].includes(session.status)) {
+      if (options.terminal || saved) {
         return this.terminal(session, runtime.codex, ['resume', session.id]);
       }
       return false;
@@ -96,6 +101,13 @@ class Sessions {
   terminal(session, shellPath, shellArgs) {
     const key = `${session.agent}:${session.id}`;
     let terminal = this.terminals.get(key);
+    if (!terminal || terminal.exitStatus) {
+      terminal = vscode.window.terminals?.find(candidate => {
+        const launch = candidate.creationOptions;
+        return !candidate.exitStatus && launch?.shellPath === shellPath && Array.isArray(launch.shellArgs) &&
+          launch.shellArgs.length === shellArgs.length && launch.shellArgs.every((arg, index) => arg === shellArgs[index]);
+      });
+    }
     if (!terminal) {
       const env = session.agent === 'claude' ? {
         ANTHROPIC_API_KEY: null, ANTHROPIC_AUTH_TOKEN: null, ANTHROPIC_BASE_URL: null, CLAUDE_CODE_OAUTH_TOKEN: null,
@@ -105,8 +117,8 @@ class Sessions {
         name: session.title || (session.agent === 'codex' ? 'Codex' : 'Claude Code'), shellPath, shellArgs,
         cwd: session.cwd || undefined, env, location: { viewColumn: vscode.ViewColumn.Beside, preserveFocus: false }
       });
-      this.terminals.set(key, terminal);
     }
+    this.terminals.set(key, terminal);
     terminal.show();
     return true;
   }

@@ -1,10 +1,13 @@
 package dashboard
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"slices"
 	"strings"
+	"time"
 )
 
 var codexApprovalDecisions = []string{"accept", "decline", "cancel"}
@@ -47,6 +50,7 @@ func (c *Codex) event(client *rpcSocket, message rpcMessage) {
 	}
 	c.eventsMu.Lock()
 	entry := c.threadEvents(event.ThreadID)
+	becameActive := false
 	if len(message.ID) != 0 {
 		request := requestFrom(message, client)
 		entry.requests[request.ID] = request
@@ -55,7 +59,9 @@ func (c *Codex) event(client *rpcSocket, message rpcMessage) {
 	} else {
 		switch message.Method {
 		case "turn/started":
+			clear(entry.requests)
 			entry.status, entry.reason = SessionActive, ""
+			becameActive = true
 		case "turn/completed":
 			entry.status, entry.reason = SessionDone, ""
 			if event.Turn.Status == "failed" || event.Turn.Status == "interrupted" {
@@ -93,6 +99,7 @@ func (c *Codex) event(client *rpcSocket, message rpcMessage) {
 			delete(entry.requests, string(event.Request))
 			if len(entry.requests) == 0 && entry.status == SessionWaiting {
 				entry.status, entry.reason = SessionActive, ""
+				becameActive = true
 			}
 		case "item/agentMessage/delta", "item/commandExecution/outputDelta":
 			if event.ItemID != "" {
@@ -113,8 +120,30 @@ func (c *Codex) event(client *rpcSocket, message rpcMessage) {
 		}
 	}
 	c.eventsMu.Unlock()
+	if becameActive {
+		c.recordTurnActive(event.ThreadID)
+	}
 	if c.signal != nil && !strings.HasSuffix(message.Method, "/delta") && !strings.HasSuffix(message.Method, "Delta") {
 		c.signal()
+	}
+}
+
+func (c *Codex) recordTurnActive(threadID string) {
+	if c.store == nil {
+		return
+	}
+	updated := nowMillis()
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	if err := c.store.Change(ctx, func(state *State) error {
+		session := state.Sessions[sessionKey(CodexAgent, threadID)]
+		if session == nil || !session.Owned || !session.Managed || session.Updated > updated {
+			return nil
+		}
+		session.Status, session.Reason, session.Updated = SessionActive, "", updated
+		return recordObservation(state, *session, "")
+	}); err != nil {
+		slog.Warn("record active Codex turn", "error", err)
 	}
 }
 

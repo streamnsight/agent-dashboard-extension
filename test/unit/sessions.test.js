@@ -35,26 +35,49 @@ test('a discovered Codex desktop card links to the exact live thread', async () 
 test('a runner-owned Codex thread reuses its terminal on the original App Server', async () => {
   const terminals = [];
   let reveals = 0;
-  const launcher = createLauncher({
+  const vscode = {
     window: {
+      terminals,
       onDidCloseTerminal: () => ({ dispose() {} }),
       createTerminal(options) {
-        terminals.push(options);
-        return { show: () => reveals++ };
+        const terminal = { creationOptions: options, show: () => reveals++ };
+        terminals.push(terminal);
+        return terminal;
       }
     },
     ViewColumn: { Beside: -2 }
-  });
+  };
+  const launcher = createLauncher(vscode);
   const session = { id: 'original-thread', agent: 'codex', launcher: 'codex-app-server', owned: true, status: 'waiting', cwd: '/task/worktree' };
   const runtime = { codex: '/bin/codex', codexSocket: '/runner/codex.sock' };
-  assert.equal(await launcher.open(session, runtime), true);
-  assert.equal(await launcher.open({ ...session, status: 'active' }, runtime), true);
+  assert.equal(await launcher.open(session, runtime, { review: true }), false);
+  assert.equal(await launcher.open(session, runtime, { review: true, terminal: true }), true);
+  assert.equal(await createLauncher(vscode).open({ ...session, status: 'active' }, runtime), true);
   assert.equal(terminals.length, 1);
-  assert.deepEqual(terminals[0].shellArgs, ['resume', '--remote', 'unix:///runner/codex.sock', session.id]);
-  assert.equal(terminals[0].shellPath, runtime.codex);
-  assert.equal(terminals[0].cwd, session.cwd);
-  assert.equal(terminals[0].location.viewColumn, -2);
+  const launch = terminals[0].creationOptions;
+  assert.deepEqual(launch.shellArgs, ['resume', '--remote', 'unix:///runner/codex.sock', session.id]);
+  assert.equal(launch.shellPath, runtime.codex);
+  assert.equal(launch.cwd, session.cwd);
+  assert.equal(launch.location.viewColumn, -2);
   assert.equal(reveals, 2);
+});
+
+test('a stopped Codex review opens the exact thread in the current sidebar', async () => {
+  const calls = [];
+  const launcher = createLauncher({
+    window: { onDidCloseTerminal: () => ({ dispose() {} }), createTerminal: () => assert.fail('opened a terminal') },
+    extensions: { getExtension: id => id === 'openai.chatgpt' },
+    commands: { executeCommand: async (...args) => calls.push(args) },
+    Uri: { parse: uri => uri },
+    env: { uriScheme: 'vscode', asExternalUri: async uri => uri + '?windowId=2' }
+  });
+  const session = { id: 'original-thread', agent: 'codex', owned: true, status: 'failed' };
+  assert.equal(await launcher.open(session, {}, { review: true }), true);
+  assert.equal(await launcher.open(session, {}, { review: true }), true);
+  const open = [
+    ['chatgpt.openSidebar'], ['vscode.open', 'vscode://openai.chatgpt/local/original-thread?windowId=2']
+  ];
+  assert.deepEqual(calls, [...open, ...open]);
 });
 
 test('the same Claude terminal stays open when inventory reports the full session ID', async () => {
