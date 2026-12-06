@@ -8,6 +8,7 @@ const columns = [['todo', 'TODO'], ['in_progress', 'In Progress'], ['review', 'R
 const projectId = document.body.dataset.projectId;
 const saved = vscode.getState() || {};
 const collapsed = new Set(saved.collapsed || []);
+const runsByTask = new Map();
 let state = null;
 let overlay = '';
 let detailKey;
@@ -32,6 +33,10 @@ function button(value, action, className = '') {
 function agentName(value) { return value === 'claude' ? 'Claude Code' : 'Codex'; }
 
 function statusName(value) { return columns.find(([id]) => id === value)?.[1] || value; }
+
+function recordedTokens(run) {
+  if (!run.imported && (run.tokensUsed > 0 || run.usage?.reported)) return run.tokensUsed ?? 0;
+}
 
 function stat(name, value, appearance) {
   const item = node('div', `stat ${appearance}`);
@@ -176,7 +181,8 @@ function card(task, project) {
   const meta = node('div', 'card-meta');
   meta.append(node('span', 'task-id', task.spec.id));
   if (task.source === 'imported') meta.append(node('span', '', 'Discovered'));
-  if (run?.tokensUsed > 0) meta.append(node('span', '', `${run.tokensUsed.toLocaleString()} tokens`));
+  const counts = (runsByTask.get(task.key) || []).map(recordedTokens).filter(count => count !== undefined);
+  if (counts.length) meta.append(node('span', '', `${counts.reduce((total, count) => total + count, 0).toLocaleString()} tokens`));
   result.append(meta, button(task.spec.title, () => send('session', { taskKey: task.key }), 'card-title'));
   const reason = state.blocked[task.key] || task.reason;
   if (reason) result.append(node('p', 'card-note', reason));
@@ -295,9 +301,47 @@ function renderPreview(project, plan, title) {
   body.append(actions);
 }
 
+function usageDetails(attempts) {
+  const section = node('section');
+  section.append(node('h3', '', 'Usage'));
+  if (!attempts.length) {
+    section.append(node('p', 'subtle', 'Usage unavailable. This task has no recorded session.'));
+    return section;
+  }
+  const list = node('ul', 'criteria');
+  for (const [index, run] of attempts.entries()) {
+    const item = node('li');
+    const usage = run.imported ? undefined : run.usage;
+    const turns = Object.keys(usage?.turnIds || {}).length;
+    const label = `Attempt ${index + 1} · ${agentName(run.agent)}`;
+    item.append(node('strong', '', turns ? `${label} · ${turns} recorded ${turns === 1 ? 'turn' : 'turns'}` : label));
+    const total = recordedTokens(run);
+    if (total === undefined) {
+      item.append(node('div', 'subtle', run.imported ? 'Usage unavailable for this imported session.' : 'Token usage unavailable.'));
+    } else {
+      const fields = [['inputTokens', 'Input'], ['cachedInputTokens', 'Cached input'], ['outputTokens', 'Output']];
+      const breakdown = fields.filter(([field]) => usage?.[field] != null)
+        .map(([field, name]) => `${name} ${usage[field].toLocaleString()}`);
+      item.append(node('div', 'subtle', [`${total.toLocaleString()} tokens`, ...breakdown].join(' · ')));
+      if (usage?.partial || breakdown.length < fields.length) {
+        item.append(node('div', 'subtle', 'Partial usage. Some token or turn details are unavailable.'));
+      }
+    }
+    for (const cost of usage?.costs || []) {
+      const amount = (cost.amountMicros / 1_000_000).toLocaleString(undefined, { maximumFractionDigits: 6 });
+      item.append(node('div', 'subtle', `${cost.estimated ? 'Estimated cost' : 'Reported cost'} ${amount} ${cost.unit}`));
+    }
+    if (total !== undefined && !usage?.costs?.length) item.append(node('div', 'subtle', 'Cost unavailable.'));
+    list.append(item);
+  }
+  section.append(list);
+  return section;
+}
+
 function renderDetails(task, run, details) {
   if (!task) return;
-  const raw = JSON.stringify([task, run, details]);
+  const attempts = runsByTask.get(task.key) || [];
+  const raw = JSON.stringify([task, run, details, attempts]);
   if (overlay === 'details' && raw === lastDetails) return;
   const draft = new Map(Array.from(drawer.querySelectorAll('[data-draft]')).map(input => [input.dataset.draft, input.value]));
   const focus = document.activeElement?.dataset?.draft;
@@ -310,6 +354,7 @@ function renderDetails(task, run, details) {
     if (task.integration) body.append(node('p', 'subtle', `Integrated at ${task.integration.slice(0, 12)}`));
     if (task.deliverable) body.append(node('p', 'subtle', task.deliverable));
   }
+  if (attempts.length || task.status === 'done') body.append(usageDetails(attempts));
   const spec = run?.spec || task.spec;
   if (spec.description) body.append(node('p', 'preserve', spec.description));
   if (spec.acceptance?.length) {
@@ -436,7 +481,17 @@ function showNotice(text, error) {
 window.addEventListener('message', event => {
   const msg = event.data;
   switch (msg.type) {
-    case 'board': state = msg.state; renderBoard(); break;
+    case 'board':
+      state = msg.state;
+      runsByTask.clear();
+      for (const run of Object.values(state.runs)) {
+        if (!state.tasks[run.taskKey] || (!run.sessionId && !run.tokensUsed)) continue;
+        if (!runsByTask.has(run.taskKey)) runsByTask.set(run.taskKey, []);
+        runsByTask.get(run.taskKey).push(run);
+      }
+      for (const attempts of runsByTask.values()) attempts.sort((a, b) => a.created - b.created || a.id.localeCompare(b.id));
+      renderBoard();
+      break;
     case 'offline': renderOffline(); break;
     case 'preview': renderPreview(msg.projectId, msg.plan, msg.projectName); break;
     case 'details':

@@ -135,6 +135,7 @@ type apiRequest struct {
 	Title       string   `json:"title"`
 	SessionID   string   `json:"sessionId"`
 	Replace     bool     `json:"replace"`
+	RefreshCost bool     `json:"refreshCost"`
 	Revision    string   `json:"revision"`
 	Branch      string   `json:"branch"`
 	Commit      string   `json:"commit"`
@@ -205,7 +206,7 @@ func (api *localAPI) invoke(ctx context.Context, in apiRequest) (any, error) {
 	case "planningChoices":
 		return e.SessionsForPlanning(ctx, in.ProjectID)
 	case "details":
-		return e.Details(ctx, in.TaskKey)
+		return e.Details(ctx, in.TaskKey, in.RefreshCost)
 	case "reply":
 		return nil, e.Reply(ctx, in.TaskKey, in.Reply)
 	case "accept":

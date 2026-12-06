@@ -298,6 +298,9 @@ func (e *Engine) launch(ctx context.Context, run Run) {
 				}
 				delete(state.Sessions, previousKey)
 			}
+			if session.Agent == CodexAgent && session.Owned && run.SessionID == "" && stored.Usage == nil {
+				stored.Usage = &RunUsage{Partial: stored.TokensUsed > 0}
+			}
 			stored.SessionID = session.ID
 			state.Sessions[sessionKey(session.Agent, session.ID)] = &session
 			if session.Status == SessionActive {

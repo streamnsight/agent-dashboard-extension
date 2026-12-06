@@ -359,7 +359,10 @@ class Dashboard {
     try {
       const session = run?.sessionId ? connection.state.sessions[`${run.agent}:${run.sessionId}`] : null;
       if (open) await this.post(connection, { type: 'details', open: true, key, task, run, details: { session } });
-      const details = run?.sessionId ? await this.runner.call('details', { taskKey: key }).catch(() => ({ session })) : {};
+      const refreshCost = open && Object.values(connection.state.runs).some(attempt =>
+        attempt.taskKey === key && attempt.agent === 'codex' && !attempt.imported && attempt.sessionId);
+      const details = run?.sessionId || refreshCost
+        ? await this.runner.call('details', { taskKey: key, refreshCost }).catch(() => ({ session })) : {};
       if (connection.detail === key && connection.fetchingDetail === request) await this.post(connection, { type: 'details', key, task, run, details });
     } finally {
       if (connection.fetchingDetail === request) connection.fetchingDetail = false;

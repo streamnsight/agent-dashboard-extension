@@ -3,7 +3,6 @@ package dashboard
 import (
 	"context"
 	"log/slog"
-	"math"
 	"sync"
 	"time"
 )
@@ -33,31 +32,6 @@ func (e *Engine) resetTokenBudget(ctx context.Context) error {
 		e.Signal()
 	}
 	return err
-}
-
-func (c *Codex) recordTokenUsage(threadID string, total int64) {
-	if c.store == nil || total <= 0 {
-		return
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
-	defer cancel()
-	recorded := false
-	err := c.store.Change(ctx, func(state *State) error {
-		for _, run := range state.Runs {
-			if run.Agent == CodexAgent && !run.Imported && run.SessionID == threadID && total > run.TokensUsed {
-				state.BudgetTokensUsed += min(total-run.TokensUsed, math.MaxInt64-state.BudgetTokensUsed)
-				run.TokensUsed = total
-				recorded = true
-				break
-			}
-		}
-		return nil
-	})
-	if err != nil {
-		slog.Warn("record Codex token usage", "error", err)
-	} else if recorded && c.signal != nil {
-		c.signal()
-	}
 }
 
 func (e *Engine) stopAtTokenLimit(ctx context.Context, state State) {
