@@ -122,20 +122,25 @@ func (c *Codex) recordSubscription(client *rpcSocket, id string) {
 	}
 }
 
-func (c *Codex) restoreSubscription(ctx context.Context, client *rpcSocket, id string) {
+func (c *Codex) restoreSubscription(ctx context.Context, client *rpcSocket, id string) error {
 	c.connectMu.Lock()
 	needsSubscription := c.client == client && !c.subscribed[id]
 	c.connectMu.Unlock()
 	if !needsSubscription {
-		return
+		return nil
 	}
 	// Resuming the thread lets Codex replay pending requests on this connection.
 	var resumed struct {
 		Thread codexThread `json:"thread"`
 	}
-	if err := client.call(ctx, "thread/resume", map[string]any{"threadId": id, "excludeTurns": true}, &resumed); err == nil && resumed.Thread.ID == id {
-		c.recordSubscription(client, id)
+	if err := client.call(ctx, "thread/resume", map[string]any{"threadId": id, "excludeTurns": true}, &resumed); err != nil {
+		return err
 	}
+	if resumed.Thread.ID != id {
+		return errors.New("Codex returned a different thread while restoring the subscription")
+	}
+	c.recordSubscription(client, id)
+	return nil
 }
 
 func initializeCodexRPC(ctx context.Context, client *rpcSocket, name string) error {
@@ -398,8 +403,9 @@ func (c *Codex) Inventory(ctx context.Context, tracked []Session) ([]Session, er
 		}
 	}
 	for _, session := range result {
-		if session.Owned && (session.Status == SessionActive || session.Status == SessionWaiting) {
-			c.restoreSubscription(ctx, client, session.ID)
+		if session.Owned && (session.Status == SessionActive || session.Status == SessionWaiting ||
+			(session.Managed && session.Status == SessionIdle)) {
+			_ = c.restoreSubscription(ctx, client, session.ID)
 		}
 	}
 	return result, nil
@@ -523,7 +529,7 @@ func (c *Codex) Details(ctx context.Context, session Session) (SessionDetails, e
 		return SessionDetails{Session: session}, nil
 	}
 	if session.Owned && session.Managed {
-		c.restoreSubscription(ctx, client, session.ID)
+		_ = c.restoreSubscription(ctx, client, session.ID)
 	}
 	result, err := c.readThread(ctx, client, session, true)
 	if err != nil {

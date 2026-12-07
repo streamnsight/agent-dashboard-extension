@@ -34,7 +34,10 @@ class Sessions {
     if (session.agent === 'codex') {
       if (session.owned) {
         if (!options.terminal) {
-          if (await this.sharedCodex(runtime)) return this.codexSidebar(session.id);
+          if (await this.sharedCodex(runtime)) {
+            await options.watchCodex?.();
+            return this.codexSidebar(session.id);
+          }
           if (options.card) return false;
         }
         return this.terminal(session, runtime.codex, ['resume', '--remote', `unix://${runtime.codexSocket}`, session.id]);

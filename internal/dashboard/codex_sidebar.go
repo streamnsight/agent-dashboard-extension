@@ -43,6 +43,9 @@ func CodexSidebar(dataDir, binary string, args []string) error {
 		}
 	}
 	native, err := exec.LookPath(defaultExecutable(CodexAgent, binary))
+	if err != nil && binary != "" {
+		native, err = exec.LookPath(defaultExecutable(CodexAgent, ""))
+	}
 	if err != nil {
 		return err
 	}

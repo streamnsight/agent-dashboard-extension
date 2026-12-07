@@ -93,9 +93,10 @@ test('managed task cards open the exact thread only when this window shares its 
   const session = { id: 'managed-thread', agent: 'codex', owned: true, status: 'active' };
   assert.equal(await launcher.open(session, {}, { card: true }), false);
   launcher.sharedCodex = async runtime => runtime.codexSocket === '/shared/codex.sock';
-  assert.equal(await launcher.open(session, { codexSocket: '/shared/codex.sock' }, { card: true }), true);
+  const watchCodex = async () => calls.push(['watch', session.id]);
+  assert.equal(await launcher.open(session, { codexSocket: '/shared/codex.sock' }, { card: true, watchCodex }), true);
   assert.deepEqual(calls, [
-    ['chatgpt.openSidebar'], ['vscode.open', 'vscode://openai.chatgpt/local/managed-thread?windowId=3']
+    ['watch', 'managed-thread'], ['chatgpt.openSidebar'], ['vscode.open', 'vscode://openai.chatgpt/local/managed-thread?windowId=3']
   ]);
 });
 

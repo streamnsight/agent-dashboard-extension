@@ -87,6 +87,30 @@ func sameDirectory(path, other string) bool {
 	return err == nil && path == canonical
 }
 
+func (e *Engine) watchCodex(ctx context.Context, key string) error {
+	state, err := e.store.Read(ctx)
+	if err != nil {
+		return err
+	}
+	_, run, err := runForTask(state, key)
+	if err != nil {
+		return err
+	}
+	session, err := sessionForRun(state, run)
+	if err != nil {
+		return err
+	}
+	codex, ok := e.providers[CodexAgent].(*Codex)
+	if !ok || run.Agent != CodexAgent || !session.Owned {
+		return errors.New("this task has no managed Codex session to watch")
+	}
+	client, err := codex.connected(ctx)
+	if err != nil {
+		return err
+	}
+	return codex.restoreSubscription(ctx, client, session.ID)
+}
+
 func (e *Engine) Details(ctx context.Context, key string, refreshCost bool) (SessionDetails, error) {
 	state, err := e.store.Read(ctx)
 	if err != nil {

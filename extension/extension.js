@@ -389,11 +389,14 @@ class Dashboard {
     const config = vscode.workspace.getConfiguration('chatgpt');
     const previous = config.inspect('cliExecutable')?.globalValue;
     const enabled = previous === launcher;
-    const action = enabled ? 'Disconnect & Reload' : 'Connect & Reload';
+    const action = enabled ? 'Disconnect and Reload' : 'Connect and Reload';
     const message = enabled
-      ? 'Restore the prior Codex CLI setting for VS Code and reload this window?'
-      : 'Use Codex’s experimental CLI setting to share one App Server with Agent Dashboard? This setting applies to all VS Code windows when they reload.';
-    if (await vscode.window.showInformationMessage(message, { modal: true }, action) !== action) return;
+      ? 'Restore your previous Codex CLI setting in VS Code.'
+      : 'Use Codex’s experimental CLI setting to share one App Server. All VS Code windows pick up the setting when they reload.';
+    const choice = await vscode.window.showQuickPick([{ label: action, description: message }], {
+      title: 'Codex Sidebar Connection', ignoreFocusOut: true
+    });
+    if (!choice) return;
     const restoreKey = 'previousCodexSidebarExecutable';
     if (enabled) {
       await config.update('cliExecutable', this.context.globalState.get(restoreKey), vscode.ConfigurationTarget.Global);
@@ -445,7 +448,10 @@ class Dashboard {
     const session = run?.sessionId && connection.state.sessions[`${run.agent}:${run.sessionId}`];
     const projectPath = task.source === 'imported' ? connection.state?.projects[task.projectId]?.path : undefined;
     const runtime = await this.runner.health();
-    if (session && runtime && await this.sessions.open(session, runtime, { terminal, card: true, projectPath, boardColumn: connection.panel.viewColumn })) return;
+    if (session && runtime && await this.sessions.open(session, runtime, {
+      terminal, card: true, projectPath, boardColumn: connection.panel.viewColumn,
+      watchCodex: () => this.runner.call('watchCodex', { taskKey: task.key })
+    })) return;
     if (run && task.reviewKind === 'trust' && runtime) return this.sessions.trust(run, runtime);
     return this.showDetails(connection, task.key);
   }

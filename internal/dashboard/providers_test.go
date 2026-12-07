@@ -187,7 +187,7 @@ func TestCodexPlanningSeedsPinnedThreadWithoutATurn(t *testing.T) {
 				continue
 			}
 			result := json.RawMessage(`{}`)
-			if message.Method != "initialize" {
+			if message.Method != "initialize" && message.Method != "config/read" {
 				requests <- message
 			}
 			if message.Method == "thread/start" {

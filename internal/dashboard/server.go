@@ -210,6 +210,8 @@ func (api *localAPI) invoke(ctx context.Context, in apiRequest) (any, error) {
 		return e.SessionsForPlanning(ctx, in.ProjectID)
 	case "details":
 		return e.Details(ctx, in.TaskKey, in.RefreshCost)
+	case "watchCodex":
+		return nil, e.watchCodex(ctx, in.TaskKey)
 	case "reply":
 		return nil, e.Reply(ctx, in.TaskKey, in.Reply)
 	case "accept":
