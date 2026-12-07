@@ -398,7 +398,7 @@ function usageDetails(attempts) {
 
 function appendAcceptedResult(body, result, run) {
   if (result.integration) body.append(node('p', 'subtle', `Integrated at ${result.integration}`));
-  if (result.deliverable) body.append(node('p', 'preserve', result.deliverable));
+  if (result.deliverable && result.deliverable !== run?.handoff?.trim()) body.append(node('p', 'preserve', result.deliverable));
   if (run?.handoff) body.append(node('h3', '', 'Accepted handoff'), node('p', 'preserve', run.handoff));
   if (run?.acceptedAt) {
     const revision = run.revision ? ` · Plan revision ${run.revision.slice(0, 12)}` : '';
@@ -416,7 +416,7 @@ function renderDetails(task, run, details) {
   if (overlay === 'details' && raw === lastDetails) return;
   const draft = new Map(Array.from(drawer.querySelectorAll('[data-draft]'))
     .filter(input => !input.hasAttribute('data-handoff') || input.value !== input.defaultValue)
-    .map(input => [input.dataset.draft, input.value]));
+    .map(input => [input.dataset.draft, input.type === 'checkbox' ? input.checked : input.value]));
   const focused = document.activeElement;
   const selection = focused instanceof HTMLTextAreaElement ? [focused.selectionStart, focused.selectionEnd] : null;
   const scroll = drawer.querySelector('.drawer-body')?.scrollTop || 0;
@@ -454,7 +454,9 @@ function renderDetails(task, run, details) {
   if ((managedCodex && run.sessionId) || (session?.launcher === 'codex-vscode' && !live)) {
     actions.append(button('Open in Terminal', () => send('session', { taskKey: task.key, terminal: true })));
   }
-  if (run?.worktree) actions.append(button('View Changes', () => send('changes', { taskKey: task.key })), button('Open Worktree', () => send('worktree', { taskKey: task.key })));
+  if (run?.worktree) actions.append(
+    button(run.imported ? 'View Checkout Changes' : 'View Changes', () => send('changes', { taskKey: task.key })),
+    button(run.imported ? 'Open Checkout' : 'Open Worktree', () => send('worktree', { taskKey: task.key })));
   if (task.reviewKind === 'trust' || (task.status === 'todo' && run?.phase === 'setup')) actions.append(button('Retry Task', () => send('retry', { taskKey: task.key })));
   if (task.status === 'todo' && task.published && !run) actions.append(button('Record Completed Work', () => send('recordCompleted', { taskKey: task.key })));
   if (task.source === 'imported') {
@@ -463,25 +465,7 @@ function renderDetails(task, run, details) {
   }
   if (actions.children.length) body.append(actions);
   if (task.status === 'review' && ['final', 'interrupted'].includes(task.reviewKind) && !live && !details?.requests?.length) {
-    const form = node('form', 'reply');
-    const label = node('label', '', 'Handoff');
-    const input = node('textarea');
-    input.rows = 6;
-    input.placeholder = 'Decisions, changed files or deliverables, test results, and open caveats';
-    input.defaultValue = details?.handoffDraft || '';
-    input.dataset.draft = `${task.key}/${run?.id}/${run?.updated}/handoff`;
-    input.dataset.handoff = '';
-    label.append(input);
-    form.append(label);
-    if (run?.branch && !run.imported) {
-      form.append(node('p', 'subtle', 'Approve merges the committed work into the project’s integration branch.'));
-    }
-    form.append(node('button', 'primary', 'Approve'));
-    form.addEventListener('submit', event => {
-      event.preventDefault();
-      send('accept', { taskKey: task.key, runId: run?.id, runUpdated: run?.updated, handoff: input.value });
-    });
-    body.append(form);
+    appendApproval(body, task, run, details);
   }
   if (details?.requests?.length) {
     body.append(node('h3', '', 'Pending requests'));
@@ -514,13 +498,70 @@ function renderDetails(task, run, details) {
     body.append(node('p', 'subtle', `Session ${details?.session?.id || run.sessionId}`));
   }
   for (const input of body.querySelectorAll('[data-draft]')) {
-    if (draft.has(input.dataset.draft)) input.value = draft.get(input.dataset.draft);
+    if (draft.has(input.dataset.draft)) {
+      if (input.type === 'checkbox') input.checked = draft.get(input.dataset.draft);
+      else input.value = draft.get(input.dataset.draft);
+    }
     if (input.dataset.draft === focused?.dataset?.draft) {
       input.focus({ preventScroll: true });
       if (selection && input instanceof HTMLTextAreaElement) input.setSelectionRange(...selection);
     }
   }
   body.scrollTop = scroll;
+}
+
+function appendApproval(body, task, run, details) {
+  const result = details?.importedReview;
+  if (run?.imported) {
+    body.append(node('h3', '', 'Session result'));
+    if (!result) {
+      body.append(node('p', 'subtle', 'Checking the original session result…'));
+      return;
+    }
+    if (result.blocker) body.append(node('p', 'review-reason', result.blocker));
+    if (result.commit) {
+      body.append(node('p', 'preserve', `${result.subject}\nCommit ${result.commit}`),
+        node('p', 'subtle', result.integrated ? `Already integrated into ${result.branch}` : `Approve integrates this commit into ${result.branch}.`),
+        button('View Reviewed Commit', () => send('reviewedPatch', { taskKey: task.key, resultId: result.id })));
+    }
+    if (result.canVerify) body.append(node('p', 'subtle', 'The session gives no task commit. To approve verification only, confirm the result and record the evidence.'));
+    if (result.canPrepare) {
+      body.append(button('Ask Original Session', () => send('prepareResult', { taskKey: task.key, runId: run.id })));
+    }
+    if (!result.id) return;
+  }
+  const form = node('form', 'reply');
+  const label = node('label', '', 'Handoff');
+  const input = node('textarea');
+  input.rows = 6;
+  input.placeholder = result?.canVerify ? 'What you verified and what passed' : 'Decisions, changed files or deliverables, test results, and open caveats';
+  input.defaultValue = details?.handoffDraft || '';
+  const draftKey = `${task.key}/${run?.id}/${run?.updated}/${result?.id || ''}`;
+  input.dataset.draft = `${draftKey}/handoff`;
+  input.dataset.handoff = '';
+  label.append(input);
+  form.append(label);
+  let verification;
+  if (result?.canVerify) {
+    input.required = true;
+    verification = node('input');
+    verification.type = 'checkbox';
+    verification.required = true;
+    verification.dataset.draft = `${draftKey}/verification`;
+    const confirmation = node('label', 'verification', 'I reviewed a verification-only result');
+    confirmation.prepend(verification);
+    form.append(confirmation);
+  }
+  if (run?.branch && !run.imported) {
+    form.append(node('p', 'subtle', 'Approve merges the committed work into the project’s integration branch.'));
+  }
+  form.append(node('button', 'primary', 'Approve'));
+  form.addEventListener('submit', event => {
+    event.preventDefault();
+    send('accept', { taskKey: task.key, runId: run?.id, runUpdated: run?.updated, handoff: input.value,
+      resultId: result?.id, verificationOnly: verification?.checked });
+  });
+  body.append(form);
 }
 
 function requestBlock(task, request) {

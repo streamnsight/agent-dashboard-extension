@@ -489,12 +489,18 @@ func (e *Engine) Board(ctx context.Context, projectID string) (Board, error) {
 }
 
 type acceptance struct {
-	Approve     bool   `json:"approve"`
-	RunID       string `json:"runId"`
-	RunUpdated  *int64 `json:"runUpdated"`
-	Commit      string `json:"commit"`
-	Deliverable string `json:"deliverable"`
-	Handoff     string `json:"handoff"`
+	Approve          bool   `json:"approve"`
+	RunID            string `json:"runId"`
+	RunUpdated       *int64 `json:"runUpdated"`
+	ResultID         string `json:"resultId"`
+	VerificationOnly bool   `json:"verificationOnly"`
+	Commit           string `json:"commit"`
+	Deliverable      string `json:"deliverable"`
+	Handoff          string `json:"handoff"`
+}
+
+func readyForApproval(task *Task) bool {
+	return task != nil && task.Status == Review && (task.ReviewKind == "final" || task.ReviewKind == "interrupted")
 }
 
 func (e *Engine) accept(ctx context.Context, key string, review acceptance) error {
@@ -508,7 +514,7 @@ func (e *Engine) accept(ctx context.Context, key string, review acceptance) erro
 	if review.Approve && review.RunID != "" && task != nil && task.Status == Done && task.RunID == review.RunID {
 		return nil
 	}
-	if task == nil || task.Status != Review || (task.ReviewKind != "final" && task.ReviewKind != "interrupted") {
+	if !readyForApproval(task) {
 		return errors.New("the task must be ready for final review")
 	}
 	run := state.Runs[task.RunID]
@@ -529,26 +535,25 @@ func (e *Engine) accept(ctx context.Context, key string, review acceptance) erro
 				return errors.New("finish the active turn and answer any pending requests before approving")
 			}
 		}
-		if hasTaskWorktree(run) {
+		switch {
+		case run != nil && run.Imported:
+			accepted, deliverable, err = e.approveImported(ctx, state, task, run, review)
+		case hasTaskWorktree(run):
 			if project == nil {
 				return errors.New("the project's integration branch is unavailable")
 			}
 			accepted, err = reviewedCommit(ctx, *project, run)
 			if err == nil && accepted != "" {
-				err = integrateReview(ctx, *project, accepted)
+				err = integrateReview(ctx, *project, accepted, "")
 				if err == nil {
 					accepted, err = integratedCommit(ctx, *project, accepted)
 				}
+			} else if err == nil {
+				deliverable = firstNonempty(strings.TrimSpace(review.Handoff), "Approved session result")
 			}
-		}
-		if accepted == "" {
+		default:
 			deliverable = firstNonempty(strings.TrimSpace(review.Handoff), "Approved session result")
-			if err == nil && !hasTaskWorktree(run) {
-				_, err = verifyIntegration(ctx, project, run, "", deliverable)
-				if err != nil {
-					return errors.New("commit and integrate the changes from the original checkout before approving this task")
-				}
-			}
+			_, err = verifyIntegration(ctx, project, run, "", deliverable)
 		}
 	} else {
 		accepted, err = verifyIntegration(ctx, project, run, strings.TrimSpace(review.Commit), deliverable)

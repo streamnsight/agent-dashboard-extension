@@ -46,10 +46,13 @@ func reviewedCommit(ctx context.Context, project Project, run *Run) (string, err
 	return head, nil
 }
 
-func integrateReview(ctx context.Context, project Project, commit string) error {
+func integrateReview(ctx context.Context, project Project, commit, requiredParent string) error {
 	head, err := integrationHead(ctx, project)
 	if err != nil || containsCommit(ctx, project.Path, head, commit) {
 		return err
+	}
+	if requiredParent != "" && !containsCommit(ctx, project.Path, head, requiredParent) {
+		return errors.New("the reviewed commit's parent is no longer on the integration branch")
 	}
 	branch := integrationBranch(ctx, project)
 	out, err := gitOutput(ctx, project.Path, "for-each-ref", "--format=%(worktreepath)", "refs/heads/"+branch)
@@ -58,13 +61,13 @@ func integrateReview(ctx context.Context, project Project, commit string) error 
 	}
 	checkout := strings.TrimSuffix(string(out), "\n")
 	if checkout == "" {
-		_, err := mergeInReviewWorktree(ctx, project.Path, branch, commit, false)
+		_, err := mergeInReviewWorktree(ctx, project.Path, head, commit, branch)
 		return err
 	}
 	if !containsCommit(ctx, project.Path, commit, head) {
 		// Build a merge commit away from any editor checkout. Only a fast-forward
 		// updates the real integration worktree, so conflicts stay in the temporary one.
-		commit, err = mergeInReviewWorktree(ctx, project.Path, head, commit, true)
+		commit, err = mergeInReviewWorktree(ctx, project.Path, head, commit, "")
 		if err != nil {
 			return err
 		}
@@ -74,11 +77,11 @@ func integrateReview(ctx context.Context, project Project, commit string) error 
 	if err != nil || headErr != nil || currentBranch != branch || currentHead != head {
 		return errors.New("the integration checkout changed during approval. Review the result and try again")
 	}
-	_, err = gitText(ctx, checkout, "merge", "--ff-only", "--no-autostash", commit)
+	_, err = gitText(ctx, checkout, "merge", "--ff-only", "--no-autostash", "--no-overwrite-ignore", commit)
 	return err
 }
 
-func mergeInReviewWorktree(ctx context.Context, repo, base, commit string, detached bool) (string, error) {
+func mergeInReviewWorktree(ctx context.Context, repo, head, commit, branch string) (string, error) {
 	directory, err := os.MkdirTemp("", "agent-dashboard-approval-")
 	if err != nil {
 		return "", err
@@ -86,8 +89,10 @@ func mergeInReviewWorktree(ctx context.Context, repo, base, commit string, detac
 	defer os.Remove(directory)
 	checkout := filepath.Join(directory, "checkout")
 	args := []string{"worktree", "add"}
-	if detached {
+	base := branch
+	if branch == "" {
 		args = append(args, "--detach")
+		base = head
 	}
 	if _, err := gitText(ctx, repo, append(args, "--", checkout, base)...); err != nil {
 		return "", err
@@ -97,9 +102,12 @@ func mergeInReviewWorktree(ctx context.Context, repo, base, commit string, detac
 			slog.Warn("remove temporary approval worktree", "error", err)
 		}
 	}()
+	if current, err := gitText(ctx, checkout, "rev-parse", "HEAD"); err != nil || current != head {
+		return "", errors.New("the integration branch changed during approval. Review the result and try again")
+	}
 	if _, err := gitText(ctx, checkout, "merge", "--ff", "--no-edit", "--no-autostash", commit); err != nil {
 		if files, _ := gitText(ctx, checkout, "diff", "--name-only", "--diff-filter=U"); files != "" {
-			return "", fmt.Errorf("merge conflict in %s. Resolve it in the task worktree and approve again", bounded(strings.ReplaceAll(files, "\n", ", "), 300))
+			return "", fmt.Errorf("merge conflict in %s", bounded(strings.ReplaceAll(files, "\n", ", "), 300))
 		}
 		return "", err
 	}

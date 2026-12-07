@@ -55,7 +55,7 @@ async function main() {
     const windows = launcher ? [['launcher', first]] :
       [['master', master], ['project', first], ['worktree', worktree], ['masterWithFolder', master]];
     const common = { AGENT_DASHBOARD_DATA_DIR: dataDir, AGENT_DASHBOARD_TEST_FIRST: first, AGENT_DASHBOARD_TEST_SECOND: second,
-      AGENT_DASHBOARD_TEST_CLAUDE_STATE: claudeState };
+      AGENT_DASHBOARD_TEST_CLAUDE_STATE: claudeState, CLAUDE_CONFIG_DIR: path.join(root, 'claude-config') };
     for (const [scope, folder] of windows) {
       console.log(`Testing VS Code ${scope} window`);
       const userData = path.join(root, `profile-${scope}`);

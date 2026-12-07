@@ -8,6 +8,7 @@ const { chromium } = require('playwright-core');
 const vscode = require('vscode');
 
 const draft = '# Test project\n\n## Tasks\n\n### TEST-01 Sample task\n\nDraft text.\n\n#### Acceptance criteria\n\n- The test passes.\n';
+const importedFixtureId = '2b31aad7-18c5-41aa-a7f8-6b64c8a61c24';
 
 async function verifyLauncherSmoke(plan) {
   const browser = await connectWorkbench();
@@ -194,11 +195,107 @@ async function verifyWorkbench(runner, first, second, currentVersion) {
     const attached = JSON.parse(await fs.readFile(receipt, 'utf8'));
     assert.equal(attached.id, 'outside');
     assert.equal(attached.cwd, await fs.realpath(path.join(path.dirname(receipt), 'unassigned')));
-    if (currentVersion) await verifyPinExisting(runner, browser, site, guide);
+    if (currentVersion) {
+      await verifyImportedApproval(frame, runner, tool);
+      await verifyPinExisting(runner, browser, site, guide);
+    }
     console.log('Workbench actions passed through the VS Code webview');
   } finally {
     await browser.close();
   }
+}
+
+async function verifyImportedApproval(frame, runner, project) {
+  const stateFile = process.env.AGENT_DASHBOARD_TEST_CLAUDE_STATE;
+  const cwd = project.path;
+  const key = `external:claude:${importedFixtureId}`;
+  const title = 'Imported review fixture';
+  const git = (...args) => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
+  const head = git('rev-parse', 'HEAD');
+  await fs.writeFile(path.join(cwd, 'staged.txt'), 'staged draft\n');
+  git('add', 'staged.txt');
+  await fs.writeFile(path.join(cwd, 'staged.txt'), 'draft after staging\n');
+  await fs.writeFile(path.join(cwd, 'draft.txt'), 'untracked draft\n');
+  const status = git('status', '--porcelain');
+  const staged = git('diff', '--cached');
+  const transcriptDir = path.join(process.env.CLAUDE_CONFIG_DIR, 'projects', cwd.replace(/[^A-Za-z0-9]/g, '-'));
+  await fs.mkdir(transcriptDir, { recursive: true });
+  const transcript = path.join(transcriptDir, importedFixtureId + '.jsonl');
+  const inventory = JSON.parse(await fs.readFile(stateFile, 'utf8'));
+  const session = { id: importedFixtureId.slice(0, 8), sessionId: importedFixtureId, name: title, cwd, kind: 'background', startedAt: Date.now() };
+  const observe = async (state, expected) => {
+    await fs.writeFile(stateFile, JSON.stringify([...inventory, { ...session, state, updatedAt: Date.now() }]));
+    await until(async () => (await runner.call('board')).tasks[key]?.status === expected, `imported card did not reach ${expected}`);
+  };
+  const respond = text => fs.writeFile(transcript, [
+    { type: 'user', sessionId: importedFixtureId, message: { content: 'Check the original task result.' } },
+    { type: 'assistant', sessionId: importedFixtureId, message: { content: text } }
+  ].map(entry => JSON.stringify(entry)).join('\n') + '\n');
+  const openReview = async () => {
+    const card = lane(frame, project.name).locator('.column.review article.card').filter({ hasText: title });
+    await card.getByRole('button', { name: 'Review', exact: true }).click();
+    return frame.getByRole('dialog', { name: title });
+  };
+
+  await observe('working', 'in_progress');
+  await respond('Result: pending\nI need to identify the owner of the staged edits.');
+  await observe('done', 'review');
+  const originalRun = (await runner.call('board')).tasks[key].runId;
+  let review = await openReview();
+  await review.getByText('The original session reported that the result still needs work.').waitFor();
+  assert.equal(await review.getByRole('button', { name: 'Approve', exact: true }).count(), 0);
+  const clipboard = await vscode.env.clipboard.readText();
+  try {
+    await review.getByRole('button', { name: 'Ask Original Session', exact: true }).click();
+    const resumed = await planningReceipt('resumed');
+    assert.equal(resumed.sessionId, importedFixtureId);
+    assert.equal(resumed.cwd, cwd);
+    assert.match(await vscode.env.clipboard.readText(), /Keep the shared checkout/);
+  } finally {
+    await vscode.env.clipboard.writeText(clipboard);
+    await fs.rm(planningReceiptFile('resumed'), { force: true });
+  }
+  assert.equal((await runner.call('board')).tasks[key].status, 'review');
+
+  const evidence = 'Both boards kept the same session after the runner restarted.';
+  await respond(`Verification completed.\n\n## Handoff\n${evidence}`);
+  const confirmation = review.getByRole('checkbox', { name: 'I reviewed a verification-only result' });
+  await confirmation.check();
+  await review.getByRole('button', { name: 'Approve', exact: true }).click();
+  await until(async () => (await runner.call('board')).tasks[key]?.status === 'done', 'verification approval did not reach Done');
+  const verified = await runner.call('board');
+  assert.equal(verified.tasks[key].runId, originalRun);
+  assert.equal(verified.runs[originalRun].sessionId, importedFixtureId);
+  assert.equal(verified.runs[originalRun].deliverable, evidence);
+  assert.equal(git('rev-parse', 'HEAD'), head);
+  assert.equal(git('status', '--porcelain'), status);
+  assert.equal(git('diff', '--cached'), staged);
+  assert.equal(await fs.readFile(path.join(cwd, 'staged.txt'), 'utf8'), 'draft after staging\n');
+  await review.getByRole('button', { name: 'Close details' }).click();
+
+  const isolated = path.join(path.dirname(cwd), 'imported-result');
+  git('worktree', 'add', '-b', 'fixture/imported-result', isolated, head);
+  await fs.writeFile(path.join(isolated, 'result.txt'), 'reviewed result\n');
+  execFileSync('git', ['add', 'result.txt'], { cwd: isolated });
+  execFileSync('git', ['-c', 'commit.gpgsign=false', 'commit', '-m', 'Reviewed Git result'], { cwd: isolated });
+  const commit = git('rev-parse', 'fixture/imported-result');
+  await observe('working', 'in_progress');
+  await respond(`Commit: ${commit}\nTests: fixture checks passed.`);
+  await observe('done', 'review');
+  review = await openReview();
+  await review.getByText(`Commit ${commit}`, { exact: false }).first().waitFor();
+  await review.getByRole('button', { name: 'View Reviewed Commit', exact: true }).click();
+  await until(() => vscode.window.visibleTextEditors.some(editor =>
+    editor.document.uri.scheme === 'agent-dashboard-review' && editor.document.getText().includes('+reviewed result')));
+  await review.getByRole('button', { name: 'Approve', exact: true }).click();
+  await until(async () => (await runner.call('board')).tasks[key]?.status === 'done', 'commit approval did not reach Done');
+  const accepted = await runner.call('board');
+  assert.equal(accepted.tasks[key].integration, commit);
+  assert.equal(accepted.runs[originalRun].deliverable, evidence);
+  assert.equal(git('rev-parse', 'HEAD'), commit);
+  assert.equal(git('status', '--porcelain'), status);
+  assert.equal(git('diff', '--cached'), staged);
+  await review.getByRole('button', { name: 'Close details' }).click();
 }
 
 async function verifyDispatchWaiting(frame, board, projectId) {
@@ -397,4 +494,4 @@ async function until(condition, message = 'the real VS Code webview did not load
   assert.fail(message);
 }
 
-module.exports = { verifyLauncherSmoke, verifyWorkbench, verifyPlanningReopen, until };
+module.exports = { verifyLauncherSmoke, verifyWorkbench, verifyPlanningReopen, until, importedFixtureId };

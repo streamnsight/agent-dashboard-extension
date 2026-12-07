@@ -9,6 +9,7 @@ const { Sessions } = require('./sessions');
 
 const panelType = 'agentDashboard.board';
 const planningGuideScheme = 'agent-dashboard-planning';
+const reviewedPatchScheme = 'agent-dashboard-review';
 const agents = [{ label: 'Codex', id: 'codex' }, { label: 'Claude Code', id: 'claude' }];
 
 function activate(context) {
@@ -52,6 +53,9 @@ function activate(context) {
   }));
   context.subscriptions.push(vscode.workspace.registerTextDocumentContentProvider(planningGuideScheme, {
     provideTextDocumentContent: uri => controller.planningInstructions(uri.query)
+  }));
+  context.subscriptions.push(vscode.workspace.registerTextDocumentContentProvider(reviewedPatchScheme, {
+    provideTextDocumentContent: uri => controller.runner.call('reviewedPatch', JSON.parse(uri.query))
   }));
   context.subscriptions.push(vscode.workspace.onDidSaveTextDocument(document => controller.planSaved(document)));
   context.subscriptions.push(vscode.workspace.onDidChangeWorkspaceFolders(() => controller.guard(() => controller.resumeNewProject())));
@@ -436,7 +440,8 @@ class Dashboard {
       const refreshCost = open && Object.values(connection.state.runs).some(attempt =>
         attempt.taskKey === key && attempt.agent === 'codex' && !attempt.imported && attempt.sessionId);
       const details = run?.sessionId || refreshCost
-        ? await this.runner.call('details', { taskKey: key, refreshCost }).catch(() => ({ session })) : {};
+        ? await this.runner.call('details', { taskKey: key, refreshCost }).catch(error =>
+          ({ session, importedReview: run?.imported ? { blocker: error.message } : undefined })) : {};
       if (connection.detail === key && connection.fetchingDetail === request) await this.post(connection, { type: 'details', key, task, run, details: { ...details, codexSidebar } });
     } finally {
       if (connection.fetchingDetail === request) connection.fetchingDetail = false;
@@ -446,14 +451,19 @@ class Dashboard {
   async openSession(connection, task, terminal = false) {
     const run = connection.state?.runs[task.runId];
     const session = run?.sessionId && connection.state.sessions[`${run.agent}:${run.sessionId}`];
-    const projectPath = task.source === 'imported' ? connection.state?.projects[task.projectId]?.path : undefined;
     const runtime = await this.runner.health();
-    if (session && runtime && await this.sessions.open(session, runtime, {
-      terminal, card: true, projectPath, boardColumn: connection.panel.viewColumn,
-      watchCodex: () => this.runner.call('watchCodex', { taskKey: task.key })
-    })) return;
+    if (await this.openNativeSession(connection, task, session, runtime, terminal)) return;
     if (run && task.reviewKind === 'trust' && runtime) return this.sessions.trust(run, runtime);
     return this.showDetails(connection, task.key);
+  }
+
+  async openNativeSession(connection, task, session, runtime, terminal = false) {
+    const run = connection.state?.runs[task.runId];
+    const projectPath = run?.imported ? connection.state?.projects[task.projectId]?.path : undefined;
+    return session && runtime && this.sessions.open(session, runtime, {
+      terminal, card: true, projectPath, boardColumn: connection.panel.viewColumn,
+      watchCodex: () => this.runner.call('watchCodex', { taskKey: task.key })
+    });
   }
 
   async showChanges(connection, task) {
@@ -470,8 +480,29 @@ class Dashboard {
     await vscode.commands.executeCommand('vscode.diff', before, after, `${file.path} · ${task.spec.id}`, { viewColumn: vscode.ViewColumn.One });
   }
 
-  async accept(task, { runId, runUpdated, handoff }) {
-    await this.runner.call('accept', { taskKey: task.key, runId, runUpdated, handoff, approve: true });
+  async accept(task, { runId, runUpdated, handoff, resultId, verificationOnly }) {
+    await this.runner.call('accept', { taskKey: task.key, runId, runUpdated, handoff, resultId, verificationOnly, approve: true });
+  }
+
+  async showReviewedPatch(task, resultId) {
+    const uri = vscode.Uri.from({ scheme: reviewedPatchScheme, path: `/${task.spec.id}.diff`,
+      query: JSON.stringify({ taskKey: task.key, resultId }) });
+    const document = await vscode.workspace.openTextDocument(uri);
+    await vscode.window.showTextDocument(document, { viewColumn: vscode.ViewColumn.Beside, preview: true });
+  }
+
+  async prepareResult(connection, task, runId) {
+    const result = await this.runner.call('prepareResult', { taskKey: task.key, runId });
+    if (!result.prompt) {
+      await this.post(connection, { type: 'notice', message: 'Sent the preparation request to the original session.' });
+      return;
+    }
+    await vscode.env.clipboard.writeText(result.prompt);
+    const opened = await this.openNativeSession(connection, task, result.session, await this.runner.health()).catch(() => false);
+    const location = result.session.cwd ? ` in ${result.session.cwd}` : '';
+    const message = opened ? 'Paste the copied preparation request in the original session.' :
+      `Paste the copied preparation request in session ${result.session.id}${location}.`;
+    await this.post(connection, { type: 'notice', message: `${result.reason.replace(/[.!?]$/, '')}. ${message}` });
   }
 
   async recordCompleted(task) {
@@ -522,6 +553,8 @@ class Dashboard {
       case 'changes': if (task) await this.showChanges(connection, task); break;
       case 'reply': if (task) await this.runner.call('reply', { taskKey: task.key, reply: msg.reply }); break;
       case 'accept': if (task) await this.accept(task, msg); break;
+      case 'reviewedPatch': if (task) await this.showReviewedPatch(task, msg.resultId); break;
+      case 'prepareResult': if (task) await this.prepareResult(connection, task, msg.runId); break;
       case 'recordCompleted': if (task) await this.recordCompleted(task); break;
       case 'retry': if (task) await this.runner.call('retry', { taskKey: task.key }); break;
       case 'link': if (task) await this.link(task); break;

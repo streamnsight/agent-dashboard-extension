@@ -240,6 +240,7 @@ func (c *Claude) Details(ctx context.Context, session Session) (SessionDetails, 
 		}
 		result.Activity = append(result.Activity, Activity{Kind: "assistant", Text: strings.TrimSpace(text)})
 		result.Tests = testEvidence(result.Activity)
+		result.logOnly = true
 	}
 	return result, nil
 }

@@ -125,18 +125,31 @@ func (e *Engine) Details(ctx context.Context, key string, refreshCost bool) (Ses
 	if err != nil {
 		return SessionDetails{}, err
 	}
+	return e.detailsForRun(ctx, state, task, run)
+}
+
+func (e *Engine) detailsForRun(ctx context.Context, state State, task *Task, run *Run) (SessionDetails, error) {
 	session, err := sessionForRun(state, run)
 	if err != nil {
 		return SessionDetails{}, err
 	}
+	details := SessionDetails{Session: session}
 	if provider := e.providers[run.Agent]; provider != nil {
-		details, err := provider.Details(ctx, session)
-		if task.Status == Review && task.ReviewKind == "final" {
-			details.HandoffDraft = handoffDraft(details.Activity)
-		}
-		return details, err
+		details, err = provider.Details(ctx, session)
 	}
-	return SessionDetails{Session: session}, nil
+	if run.Imported && readyForApproval(task) {
+		if err != nil {
+			details = SessionDetails{Session: session}
+		}
+		result := inspectImportedResult(ctx, state.Projects[task.ProjectID], run, session, details)
+		details.ImportedReview = &result
+		details.HandoffDraft = handoffDraft(details.Activity)
+		return details, nil
+	}
+	if task.Status == Review && task.ReviewKind == "final" {
+		details.HandoffDraft = handoffDraft(details.Activity)
+	}
+	return details, err
 }
 
 func handoffDraft(activity []Activity) string {
@@ -172,6 +185,10 @@ func (e *Engine) Reply(ctx context.Context, key string, reply Reply) error {
 	if err != nil {
 		return err
 	}
+	return e.replyForRun(ctx, state, task, run, reply)
+}
+
+func (e *Engine) replyForRun(ctx context.Context, state State, task *Task, run *Run, reply Reply) error {
 	if run.Phase == phaseDone {
 		return errors.New("this task was accepted")
 	}
@@ -185,7 +202,11 @@ func (e *Engine) Reply(ctx context.Context, key string, reply Reply) error {
 	if !run.Imported {
 		reply.project = state.Projects[task.ProjectID]
 	}
-	if err := e.providers[run.Agent].Reply(ctx, session, reply); err != nil {
+	provider := e.providers[run.Agent]
+	if provider == nil {
+		return errors.New("the runner cannot reply in the original session")
+	}
+	if err := provider.Reply(ctx, session, reply); err != nil {
 		return err
 	}
 	if reply.RequestID != "" {
@@ -194,7 +215,7 @@ func (e *Engine) Reply(ctx context.Context, key string, reply Reply) error {
 		return nil
 	}
 	err = e.store.Change(ctx, func(state *State) error {
-		task, currentRun := state.Tasks[key], state.Runs[run.ID]
+		task, currentRun := state.Tasks[task.Key], state.Runs[run.ID]
 		if task != nil && task.RunID == run.ID && task.Status != Done &&
 			currentRun != nil && currentRun.Phase == run.Phase && currentRun.Updated == run.Updated {
 			currentRun.Phase, currentRun.Updated = phaseActive, nowMillis()

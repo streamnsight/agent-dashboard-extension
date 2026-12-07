@@ -5,7 +5,7 @@ const fs = require('node:fs/promises');
 const path = require('node:path');
 const vscode = require('vscode');
 const { Runner } = require('../extension/runner');
-const { verifyLauncherSmoke, verifyWorkbench, verifyPlanningReopen, until } = require('./workbench');
+const { verifyLauncherSmoke, verifyWorkbench, verifyPlanningReopen, until, importedFixtureId } = require('./workbench');
 
 async function run() {
   const extension = vscode.extensions.getExtension('local-agent-tools.agent-dashboard');
@@ -40,10 +40,12 @@ async function run() {
     Object.values(connection.state.tasks).some(task => task.status === 'done' && task.integration));
   assert.equal(connection.state.settings.maxConcurrent, 7);
   assert.ok(Object.values(connection.state.tasks).some(task => task.status === 'done' && task.integration), 'the accepted task remains Done');
+  const inventory = JSON.parse(await fs.readFile(process.env.AGENT_DASHBOARD_TEST_CLAUDE_STATE, 'utf8'));
+  const totalCards = inventory.some(session => session.sessionId === importedFixtureId) ? 4 : 3;
   if (scope.startsWith('master')) {
     assert.equal(connection.panel.title, 'Global Board');
     assert.equal(connection.projectId, '');
-    assert.equal(Object.keys(connection.state.tasks).length, 3);
+    assert.equal(Object.keys(connection.state.tasks).length, totalCards);
     assert.equal(connection.state.tasks['external:claude:outside-fixture'].projectId, '');
     if (scope === 'masterWithFolder') assert.equal(vscode.workspace.workspaceFolders.length, 1);
   } else {
@@ -51,7 +53,7 @@ async function run() {
     assert.equal(Object.keys(connection.state.tasks).length, 1);
     if (scope === 'project') await verifyPlanningReopen(runner, first);
     const global = await vscode.commands.executeCommand('agentDashboard.openGlobalBoard');
-    await until(() => Object.keys(global.state?.tasks || {}).length === 3);
+    await until(() => Object.keys(global.state?.tasks || {}).length === totalCards);
     assert.equal(global.panel.title, 'Global Board');
   }
   console.log(`Agent Dashboard ${scope} passed`);

@@ -60,11 +60,13 @@ type Request struct {
 }
 
 type SessionDetails struct {
-	Session      Session    `json:"session"`
-	Activity     []Activity `json:"activity"`
-	Requests     []Request  `json:"requests"`
-	Tests        []string   `json:"tests"`
-	HandoffDraft string     `json:"handoffDraft,omitempty"`
+	Session        Session         `json:"session"`
+	Activity       []Activity      `json:"activity"`
+	Requests       []Request       `json:"requests"`
+	Tests          []string        `json:"tests"`
+	HandoffDraft   string          `json:"handoffDraft,omitempty"`
+	ImportedReview *importedReview `json:"importedReview,omitempty"`
+	logOnly        bool
 }
 
 type HoldError struct {

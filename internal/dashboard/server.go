@@ -223,6 +223,10 @@ func (api *localAPI) invoke(ctx context.Context, in apiRequest) (any, error) {
 		return nil, e.Reply(ctx, in.TaskKey, in.Reply)
 	case "accept":
 		return nil, e.accept(ctx, in.TaskKey, in.acceptance)
+	case "reviewedPatch":
+		return e.reviewedPatch(ctx, in.TaskKey, in.ResultID)
+	case "prepareResult":
+		return e.prepareImportedResult(ctx, in.TaskKey, in.RunID)
 	case "recordCompleted":
 		return nil, e.RecordCompleted(ctx, in.TaskKey, in.Revision, in.Commit, in.Deliverable)
 	case "retry":
