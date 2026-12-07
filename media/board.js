@@ -354,7 +354,7 @@ function renderPreview(project, plan, title) {
     publish.disabled = true;
     send('publish', { projectId: project, revision: plan.revision });
   }, 'primary');
-  publish.disabled = !!plan.issues.length || plan.revision === plan.publishedRevision;
+  publish.disabled = !!plan.issues.length || (!plan.changes.length && plan.revision === plan.publishedRevision);
   publish.dataset.publish = 'true';
   actions.append(publish, button('Open PLAN.md', () => send('plan', { projectId: project })));
   body.append(actions);

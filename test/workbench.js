@@ -87,6 +87,7 @@ async function verifyWorkbench(runner, first, second, currentVersion) {
 
     await publishPlan(frame, site.name);
     await publishPlan(frame, tool.name);
+    if (currentVersion) await verifyTaskIntake(frame, site.name, firstPlan);
     await runner.call('settings', { settings: { maxConcurrent: 7, dispatchEnabled: true } });
     const key = `${site.id}:TEST-01`;
     const reviewCard = lane(frame, site.name).locator('.column.review article.card');
@@ -329,6 +330,24 @@ async function verifyPlanningButton(frame, runner, project, folder, action) {
 
 function lane(frame, project) {
   return frame.locator('section.lane').filter({ has: frame.getByRole('heading', { name: project, exact: true }) });
+}
+
+async function verifyTaskIntake(frame, project, plan) {
+  const published = await fs.readFile(plan, 'utf8');
+  const task = '\n### TEST-02 Queued from chat\n\nIntake fixture.\n\n#### Acceptance criteria\n\n- The card appears.\n';
+  const card = lane(frame, project).locator('.column.todo article.card').getByRole('button', { name: 'Queued from chat', exact: true });
+  try {
+    await fs.writeFile(plan, published + task);
+    const output = execFileSync('node', [path.join(__dirname, '../scripts/queue-task.js'), 'TEST-02'], {
+      cwd: path.dirname(plan), encoding: 'utf8'
+    });
+    assert.match(output, /TEST-02 is on the board/);
+    await card.waitFor();
+  } finally {
+    await fs.writeFile(plan, published);
+  }
+  await publishPlan(frame, project);
+  await card.waitFor({ state: 'detached' });
 }
 
 async function checkPlan(frame, project) {

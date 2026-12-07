@@ -5,7 +5,7 @@
 - Place executable work under a single `## Tasks` heading. Use `### TASK-01 Clear title` with a unique ID that stays the same across revisions.
 - List prerequisites as `- Depends on: TASK-01, TASK-02`, or use `- Depends on: none`. Reference IDs in this plan and keep the dependency graph acyclic.
 - Describe the work and put observable outcomes or checks in bullets under `#### Acceptance criteria`. Place dependency and agent fields above that heading. Use `- Agent: codex` or `- Agent: claude` only to override the project's default agent.
-- Save the draft and ask the user to click **Check Plan**. Fix any reported issues in `PLAN.md`. The user reviews the preview and clicks **Publish Plan** when ready to activate the tasks.
+- For a planning request, save the draft and ask the user to click **Check Plan**. Fix any reported issues in `PLAN.md`. The user reviews the preview and clicks **Publish Plan** when ready to activate the tasks.
 
 ```markdown
 ## Tasks

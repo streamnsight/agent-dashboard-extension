@@ -128,6 +128,7 @@ type localAPI struct {
 type apiRequest struct {
 	Action                string   `json:"action"`
 	ProjectID             string   `json:"projectId"`
+	TaskID                string   `json:"taskId"`
 	TaskKey               string   `json:"taskKey"`
 	TargetKey             string   `json:"targetKey"`
 	Path                  string   `json:"path"`
@@ -200,6 +201,12 @@ func (api *localAPI) invoke(ctx context.Context, in apiRequest) (any, error) {
 		revision, err := e.store.Publish(ctx, in.ProjectID, in.Revision)
 		e.Signal()
 		return revision, err
+	case "queueTask":
+		task, err := e.store.QueueTask(ctx, in.ProjectID, in.TaskID, in.Revision)
+		if err == nil {
+			e.Signal()
+		}
+		return task, err
 	case "settings":
 		return nil, e.Settings(ctx, in.Settings)
 	case "resetBudget":

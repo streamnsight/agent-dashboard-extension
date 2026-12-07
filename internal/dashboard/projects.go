@@ -182,9 +182,7 @@ func (s *Store) Publish(ctx context.Context, projectID, expected string) (string
 			return fmt.Errorf("line %d: %s", draft.Issues[0].Line, draft.Issues[0].Reason)
 		}
 		published = draft.Revision
-		if project.Revision == published {
-			return nil
-		}
+		// Individual queued cards may have changed the board since this revision was last published.
 		project.Revision = published
 		if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO published_revisions
 			(project_id, revision, markdown, published_at) VALUES (?, ?, ?, ?)`, projectID, published, markdown, nowMillis()); err != nil {
@@ -212,6 +210,59 @@ func (s *Store) Publish(ctx context.Context, projectID, expected string) (string
 		return nil
 	})
 	return published, err
+}
+
+func (s *Store) QueueTask(ctx context.Context, projectID, taskID, expected string) (Task, error) {
+	var queued Task
+	err := s.Change(ctx, func(state *State) error {
+		project := state.Projects[projectID]
+		if project == nil {
+			return errors.New("project is unavailable")
+		}
+		markdown, err := os.ReadFile(filepath.Join(project.Path, "PLAN.md"))
+		if err != nil {
+			return err
+		}
+		draft := ParsePlan(markdown)
+		if draft.Revision != expected {
+			return errors.New("the saved plan changed before intake; run queue-task again")
+		}
+		spec, err := draft.taskForQueue(taskID)
+		if err != nil {
+			return err
+		}
+		key := projectTaskKey(projectID, taskID)
+		task := state.Tasks[key]
+		if task == nil {
+			task = &Task{Key: key, ProjectID: projectID, Source: "plan", Status: TODO, Created: nowMillis(),
+				Spec: spec, Revision: draft.Revision}
+		}
+		if !task.Published && queueWouldCreateCycle(state, task) {
+			return fmt.Errorf("queuing %s would create a dependency cycle with existing cards; publish the updated plan to change their prerequisites", taskID)
+		}
+		task.Published = true
+		state.Tasks[key], queued = task, *task
+		return nil
+	})
+	return queued, err
+}
+
+func queueWouldCreateCycle(state *State, task *Task) bool {
+	// The draft can be acyclic while the selected task closes a cycle through existing card definitions.
+	seen := map[string]bool{}
+	var reachesTask func(string) bool
+	reachesTask = func(id string) bool {
+		if id == task.Spec.ID {
+			return true
+		}
+		if seen[id] {
+			return false
+		}
+		seen[id] = true
+		dependency := state.Tasks[projectTaskKey(task.ProjectID, id)]
+		return dependency != nil && dependency.Published && slices.ContainsFunc(dependency.Spec.Dependencies, reachesTask)
+	}
+	return slices.ContainsFunc(task.Spec.Dependencies, reachesTask)
 }
 
 func resetTask(task *Task) {

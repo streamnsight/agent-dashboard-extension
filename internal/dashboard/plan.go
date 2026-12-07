@@ -207,6 +207,35 @@ func ParsePlan(content []byte) Draft {
 	return draft
 }
 
+func (d Draft) taskForQueue(id string) (TaskSpec, error) {
+	byID := make(map[string]TaskSpec, len(d.Tasks))
+	for _, spec := range d.Tasks {
+		byID[spec.ID] = spec
+	}
+	related := map[string]bool{}
+	var include func(string)
+	include = func(id string) {
+		if related[id] {
+			return
+		}
+		related[id] = true
+		for _, dependency := range byID[id].Dependencies {
+			include(dependency)
+		}
+	}
+	include(id)
+	for _, issue := range d.Issues {
+		if issue.Task == "" || related[issue.Task] {
+			return TaskSpec{}, fmt.Errorf("line %d: %s", issue.Line, issue.Reason)
+		}
+	}
+	spec, ok := byID[id]
+	if !ok {
+		return TaskSpec{}, fmt.Errorf("task %q is missing from the saved plan", id)
+	}
+	return spec, nil
+}
+
 func (d *Draft) issue(line int, task, reason string) {
 	d.Issues = append(d.Issues, PlanIssue{Line: line, Task: task, Reason: reason})
 }
