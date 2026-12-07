@@ -156,7 +156,7 @@ The pilot uses the VS Code command as the explicit publish action. A later chat 
 1. **Publish.** Activate a reviewed revision. For the MVP, dependencies are within a project. An active run keeps the task revision it started with.
 2. **Dispatch.** The runner checks for eligible work after a publish, a prerequisite clears, or an agent frees a slot. A periodic check catches missed events. It claims each eligible task once, creates a feature branch and isolated worktree from the project's integration branch, and moves the card to **In Progress** when the run starts. [Git worktree documentation](https://git-scm.com/docs/git-worktree)
 3. **Ask or validate.** Questions, permission requests, and work ready for validation appear in **Review** with the reason visible. Open the existing Codex or Claude Code session to answer a live request or send feedback. The card returns to **In Progress** as work resumes. Final review shows the result, acceptance criteria, diff, and test evidence where available.
-4. **Accept.** For code changes, mark a task **Done** once you validate the result and the approved change is on the project's integration branch. Record the integration commit or the accepted deliverable and the reviewed handoff. A dependent code task starts from a revision that contains its approved prerequisites and receives a saved copy of their handoffs.
+4. **Approve.** Click **Approve** to integrate the task's committed result and save its handoff. The runner closes successful, clean task worktrees whose commits are already on the integration branch and whose requests are resolved. A dependent code task starts from a revision that contains its approved prerequisites and receives a saved copy of their handoffs.
 
 ## Work started outside the board
 
@@ -227,6 +227,14 @@ Graph validation takes `O(tasks + dependency links)` time and space per publish.
 - [x] **ADE-19** Give each new planning chat the project task-writing instructions.
 - [x] **ADE-20** Roll up recorded task usage at the project level. Depends on `ADE-16`.
 - [x] **ADE-21** Enforce a shared token budget for managed Codex work. Depends on `ADE-07` and `ADE-08`.
+
+### 7. Finish reviews and release successors
+
+- [x] **Queue.** Show how many published TODOs are eligible and keep their specific hold reasons visible. Verify an open slot with unfinished prerequisites reports zero ready tasks.
+- [x] **Approval.** Use the committed result in the task worktree when the reviewer clicks **Approve**. Verify fast-forward and parallel changes, preserve drafts, and keep conflicted or uncommitted work in Review.
+- [x] **Reconciliation.** Close clean, successful runs whose commits are already integrated. Keep results and handoffs tied to the original run and release successors from the accepted branch. Verify on disposable repositories and reconcile already completed work on the live board.
+
+The 0.1.23 VSIX exercised **Approve** in an isolated workbench. The runner merged the task's commit and persisted its handoff across a restart. Runner tests cover parallel branches, conflicts, a separate integration checkout, uncommitted changes, and an already merged prerequisite with an unanswered question. On the live board, every queued Codex task initially had unfinished prerequisites. Recording the merged results released the newer published revision of ADE-01.
 
 ### Implementation verification
 

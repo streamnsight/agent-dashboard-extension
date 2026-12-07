@@ -105,8 +105,8 @@ async function verifyWorkbench(runner, first, second, currentVersion) {
     assert.equal((await vscode.workspace.openTextDocument(diff.original)).getText(), '');
     assert.equal((await vscode.workspace.openTextDocument(diff.modified)).getText(), 'completed by the Claude fixture\n');
 
-    execFileSync('git', ['merge', '--ff-only', run.branch], { cwd: first });
-    const commit = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: first, encoding: 'utf8' }).trim();
+    const commit = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: run.worktree, encoding: 'utf8' }).trim();
+    if (!currentVersion) execFileSync('git', ['merge', '--ff-only', run.branch], { cwd: first });
     await vscode.commands.executeCommand('agentDashboard.openBoard');
     await until(() => vscode.window.tabGroups.activeTabGroup.activeTab?.label === 'Global Board');
     ({ page, frame } = await findBoard(browser));
@@ -121,17 +121,20 @@ async function verifyWorkbench(runner, first, second, currentVersion) {
       await until(async () => (await editor.inputValue()) === 'Added verified.txt. The repository check passed.', 'the handoff draft was missing');
       await editor.fill(handoff);
     }
-    await review.getByRole('button', { name: 'Accept & Mark Done' }).click();
-    await page.locator('.quick-input-widget').getByText('Record an integration commit', { exact: true }).click({ timeout: 10000 }).catch(async error => {
-      console.log('Workbench review notice', await frame.locator('#notice').textContent());
-      console.log('Workbench picker content', await page.locator('.quick-input-widget:visible').allTextContents());
-      await capture(page, 'accept-failure.png');
-      throw error;
-    });
-    const input = page.locator('.quick-input-widget input:visible');
-    await input.fill(commit);
-    await input.press('Enter');
-    await until(async () => (await runner.call('board')).tasks[key]?.status === 'done');
+    await review.getByRole('button', { name: currentVersion ? 'Approve' : 'Accept & Mark Done', exact: true }).click();
+    if (!currentVersion) {
+      await page.locator('.quick-input-widget').getByText('Record an integration commit', { exact: true }).click();
+      const input = page.locator('.quick-input-widget input:visible');
+      await input.fill(commit);
+      await input.press('Enter');
+    }
+    await until(async () => {
+      const error = frame.locator('#notice.error');
+      if (await error.count()) throw new Error(await error.textContent());
+      return (await runner.call('board')).tasks[key]?.status === 'done';
+    }, 'the task did not move to Done after approval');
+    assert.equal(execFileSync('git', ['rev-parse', 'HEAD'], { cwd: first, encoding: 'utf8' }).trim(), commit);
+    assert.equal(await page.locator('.quick-input-widget:visible').count(), 0);
     await review.getByRole('button', { name: 'Close details' }).click();
     const siteLane = lane(frame, site.name);
     await siteLane.locator('.column.done').getByRole('button', { name: 'Sample task' }).waitFor();
@@ -202,6 +205,7 @@ async function verifyDispatchWaiting(frame, board, projectId) {
     blocked: { [readyKey]: 'Ready · dispatch paused', [blockedKey]: 'Waiting for TEST-01' }
   };
   const budgetReached = { ...empty, settings: { ...empty.settings, tokenLimit: 100 }, budgetTokensUsed: 100 };
+  const dispatchOn = { ...queued, ready: 0, settings: { ...queued.settings, dispatchEnabled: true } };
   const displays = await frame.evaluate(({ board, fixtures }) => {
     const render = state => window.dispatchEvent(new MessageEvent('message', { data: { type: 'board', state } }));
     try {
@@ -217,14 +221,15 @@ async function verifyDispatchWaiting(frame, board, projectId) {
     } finally {
       render(board);
     }
-  }, { board, fixtures: [empty, queued, budgetReached] });
-  for (const display of displays) {
+  }, { board, fixtures: [empty, queued, budgetReached, dispatchOn] });
+  for (const display of displays.slice(0, 3)) {
     assert.match(display.dispatch, /New starts are paused.*Enable automatic dispatch.*off in Settings/);
     assert.ok(display.hold.includes(reason), 'the Codex usage hold is visible without opening a disclosure');
   }
   assert.deepEqual(displays[0].cardNotes, []);
   assert.deepEqual(displays[1].cardNotes, ['Ready · dispatch paused', 'Waiting for TEST-01']);
   assert.match(displays[2].dispatch, /Token limit reached/);
+  assert.match(displays[3].dispatch, /Automatic dispatch on\. No eligible TODOs/);
 }
 
 async function verifyNewProjectPlanning(runner, page, frame, folder) {

@@ -13,7 +13,7 @@ import (
 	"time"
 )
 
-const Version = "0.1.22"
+const Version = "0.1.23"
 
 const (
 	phasePreparing = "preparing"
@@ -32,6 +32,7 @@ type Engine struct {
 	notify     chan struct{}
 	running    sync.WaitGroup
 	planningMu sync.Mutex
+	approvalMu sync.Mutex
 }
 
 func NewEngine(store *Store, paths ProviderConfig) *Engine {
@@ -108,6 +109,7 @@ func (e *Engine) reconcile(ctx context.Context) {
 			}
 		}
 	}
+	e.acceptIntegratedReviews(ctx)
 }
 
 func (e *Engine) dispatch(ctx context.Context) {
@@ -436,6 +438,7 @@ type Board struct {
 	Running       int               `json:"running"`
 	Waiting       int               `json:"waiting"`
 	Available     int               `json:"available"`
+	Ready         int               `json:"ready"`
 	DataDir       string            `json:"dataDir"`
 	WorkspacePath string            `json:"workspacePath"`
 }
@@ -455,6 +458,9 @@ func (e *Engine) Board(ctx context.Context, projectID string) (Board, error) {
 			continue
 		}
 		if task.Status == TODO {
+			if taskReady(state, task) {
+				board.Ready++
+			}
 			agent := ""
 			if project := state.Projects[task.ProjectID]; project != nil {
 				agent = chosenAgent(project, task)
@@ -483,6 +489,7 @@ func (e *Engine) Board(ctx context.Context, projectID string) (Board, error) {
 }
 
 type acceptance struct {
+	Approve     bool   `json:"approve"`
 	RunID       string `json:"runId"`
 	RunUpdated  *int64 `json:"runUpdated"`
 	Commit      string `json:"commit"`
@@ -491,11 +498,16 @@ type acceptance struct {
 }
 
 func (e *Engine) accept(ctx context.Context, key string, review acceptance) error {
+	e.approvalMu.Lock()
+	defer e.approvalMu.Unlock()
 	state, err := e.store.Read(ctx)
 	if err != nil {
 		return err
 	}
 	task := state.Tasks[key]
+	if review.Approve && review.RunID != "" && task != nil && task.Status == Done && task.RunID == review.RunID {
+		return nil
+	}
 	if task == nil || task.Status != Review || (task.ReviewKind != "final" && task.ReviewKind != "interrupted") {
 		return errors.New("the task must be ready for final review")
 	}
@@ -509,7 +521,38 @@ func (e *Engine) accept(ctx context.Context, key string, review acceptance) erro
 	}
 	project := state.Projects[task.ProjectID]
 	deliverable := strings.TrimSpace(review.Deliverable)
-	accepted, err := verifyIntegration(ctx, project, run, strings.TrimSpace(review.Commit), deliverable)
+	var accepted string
+	if review.Approve {
+		if run != nil {
+			session := state.Sessions[sessionKey(run.Agent, run.SessionID)]
+			if session != nil && (session.Status == SessionActive || session.Status == SessionWaiting) {
+				return errors.New("finish the active turn and answer any pending requests before approving")
+			}
+		}
+		if hasTaskWorktree(run) {
+			if project == nil {
+				return errors.New("the project's integration branch is unavailable")
+			}
+			accepted, err = reviewedCommit(ctx, *project, run)
+			if err == nil && accepted != "" {
+				err = integrateReview(ctx, *project, accepted)
+				if err == nil {
+					accepted, err = integratedCommit(ctx, *project, accepted)
+				}
+			}
+		}
+		if accepted == "" {
+			deliverable = firstNonempty(strings.TrimSpace(review.Handoff), "Approved session result")
+			if err == nil && !hasTaskWorktree(run) {
+				_, err = verifyIntegration(ctx, project, run, "", deliverable)
+				if err != nil {
+					return errors.New("commit and integrate the changes from the original checkout before approving this task")
+				}
+			}
+		}
+	} else {
+		accepted, err = verifyIntegration(ctx, project, run, strings.TrimSpace(review.Commit), deliverable)
+	}
 	if err != nil {
 		return err
 	}

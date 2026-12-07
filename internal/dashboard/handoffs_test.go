@@ -34,7 +34,6 @@ func TestDependentWorkerReceivesAcceptedHandoffsAfterRestart(t *testing.T) {
 		gitMust(t, run.Worktree, "add", id+".txt")
 		gitMust(t, run.Worktree, "commit", "-m", "Implement "+id)
 		commit := gitMust(t, run.Worktree, "rev-parse", "HEAD")
-		gitMust(t, project.Path, "merge", "--no-ff", "-m", "Integrate "+id, run.Branch)
 		codex.status(run.SessionID, SessionDone)
 		runCycle(t, engine)
 		waiting := readState(t, store).Tasks[dependent]
@@ -42,7 +41,7 @@ func TestDependentWorkerReceivesAcceptedHandoffsAfterRestart(t *testing.T) {
 			t.Fatalf("a prerequisite in Review released the successor: %+v", waiting)
 		}
 		handoff := "Verified " + id + ".txt with the project tests."
-		must(t, engine.accept(ctx, key, acceptance{RunID: run.ID, Commit: commit, Handoff: handoff}))
+		must(t, engine.accept(ctx, key, acceptance{Approve: true, RunID: run.ID, Handoff: handoff}))
 		expected = append(expected, PrerequisiteResult{TaskID: id, RunID: run.ID, Integration: commit, Handoff: handoff})
 	}
 

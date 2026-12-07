@@ -116,6 +116,7 @@ function renderBoard() {
   capacity.setAttribute('aria-label', 'Agent activity across projects');
   capacity.append(stat('Agents active', state.running, 'active'), stat('Waiting for input', state.waiting, 'waiting'),
     stat('Slots available', `${state.available} / ${state.settings.maxConcurrent}`, 'available'));
+  if (Number.isInteger(state.ready)) capacity.append(stat('Ready to start', state.ready, ''));
   const limit = state.settings.tokenLimit;
   const used = state.budgetTokensUsed;
   const reached = limit > 0 && used >= limit;
@@ -124,6 +125,7 @@ function renderBoard() {
   const dispatchStatus = [];
   if (!state.settings.dispatchEnabled) dispatchStatus.push(`New starts are paused. “${dispatchSetting}” is off in Settings.`);
   if (reached) dispatchStatus.push('Token limit reached.');
+  if (state.settings.dispatchEnabled && !reached && state.ready === 0) dispatchStatus.push('Automatic dispatch on. No eligible TODOs.');
   dispatch.append(node('span', 'indicator'), node('span', '', dispatchStatus.join(' ') || 'Automatic dispatch on'));
   capacity.append(dispatch);
   const usage = drawer.querySelector('#recorded-budget-tokens');
@@ -460,7 +462,7 @@ function renderDetails(task, run, details) {
     if (task.status !== 'done') actions.append(button('Link to Plan Task', () => send('link', { taskKey: task.key })));
   }
   if (actions.children.length) body.append(actions);
-  if (task.status === 'review' && ['final', 'interrupted'].includes(task.reviewKind)) {
+  if (task.status === 'review' && ['final', 'interrupted'].includes(task.reviewKind) && !live && !details?.requests?.length) {
     const form = node('form', 'reply');
     const label = node('label', '', 'Handoff');
     const input = node('textarea');
@@ -470,7 +472,11 @@ function renderDetails(task, run, details) {
     input.dataset.draft = `${task.key}/${run?.id}/${run?.updated}/handoff`;
     input.dataset.handoff = '';
     label.append(input);
-    form.append(label, node('button', 'primary', 'Accept & Mark Done'));
+    form.append(label);
+    if (run?.branch && !run.imported) {
+      form.append(node('p', 'subtle', 'Approve merges the committed work into the project’s integration branch.'));
+    }
+    form.append(node('button', 'primary', 'Approve'));
     form.addEventListener('submit', event => {
       event.preventDefault();
       send('accept', { taskKey: task.key, runId: run?.id, runUpdated: run?.updated, handoff: input.value });

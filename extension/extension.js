@@ -471,13 +471,7 @@ class Dashboard {
   }
 
   async accept(task, { runId, runUpdated, handoff }) {
-    const kind = await vscode.window.showQuickPick([
-      { label: 'Record an integration commit', commit: true }, { label: 'Record an accepted deliverable', commit: false }
-    ], { title: `Accept ${task.spec.id}` });
-    if (!kind) return;
-    const value = await vscode.window.showInputBox({ title: kind.commit ? 'Integration commit SHA' : 'Accepted deliverable', ignoreFocusOut: true });
-    if (!value?.trim()) return;
-    await this.runner.call('accept', { taskKey: task.key, runId, runUpdated, handoff, [kind.commit ? 'commit' : 'deliverable']: value });
+    await this.runner.call('accept', { taskKey: task.key, runId, runUpdated, handoff, approve: true });
   }
 
   async recordCompleted(task) {

@@ -57,11 +57,15 @@ func defaultIntegration(ctx context.Context, root string) string {
 	return branch
 }
 
-func integrationHead(ctx context.Context, project Project) (string, error) {
-	branch := project.IntegrationBranch
-	if branch == "" {
-		branch = defaultIntegration(ctx, project.Path)
+func integrationBranch(ctx context.Context, project Project) string {
+	if project.IntegrationBranch != "" {
+		return project.IntegrationBranch
 	}
+	return defaultIntegration(ctx, project.Path)
+}
+
+func integrationHead(ctx context.Context, project Project) (string, error) {
+	branch := integrationBranch(ctx, project)
 	if branch != "" {
 		if head, err := gitText(ctx, project.Path, "rev-parse", "--verify", "refs/heads/"+branch+"^{commit}"); err == nil {
 			return head, nil
