@@ -590,3 +590,30 @@ Add a shared token limit and counter to Runner Settings. Enforce the limit acros
 - Save and display the budget in the Global and Project Boards. Keep the counter across runner restarts.
 - Hold queued work and interrupt the runner's active Codex turns when reported usage reaches the limit. Show the reason on affected cards.
 - Confirm that a budget reset clears the shared counter, preserves each managed run's measured usage, and permits eligible work to resume.
+
+### ADE-22 Open the Global Board directly from the Activity Bar
+
+- Depends on: ADE-08
+- Agent: codex
+
+Make the Agent Dashboard icon open the Global Board in the current VS Code window. Remove the extra launcher buttons.
+
+#### Acceptance criteria
+
+- Clicking the Activity Bar icon opens the Global Board in the center editor.
+- Clicking again from a different editor focuses the same board tab.
+- The sidebar and status bar show no extra board launcher.
+
+### ADE-23 Queue actionable requests from the project chat
+
+- Depends on: ADE-05, ADE-07
+- Agent: codex
+
+When the user asks this project's Codex chat to implement a change, give the planning agent a repeatable way to save a task in this repository's PLAN.md and put that specific task on the board before implementation. Document the workflow in a short project AGENTS.md. Board-dispatched workers already have a task and use their assigned card. Use the existing local runner and subscription flow.
+
+#### Acceptance criteria
+
+- From this repository, the planning agent can queue a named task from the saved PLAN.md through a small local command. The Global and Project Boards and GLOBAL_PLAN.md show one card, and the normal runner can dispatch it.
+- The action validates the task and its prerequisite IDs, targets the saved revision, and activates the selected task. Unrelated draft additions, removals, and revisions stay in the draft. Repeating intake for an existing card preserves its status and run.
+- The project instructions tell Codex to queue implementation requests before editing, reuse the card for follow-ups to the same request, and keep planning drafts available for explicit publication.
+- Verify the normal submission, retry, invalid task, and unrelated draft cases with local fixtures. Keep changes focused on task intake. Use local tests for validation.
