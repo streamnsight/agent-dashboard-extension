@@ -172,6 +172,14 @@ func TestQueueTaskLeavesOtherDraftChangesForPublish(t *testing.T) {
 	if !reflect.DeepEqual(board.Tasks, before.Tasks) {
 		t.Fatalf("publishing the restored draft did not restore the earlier cards: %+v", board.Tasks)
 	}
+
+	revised := strings.Replace(updated, "### APP-04 Implement APP-04", "### APP-04 Reintroduced request", 1)
+	write(t, plan, revised)
+	requeued, err := store.QueueTask(ctx, project.ID, "APP-04", revisionOf([]byte(revised)))
+	must(t, err)
+	if requeued.Key != queued.Key || requeued.Spec.Title != "Reintroduced request" || requeued.Revision != revisionOf([]byte(revised)) {
+		t.Fatalf("the reintroduced card did not use the current saved task: %+v", requeued)
+	}
 }
 
 func TestQueueTaskRejectsCycleWithExistingCards(t *testing.T) {

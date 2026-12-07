@@ -32,6 +32,8 @@ async function verifyBoardLaunchers(page, document) {
     await icon.click();
     await until(() => vscode.window.tabGroups.activeTabGroup.activeTab?.label === 'Global Board',
       'one Activity Bar click should focus the Global Board');
+    // VS Code ignores repeat Activity Bar clicks within 300 ms.
+    if (click === 0) await new Promise(resolve => setTimeout(resolve, 350));
   }
   const boardTabs = vscode.window.tabGroups.all.flatMap(group => group.tabs).filter(tab => tab.label === 'Global Board');
   assert.equal(boardTabs.length, 1);
