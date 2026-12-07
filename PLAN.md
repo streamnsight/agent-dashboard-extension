@@ -156,7 +156,7 @@ The pilot uses the VS Code command as the explicit publish action. A later chat 
 1. **Publish.** Activate a reviewed revision. For the MVP, dependencies are within a project. An active run keeps the task revision it started with.
 2. **Dispatch.** The runner checks for eligible work after a publish, a prerequisite clears, or an agent frees a slot. A periodic check catches missed events. It claims each eligible task once, creates a feature branch and isolated worktree from the project's integration branch, and moves the card to **In Progress** when the run starts. [Git worktree documentation](https://git-scm.com/docs/git-worktree)
 3. **Ask or validate.** Questions, permission requests, and work ready for validation appear in **Review** with the reason visible. Open the existing Codex or Claude Code session to answer a live request or send feedback. The card returns to **In Progress** as work resumes. Final review shows the result, acceptance criteria, diff, and test evidence where available.
-4. **Accept.** For code changes, mark a task **Done** once you validate the result and the approved change is on the project's integration branch. Record the integration commit or the accepted deliverable. A dependent code task starts from a revision that contains its approved prerequisites.
+4. **Accept.** For code changes, mark a task **Done** once you validate the result and the approved change is on the project's integration branch. Record the integration commit or the accepted deliverable and the reviewed handoff. A dependent code task starts from a revision that contains its approved prerequisites and receives a saved copy of their handoffs.
 
 ## Work started outside the board
 
@@ -191,7 +191,7 @@ Graph validation takes `O(tasks + dependency links)` time and space per publish.
 
 ### 1. Verify the integration
 
-- [ ] **ADE-01** Prove Codex start, activity streaming, questions and approvals, and resume by ID under ChatGPT subscription sign-in. Test opening the original managed thread in the native right pane while work is active. Verify the same-server terminal path and effective auth in a disposable Git repository. Test starting and reopening a project's planning chat from its own window and the master workspace.
+- [x] **ADE-01** Prove Codex start, activity streaming, questions and approvals, and resume by ID under ChatGPT subscription sign-in. Test opening the original managed thread in the native right pane while work is active. Verify the same-server terminal path and effective auth in a disposable Git repository. Test starting and reopening a project's planning chat from its own window and the master workspace.
 - [ ] **ADE-02** Prove Claude Code's native subscription flow. Dispatch a background run from a worktree, read its wait state, test the native VS Code session link and right pane, and verify `claude attach` can answer in the original live job and reconnect after a runner restart. Check effective auth inside the worker session. Test starting and reopening a project's planning chat from its own window and the master workspace.
 - [x] **ADE-03** Test external discovery for Codex CLI, the Codex VS Code extension, and Claude Code. Verify which sessions already in flight are visible after runner startup, which expose live status, and which can be focused in their original client. Record Desktop coverage where available.
 
@@ -206,7 +206,7 @@ Graph validation takes `O(tasks + dependency links)` time and space per publish.
 
 - [x] **ADE-08** Build the center editor Kanban board with per-project collapse, column counts, blocked reasons, Max Concurrent Agents, and the active-agent header. Add the master workspace, Global and Project Board scopes, folder selection for New Project Plan, optional Explorer folders, and the window and board commands. Depends on `ADE-05` and `ADE-07`. Verify board scope and shared updates from the master, project, and worktree windows in a VS Code Extension Development Host.
 - [x] **ADE-09** Add native session navigation, the compatible live fallback, a pinned Planning Chat per swimlane, worktree diffs and windows, and final validation. Depends on `ADE-07` and `ADE-08`. Verify that planning shortcuts return to the right project, worker replies reach the correct session, and files open from the task's worktree.
-- [ ] **ADE-15** Explain when dispatch is paused or held on the board. Depends on `ADE-08`.
+- [x] **ADE-15** Explain when dispatch is paused or held on the board. Depends on `ADE-08`.
 
 ### 4. Import outside work
 
@@ -217,15 +217,15 @@ Graph validation takes `O(tasks + dependency links)` time and space per publish.
 
 - [ ] **ADE-12** Run the Codex workflow below in VS Code under ChatGPT subscription sign-in. Depends on `ADE-01`, `ADE-07`, `ADE-09`, `ADE-11`, and `ADE-14`. Record effective auth, results for supported launchers, and reconnect and restart behavior. The signed-in Claude Code and simultaneous two-agent checks are tracked in `ADE-02` and `ADE-06`.
 - [x] **ADE-13** Package the extension and runner in one Apple silicon VSIX. Verify installation in a fresh VS Code profile, one task from publish to Done with a simulated worker, and reuse of the same data directory and task history after a package update. Live pilot acceptance depends on `ADE-12`.
-- [ ] **ADE-14** Move a previously discovered session into its project when its folder is registered. Depends on `ADE-10`. Validate it with the Codex conversation implementing this plan.
+- [x] **ADE-14** Move a previously discovered session into its project when its folder is registered. Depends on `ADE-10`. Validate it with the Codex conversation implementing this plan.
 
 ### 6. Task usage, handoffs, and planning setup
 
-- [ ] **ADE-16** Show provider-reported token usage and available cost on task cards.
-- [ ] **ADE-17** Record a handoff alongside the accepted result in Review.
-- [ ] **ADE-18** Include accepted handoffs when starting dependent work. Depends on `ADE-17`.
-- [ ] **ADE-19** Give each new planning chat the project task-writing instructions.
-- [ ] **ADE-20** Roll up recorded task usage at the project level. Depends on `ADE-16`.
+- [x] **ADE-16** Show provider-reported token usage and available cost on task cards.
+- [x] **ADE-17** Record a handoff alongside the accepted result in Review.
+- [x] **ADE-18** Include accepted handoffs when starting dependent work. Depends on `ADE-17`.
+- [x] **ADE-19** Give each new planning chat the project task-writing instructions.
+- [x] **ADE-20** Roll up recorded task usage at the project level. Depends on `ADE-16`.
 - [x] **ADE-21** Enforce a shared token budget for managed Codex work. Depends on `ADE-07` and `ADE-08`.
 
 ### Implementation verification
@@ -253,6 +253,11 @@ Graph validation takes `O(tasks + dependency links)` time and space per publish.
 - An isolated VS Code window sent the saved Review thread to the installed Codex sidebar with that window's ID. Repeated clicks kept the board visible and opened no terminal. Explicit terminal clicks on a live Review reused one terminal and kept the original App Server and thread ID. A separate native client continued a managed thread using a loopback model, and the same card moved from Review to In Progress before the next inventory poll and returned to Review at completion.
 - The Codex sidebar showed a writer conflict for a saved conversation held by the runner. The updated Review click opened a runner-owned card directly in the board with its original transcript, change and acceptance actions, and an explicit terminal action. The isolated VS Code test accepted an integration commit and moved the same card to Done while its session stayed on the runner's App Server.
 - The official Codex extension `26.1201.41126` and the runner shared one App Server in a disposable VS Code profile. Clicking the card opened its exact thread beside the board. Continuing in the native sidebar moved the original card to In Progress and back to Review. A second card click during the turn reused the same native thread. The loopback model reported 123 tokens per turn, and the runner recorded 246 across both turns.
+- The sidebar setup command saved the experimental Codex connection in the disposable VS Code profile. Reopening VS Code connected to the same backend. Before the sidebar follow-up, the runner restarted and subscribed to the idle thread while the sidebar stayed open. The follow-up and both usage updates remained on the original run.
+- The live Project Board and Global Board show the same ADE-14 run for the Codex conversation implementing this plan. The projected Markdown contains one entry with its original thread ID. A runner test verifies the move from Unassigned during registration.
+- A live usage read confirmed the ChatGPT Business account and matched the requested ADE-01 thread to Codex's reported US-dollar amount and estimated credits. These are Codex usage fields. The posted workspace credit charges require the workspace's billing records.
+- The dependency handoff test accepted two Git commits and edited handoffs on separate worktrees. The successor stayed in TODO while a prerequisite was in Review. After a runner restart, it started once with both commits in its checkout and both handoffs in its first prompt. Republishing a revised prerequisite kept the successor's saved inputs.
+- The browser usage test confirmed the same project total on both board views, including earlier attempts. It exercised missing data and separate cost units. When Codex reports both a dollar amount and an estimate for the same attempt, the card and project totals use the reported amount.
 - With discovery hooks enabled, the official Codex VS Code extension started a turn before the dashboard runner came up. That chat appeared as one In Progress card in its registered project. Clicking the card reopened the live conversation in the right sidebar while the center board stayed visible. When the loopback model finished, the same card moved to Review with its conversation history and one global plan entry.
 - The installed Codex desktop app `26.1120.50957` started a turn before the runner came up. The trusted hooks produced one In Progress card in the registered project. The runner read the recorded desktop origin, and the documented thread link reopened that exact live chat from a different draft in the disposable app profile. The turn used a loopback model and ended with the original card in Review, one global plan entry, and the completed conversation available from the card. An extension unit test checks that the card passes the exact thread link to VS Code. [Codex desktop thread links](https://learn.chatgpt.com/docs/app/commands#chats)
 - Claude Code `2.1.337` started a background job before the runner came up. The real Agent View inventory yielded one In Progress card in the registered project. `claude attach` opened the original job by its short ID and stayed connected across a runner restart. A loopback model supplied the assistant response and the end-of-turn summary. The same card moved to final Review with its conversation history and one global plan entry. The disposable test profile had fixture workspace trust and a local-only credential. [Claude Code Agent View inventory](https://code.claude.com/docs/en/agent-view#read-session-state-from-a-script)
