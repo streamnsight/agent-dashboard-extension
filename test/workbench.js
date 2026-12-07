@@ -259,9 +259,7 @@ async function verifyImportedApproval(frame, runner, project) {
 
   const evidence = 'Both boards kept the same session after the runner restarted.';
   await respond(`Verification completed.\n\n## Handoff\n${evidence}`);
-  const confirmation = review.getByRole('checkbox', { name: 'I reviewed a verification-only result' });
-  await confirmation.check();
-  await review.getByRole('button', { name: 'Approve', exact: true }).click();
+  await review.getByRole('button', { name: 'Approve Verification', exact: true }).click();
   await until(async () => (await runner.call('board')).tasks[key]?.status === 'done', 'verification approval did not reach Done');
   const verified = await runner.call('board');
   assert.equal(verified.tasks[key].runId, originalRun);

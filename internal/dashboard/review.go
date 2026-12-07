@@ -144,6 +144,9 @@ func (e *Engine) detailsForRun(ctx context.Context, state State, task *Task, run
 		result := inspectImportedResult(ctx, state.Projects[task.ProjectID], run, session, details)
 		details.ImportedReview = &result
 		details.HandoffDraft = handoffDraft(details.Activity)
+		if result.CanVerify && details.HandoffDraft == "" {
+			details.HandoffDraft, _ = latestImportedResponse(details.Activity)
+		}
 		return details, nil
 	}
 	if task.Status == Review && task.ReviewKind == "final" {

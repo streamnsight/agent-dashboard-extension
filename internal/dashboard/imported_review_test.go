@@ -36,6 +36,9 @@ func TestApproveLinkedVerificationPreservesSharedCheckout(t *testing.T) {
 	if result == nil || !result.CanVerify || result.Commit != "" || result.Blocker != "" {
 		t.Fatalf("verification should use session evidence: %+v", result)
 	}
+	if details.HandoffDraft != "I verified both boards kept the same card and session after a runner restart." {
+		t.Fatalf("the original response did not prefill the verification evidence: %q", details.HandoffDraft)
+	}
 	evidence := "Confirmed discovery, deduplication, and original session reuse after restarting."
 	review := acceptance{Approve: true, RunID: runID, ResultID: result.ID, Handoff: evidence}
 	if err := engine.accept(ctx, key, review); err == nil || !strings.Contains(err.Error(), "confirm") {
