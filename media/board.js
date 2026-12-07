@@ -39,6 +39,47 @@ function recordedTokens(run) {
   if (!run.imported && (run.tokensUsed > 0 || run.usage?.reported)) return run.tokensUsed ?? 0;
 }
 
+function usageSummary(tasks) {
+  let tokens;
+  let missingTokens = false;
+  let missingCosts = false;
+  const costs = new Map();
+  const seen = new Set();
+  for (const task of tasks) {
+    const attempts = runsByTask.get(task.key) || [];
+    if (!attempts.length && task.status === 'done') {
+      missingTokens = missingCosts = true;
+    }
+    for (const run of attempts) {
+      const id = run.imported && run.sessionId ? `imported:${run.agent}:${run.sessionId}` : run.id;
+      if (seen.has(id)) continue;
+      seen.add(id);
+      const count = recordedTokens(run);
+      if (count === undefined) missingTokens = true;
+      else tokens = (tokens ?? 0) + count;
+
+      const units = new Map();
+      for (const cost of run.imported ? [] : run.usage?.costs || []) {
+        // When both are available, a reported amount supersedes its estimate for this run.
+        if (!units.has(cost.unit) || !cost.estimated) units.set(cost.unit, cost);
+      }
+      if (!units.size) missingCosts = true;
+      for (const cost of units.values()) {
+        const key = JSON.stringify([run.agent, cost.unit, !!cost.estimated]);
+        const total = costs.get(key) || { ...cost, agent: run.agent, amountMicros: 0 };
+        total.amountMicros += cost.amountMicros;
+        costs.set(key, total);
+      }
+    }
+  }
+  return { tokens, missingTokens, missingCosts, costs: [...costs.values()] };
+}
+
+function costAmount(cost) {
+  const amount = (cost.amountMicros / 1_000_000).toLocaleString(undefined, { maximumFractionDigits: 6 });
+  return `${amount} ${cost.unit}`;
+}
+
 function stat(name, value, appearance) {
   const item = node('div', `stat ${appearance}`);
   item.append(node('span', 'stat-value', value), node('span', 'stat-label', name));
@@ -164,6 +205,19 @@ function lane(project, tasks, collapsible) {
     more.append(options);
     actions.append(more);
     heading.append(actions);
+    const usage = usageSummary(tasks);
+    const amounts = [];
+    if (usage.tokens !== undefined) amounts.push(`${usage.tokens.toLocaleString()} recorded tokens`);
+    for (const cost of usage.costs) {
+      amounts.push(`${agentName(cost.agent)} ${cost.estimated ? 'estimated ' : ''}${costAmount(cost)}`);
+    }
+    if (usage.missingTokens) amounts.push(usage.tokens === undefined ? 'Token usage unavailable' : 'Some token usage unavailable');
+    if (usage.missingCosts) amounts.push(usage.costs.length ? 'Some costs unavailable' : 'Cost unavailable');
+    if (amounts.length) {
+      const summary = node('p', 'lane-usage', amounts.join(' · '));
+      summary.setAttribute('aria-label', 'Project usage');
+      heading.append(summary);
+    }
   }
   element.append(heading);
   if (closed) return element;
@@ -188,8 +242,11 @@ function card(task, project) {
   const meta = node('div', 'card-meta');
   meta.append(node('span', 'task-id', task.spec.id));
   if (task.source === 'imported') meta.append(node('span', '', 'Discovered'));
-  const counts = (runsByTask.get(task.key) || []).map(recordedTokens).filter(count => count !== undefined);
-  if (counts.length) meta.append(node('span', '', `${counts.reduce((total, count) => total + count, 0).toLocaleString()} tokens`));
+  const usage = usageSummary([task]);
+  if (usage.tokens !== undefined) meta.append(node('span', '', `${usage.tokens.toLocaleString()} tokens`));
+  for (const cost of usage.costs) {
+    meta.append(node('span', '', `${cost.estimated ? 'Est. ' : ''}${costAmount(cost)}`));
+  }
   result.append(meta, button(task.spec.title, () => send('session', { taskKey: task.key }), 'card-title'));
   const reason = state.blocked[task.key] || task.reason;
   if (reason) result.append(node('p', 'card-note', reason));
@@ -328,8 +385,7 @@ function usageDetails(attempts) {
       }
     }
     for (const cost of usage?.costs || []) {
-      const amount = (cost.amountMicros / 1_000_000).toLocaleString(undefined, { maximumFractionDigits: 6 });
-      item.append(node('div', 'subtle', `${cost.estimated ? 'Estimated cost' : 'Reported cost'} ${amount} ${cost.unit}`));
+      item.append(node('div', 'subtle', `${cost.estimated ? 'Estimated cost' : 'Reported cost'} ${costAmount(cost)}`));
     }
     if (total !== undefined && !usage?.costs?.length) item.append(node('div', 'subtle', 'Cost unavailable.'));
     list.append(item);

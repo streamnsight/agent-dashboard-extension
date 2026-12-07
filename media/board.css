@@ -55,6 +55,7 @@ textarea { min-height: 78px; resize: vertical; }
 .lane-label { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; }
 .lane-label h2 { overflow-wrap: anywhere; }
 .lane-actions { margin-left: auto; }
+.lane-usage { flex-basis: 100%; color: var(--muted); font-size: 11px; margin: 0 5px; }
 .disclosure, .project-name, .text-button, .card-title, .close { border: 0; background: transparent; text-align: left; }
 .disclosure { padding: 0; width: 23px; text-align: center; color: var(--muted); font-size: 19px; }
 .project-name { font-size: inherit; font-weight: inherit; padding: 3px 5px; overflow-wrap: anywhere; }
