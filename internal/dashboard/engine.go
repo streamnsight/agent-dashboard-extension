@@ -145,13 +145,15 @@ func (e *Engine) dispatch(ctx context.Context) {
 		for _, task := range ready[:min(len(ready), remainingCapacity(*state))] {
 			agent := chosenAgent(state.Projects[task.ProjectID], task)
 			run := state.Runs[task.RunID]
-			if run == nil || run.Phase != phaseSetup || run.Agent != agent || !run.Spec.equal(task.Spec) {
+			results := prerequisiteResults(*state, task)
+			if run == nil || run.Phase != phaseSetup || run.Agent != agent || !run.Spec.equal(task.Spec) ||
+				!slices.Equal(run.Prerequisites, results) {
 				id, err := newID()
 				if err != nil {
 					return err
 				}
 				branch := "dashboard/" + branchPart(task.Spec.ID) + "-" + id[:12]
-				run = &Run{ID: id, TaskKey: task.Key, Spec: task.Spec, Revision: task.Revision, Agent: agent,
+				run = &Run{ID: id, TaskKey: task.Key, Spec: task.Spec, Revision: task.Revision, Agent: agent, Prerequisites: results,
 					Worktree: filepath.Join(e.store.dataDir, "worktrees", id[:18]), Branch: branch, Token: id, Created: nowMillis()}
 				state.Runs[run.ID] = run
 			}
@@ -230,6 +232,10 @@ func (e *Engine) launch(ctx context.Context, run Run) {
 	if task == nil || state.Projects[task.ProjectID] == nil {
 		return
 	}
+	if !slices.Equal(run.Prerequisites, prerequisiteResults(state, task)) {
+		e.launchIssue(run, &HoldError{Kind: "deferred", Reason: "A prerequisite result changed"})
+		return
+	}
 	project := *state.Projects[task.ProjectID]
 	head, err := integrationHead(ctx, project)
 	if err != nil {
@@ -239,15 +245,10 @@ func (e *Engine) launch(ctx context.Context, run Run) {
 	if run.Base == "" {
 		run.Base = head
 	}
-	for _, id := range run.Spec.Dependencies {
-		dependency := state.Tasks[projectTaskKey(task.ProjectID, id)]
-		if dependency == nil || dependency.Status != Done {
-			e.launchIssue(run, &HoldError{Kind: "setup", Reason: "Waiting for " + id})
-			return
-		}
-		if dependency.Integration != "" {
-			if _, err := gitText(ctx, project.Path, "merge-base", "--is-ancestor", dependency.Integration, run.Base); err != nil {
-				e.launchIssue(run, &HoldError{Kind: "setup", Reason: "The integration branch must contain the accepted change from " + id})
+	for _, result := range run.Prerequisites {
+		if result.Integration != "" {
+			if _, err := gitText(ctx, project.Path, "merge-base", "--is-ancestor", result.Integration, run.Base); err != nil {
+				e.launchIssue(run, &HoldError{Kind: "setup", Reason: "The integration branch must contain the accepted change from " + result.TaskID})
 				return
 			}
 		}
@@ -269,7 +270,7 @@ func (e *Engine) launch(ctx context.Context, run Run) {
 		return
 	}
 	launch := Launch{RunID: run.ID, Token: run.Token, Title: run.Spec.ID + " " + run.Spec.Title,
-		Directory: run.Worktree, Prompt: workerPrompt(&Task{Spec: run.Spec}, project), project: &project}
+		Directory: run.Worktree, Prompt: workerPrompt(&Task{Spec: run.Spec}, project) + prerequisitePrompt(run.Prerequisites), project: &project}
 	startAuthorized := false
 	bind := func(session Session) error {
 		err := e.store.Change(ctx, func(state *State) error {
@@ -281,7 +282,8 @@ func (e *Engine) launch(ctx context.Context, run Run) {
 				running, _ := activeCounts(*state)
 				if !state.Settings.DispatchEnabled || !state.Providers[run.Agent].Ready || running > state.Settings.MaxConcurrent ||
 					stored.Phase != phaseStarting || task.Status != TODO || !task.Published ||
-					!run.Spec.equal(task.Spec) || len(prerequisites(*state, task)) != 0 || state.tokenBudgetHold(run.Agent) != "" {
+					!run.Spec.equal(task.Spec) || len(prerequisites(*state, task)) != 0 ||
+					!slices.Equal(run.Prerequisites, prerequisiteResults(*state, task)) || state.tokenBudgetHold(run.Agent) != "" {
 					return &HoldError{Kind: "deferred", Reason: "The task is no longer eligible for automatic dispatch"}
 				}
 			}

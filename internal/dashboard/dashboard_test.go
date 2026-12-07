@@ -487,6 +487,7 @@ type simulator struct {
 	mu       sync.Mutex
 	sessions map[string]Session
 	starts   int
+	launches []Launch
 	replied  string
 	hold     string
 }
@@ -514,6 +515,7 @@ func (s *simulator) Start(_ context.Context, launch Launch, bind func(Session) e
 	session.Status = SessionActive
 	s.mu.Lock()
 	s.starts++
+	s.launches = append(s.launches, launch)
 	s.mu.Unlock()
 	s.add(session)
 	return bind(session)

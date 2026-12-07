@@ -56,27 +56,36 @@ type Task struct {
 	Created     int64    `json:"created"`
 }
 
+type PrerequisiteResult struct {
+	TaskID      string `json:"taskId"`
+	RunID       string `json:"runId,omitempty"`
+	Integration string `json:"integration,omitempty"`
+	Deliverable string `json:"deliverable,omitempty"`
+	Handoff     string `json:"handoff,omitempty"`
+}
+
 type Run struct {
-	ID             string   `json:"id"`
-	TaskKey        string   `json:"taskKey"`
-	Spec           TaskSpec `json:"spec"`
-	Revision       string   `json:"revision,omitempty"`
-	Agent          string   `json:"agent"`
-	SessionID      string   `json:"sessionId,omitempty"`
-	Worktree       string   `json:"worktree,omitempty"`
-	Branch         string   `json:"branch,omitempty"`
-	Base           string   `json:"base,omitempty"`
-	Token          string   `json:"token,omitempty"`
-	Phase          string   `json:"phase"`
-	StartRequested bool     `json:"startRequested,omitempty"`
-	Created        int64    `json:"created"`
-	Updated        int64    `json:"updated"`
-	Imported       bool     `json:"imported,omitempty"`
-	Integration    string   `json:"integration,omitempty"`
-	Deliverable    string   `json:"deliverable,omitempty"`
-	Handoff        string   `json:"handoff,omitempty"`
-	AcceptedAt     int64    `json:"acceptedAt,omitempty"`
-	TokensUsed     int64    `json:"tokensUsed,omitempty"`
+	ID             string               `json:"id"`
+	TaskKey        string               `json:"taskKey"`
+	Spec           TaskSpec             `json:"spec"`
+	Revision       string               `json:"revision,omitempty"`
+	Agent          string               `json:"agent"`
+	SessionID      string               `json:"sessionId,omitempty"`
+	Worktree       string               `json:"worktree,omitempty"`
+	Branch         string               `json:"branch,omitempty"`
+	Base           string               `json:"base,omitempty"`
+	Token          string               `json:"token,omitempty"`
+	Phase          string               `json:"phase"`
+	StartRequested bool                 `json:"startRequested,omitempty"`
+	Created        int64                `json:"created"`
+	Updated        int64                `json:"updated"`
+	Imported       bool                 `json:"imported,omitempty"`
+	Integration    string               `json:"integration,omitempty"`
+	Deliverable    string               `json:"deliverable,omitempty"`
+	Handoff        string               `json:"handoff,omitempty"`
+	Prerequisites  []PrerequisiteResult `json:"prerequisites,omitempty"`
+	AcceptedAt     int64                `json:"acceptedAt,omitempty"`
+	TokensUsed     int64                `json:"tokensUsed,omitempty"`
 
 	Usage *RunUsage `json:"usage,omitempty"`
 }

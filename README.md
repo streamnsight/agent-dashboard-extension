@@ -35,6 +35,8 @@ Managed Codex uses the approval settings from the pinned Planning Chat’s lates
 
 Edit the worker's draft in the **Handoff** field during final Review. **Accept & Mark Done** saves that text with the accepted deliverable or integration commit. The reviewer integrates code through their normal Git workflow. Prerequisites release after acceptance. Open the completed card's **Details** to see the accepted result and handoff. If a task definition changes, its **Previous accepted results** show the earlier handoffs and their source runs.
 
+Dependent tasks receive the reviewed notes with their prerequisite card IDs, source runs, and accepted commits or deliverables. Their worktree starts from the integration branch with the accepted changes. Each run keeps the prerequisite results it used.
+
 When publishing a plan that includes work completed earlier, open its queued card and choose **Record Completed Work**. Enter the integration commit and how you verified the result. The board records Done without starting an agent session.
 
 ## Local discovery and storage
