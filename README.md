@@ -6,7 +6,7 @@ Agent Dashboard tracks local Codex and Claude Code work in VS Code. The Global B
 
 1. In VS Code, run **Extensions: Install from VSIX** and choose `agent-dashboard-darwin-arm64.vsix`.
 2. Use Codex, Claude Code, or both. On Apple silicon, the runner can use the Codex executable bundled with the official VS Code extension or the ChatGPT desktop app in `/Applications`. Sign in to Codex with ChatGPT or to Claude Code with your Claude subscription. Set the executable path in VS Code Settings if the runner can't find your agent. [Codex CLI](https://learn.chatgpt.com/docs/cli) · [Claude Code setup](https://code.claude.com/docs/en/setup)
-3. Click the **Agent Dashboard** icon in the left Activity Bar, then click **Open Board** to show the Kanban board in the center editor. Click **Start Runner** if prompted. You can also open the board from the status bar or run **Agent Dashboard: Open Board** from the Command Palette. Run **Agent Dashboard: Open Master Workspace** for a separate window with all projects.
+3. Click the **Agent Dashboard** icon in the left Activity Bar to open the Global Board in the center editor. Click **Start Runner** if prompted. Run **Agent Dashboard: Open Master Workspace** for a separate window with all projects.
 4. Click **New Project Plan**, select a folder or create one, and choose your agent. The dashboard opens that folder's `PLAN.md` and loads the planning instructions into the new chat. Read the guide beside the chat, then send your planning brief. Use **Planning Chat** to return to the saved conversation. The master workspace can display any folders you add to its Explorer.
 
 The runner starts as a separate local process and keeps dispatching while VS Code is closed and the Mac is awake. Use **Agent Dashboard: Stop Runner** to stop the scheduler. You can view a project board by running **Agent Dashboard: Open Board** in that project's folder or worktree.
@@ -57,7 +57,7 @@ Use Go 1.23 or newer, Apple command-line developer tools, and Node.js 22 or newe
 | --- | --- | --- |
 | Runner, plan parsing, scheduling, or agent adapters | `npm run test:runner` | Go tests for plan validation, queue and review state, Git worktrees, and agent protocol fixtures. |
 | Extension utilities | `npm run test:extension` | Node unit tests without VS Code or a runner. |
-| Board launchers | `npm run test:vscode:launcher` | One VS Code window checks the Activity Bar and status bar with the runner stopped. |
+| Board launcher | `npm run test:vscode:launcher` | One VS Code window checks opening and refocusing the Global Board from the Activity Bar. |
 | Board workflow or extension-to-runner integration | `npm run build`, then `npm run test:vscode` | The full publish, review, and reconnect workflow across master, project, and worktree windows. |
 
 Use `npm run test:runner -- -run 'TestPlanValidation|TestPublishRequiresExactValidRevision'` to run only the plan and publish tests. `npm test` runs the Go and Node suites together.

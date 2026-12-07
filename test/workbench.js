@@ -12,8 +12,8 @@ const draft = '# Test project\n\n## Tasks\n\n### TEST-01 Sample task\n\nDraft te
 async function verifyLauncherSmoke(plan) {
   const browser = await connectWorkbench();
   try {
-    const { page } = await findBoard(browser);
-    await vscode.commands.executeCommand('workbench.action.closeActiveEditor');
+    const page = browser.contexts().flatMap(context => context.pages()).find(candidate => candidate.url().startsWith('vscode-file:'));
+    assert.ok(page, 'the VS Code workbench is available');
     await verifyBoardLaunchers(page, await vscode.workspace.openTextDocument(plan));
     const { frame } = await findBoard(browser);
     await frame.getByRole('button', { name: 'Start Runner', exact: true }).waitFor();
@@ -23,16 +23,23 @@ async function verifyLauncherSmoke(plan) {
 }
 
 async function verifyBoardLaunchers(page, document) {
-  await vscode.window.showTextDocument(document);
-  await page.locator('[id="workbench.parts.statusbar"]').getByText('Agent Dashboard', { exact: true }).click();
-  await until(() => vscode.window.tabGroups.activeTabGroup.activeTab?.label === 'Global Board');
-  await vscode.window.showTextDocument(document);
   const activityBar = page.locator('[id="workbench.parts.activitybar"]');
-  await activityBar.getByRole('tab', { name: /^Agent Dashboard\b/ }).click();
-  const sidebar = page.locator('[id="workbench.parts.sidebar"]');
-  await sidebar.getByRole('button', { name: 'Open Board', exact: true }).click();
-  await until(() => vscode.window.tabGroups.activeTabGroup.activeTab?.label === 'Global Board');
+  const icon = activityBar.getByRole('tab', { name: /^Agent Dashboard\b/ });
+  await icon.waitFor();
+  assert.equal(await icon.count(), 1);
+  for (let click = 0; click < 2; click++) {
+    await vscode.window.showTextDocument(document);
+    await icon.click();
+    await until(() => vscode.window.tabGroups.activeTabGroup.activeTab?.label === 'Global Board',
+      'one Activity Bar click should focus the Global Board');
+  }
+  const boardTabs = vscode.window.tabGroups.all.flatMap(group => group.tabs).filter(tab => tab.label === 'Global Board');
+  assert.equal(boardTabs.length, 1);
   assert.equal(vscode.window.tabGroups.activeTabGroup.viewColumn, vscode.ViewColumn.One);
+  const sidebar = page.locator('[id="workbench.parts.sidebar"]');
+  assert.equal(await sidebar.getByRole('button', { name: 'Open Board', exact: true }).count(), 0);
+  const statusBar = page.locator('[id="workbench.parts.statusbar"]');
+  assert.equal(await statusBar.getByText('Agent Dashboard', { exact: true }).count(), 0);
 }
 
 async function verifyWorkbench(runner, first, second, currentVersion) {

@@ -52,7 +52,7 @@ async function main() {
     } else {
       await prepareWorkflow();
     }
-    const windows = launcher ? [['launcher', master]] :
+    const windows = launcher ? [['launcher', first]] :
       [['master', master], ['project', first], ['worktree', worktree], ['masterWithFolder', master]];
     const common = { AGENT_DASHBOARD_DATA_DIR: dataDir, AGENT_DASHBOARD_TEST_FIRST: first, AGENT_DASHBOARD_TEST_SECOND: second,
       AGENT_DASHBOARD_TEST_CLAUDE_STATE: claudeState };

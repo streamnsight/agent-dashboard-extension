@@ -30,17 +30,17 @@ function activate(context) {
   for (const [name, action] of Object.entries(commands)) {
     context.subscriptions.push(vscode.commands.registerCommand(`agentDashboard.${name}`, () => controller.guard(action)));
   }
-  context.subscriptions.push(vscode.window.registerTreeDataProvider('agentDashboard.launcher', {
-    getChildren: () => [],
-    getTreeItem: item => item
+  const launcher = vscode.window.createTreeView('agentDashboard.launcher', {
+    treeDataProvider: { getChildren: () => [], getTreeItem: item => item }
+  });
+  const openFromActivityBar = () => controller.guard(async () => {
+    await vscode.commands.executeCommand('workbench.view.explorer');
+    return controller.open('');
+  });
+  context.subscriptions.push(launcher, launcher.onDidChangeVisibility(event => {
+    if (event.visible) void openFromActivityBar();
   }));
-  const launcher = vscode.window.createStatusBarItem('agentDashboard.boardLauncher', vscode.StatusBarAlignment.Left, 10);
-  launcher.name = 'Agent Dashboard';
-  launcher.text = 'Agent Dashboard';
-  launcher.tooltip = 'Open the Agent Dashboard Kanban board';
-  launcher.command = 'agentDashboard.openBoard';
-  context.subscriptions.push(launcher);
-  launcher.show();
+  if (launcher.visible) void openFromActivityBar();
   context.subscriptions.push(vscode.window.registerWebviewPanelSerializer(panelType, {
     deserializeWebviewPanel: (panel, state) => controller.bind(panel, typeof state?.projectId === 'string' ? state.projectId : '')
   }));
