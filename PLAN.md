@@ -215,7 +215,7 @@ Graph validation takes `O(tasks + dependency links)` time and space per publish.
 
 ### 5. Validate and package the pilot
 
-- [ ] **ADE-12** Run the Codex workflow below in VS Code under ChatGPT subscription sign-in. Depends on `ADE-01`, `ADE-07`, `ADE-09`, `ADE-11`, and `ADE-14`. Record effective auth, results for supported launchers, and reconnect and restart behavior. The signed-in Claude Code and simultaneous two-agent checks are tracked in `ADE-02` and `ADE-06`.
+- [x] **ADE-12** Run the Codex workflow below in VS Code under ChatGPT subscription sign-in. Depends on `ADE-01`, `ADE-07`, `ADE-09`, `ADE-11`, and `ADE-14`. Record effective auth, results for supported launchers, and reconnect and restart behavior. The signed-in Claude Code and simultaneous two-agent checks are tracked in `ADE-02` and `ADE-06`.
 - [x] **ADE-13** Package the extension and runner in one Apple silicon VSIX. Verify installation in a fresh VS Code profile, one task from publish to Done with a simulated worker, and reuse of the same data directory and task history after a package update. Live pilot acceptance depends on `ADE-12`.
 - [x] **ADE-14** Move a previously discovered session into its project when its folder is registered. Depends on `ADE-10`. Validate it with the Codex conversation implementing this plan.
 
@@ -290,7 +290,7 @@ The 0.1.23 VSIX exercised **Approve** in an isolated workbench. The runner merge
 - The Global Board showed history for the imported fixture and launched `claude attach` with its original session ID. The Planning Chat shortcut started a fixture session in the registered project folder and reopened the same session from the project window.
 - Upgrading from 0.1.0 to 0.1.1 and then from 0.1.1 to 0.1.2 loaded the bundled runner for each upgrade with accepted work, settings, and the single imported card intact.
 - The 0.1.10 to 0.1.11 upgrade passed the packaged workbench flow with the same accepted work, settings, and discovered card after switching runner versions.
-- Approval and clarification handling with a ChatGPT-hosted model remains open. The current pilot focuses on Codex dispatch under the workspace billing rules and the runner token budget. Signed-in Claude Code validation and the paired subscription run are deferred.
+- Command approval with a ChatGPT-hosted model remains open. Signed-in Claude Code validation and the paired subscription run are deferred.
 
 ## End-to-end validation
 
@@ -306,6 +306,18 @@ Run the Codex steps for the current pilot. Test both agents together once a sign
 8. With simulated workers, queue more than five eligible tasks. Verify that all five slots fill, recognized outside activity reduces how many new runs can launch, and changing the limit applies to subsequent starts.
 
 Develop each feature on its own branch and commit it. Test in the relevant environment and validate the flow end to end before merging to `dev` if present, then follow the repository's workflow for `main`.
+
+### ADE-12 pilot evidence
+
+On December 6, 2026, the packaged dashboard `0.1.23`, Codex App Server `0.174.0-alpha.17`, and Codex VS Code extension `26.1201.41126` ran in isolated VS Code profiles with disposable Git repositories. All four supplied integration commits were ancestors of the ADE-12 checkout at `c634571`. The live board retained ADE-14's accepted run `4029ff23-854e-41a1-a8fb-0080e4039569`, and its original native ID appeared once in the global plan.
+
+- Native `account/read` reported `chatgpt` and `business`. The rate-limit response reported available workspace credits and left included usage unknown. With dispatch enabled and a zero-token limit, the published prerequisite stayed in TODO with a free slot, a workspace-credit hold, and no run. With a positive limit, simulated API-key sign-in and a reported spending limit each kept an otherwise eligible card in TODO with its reason visible and zero launch attempts.
+- **New Project Plan** opened the saved draft for an existing repository and created a draft under a different parent. Canceling the folder picker kept the project count, and choosing the same folder reused its draft, swimlane, and planning ID. Both native planning shortcuts reopened their saved IDs. The Global Board retained both swimlanes after adding and removing an Explorer root. The new repository accepted an initial commit.
+- The Global Board previewed the second draft without queuing it and published the first draft. The official Codex sidebar and the same-server terminal attached to the prerequisite's original native thread `01a24f0f-0e8f-70e0-b5e2-e62bb0e50305` while its hosted question was pending. Reopening VS Code kept the same run and turn. After restarting the runner, the Project Board replayed the question, and its answer completed that same turn. Both board scopes reopened the pinned planning thread. **View Changes** opened the diff from the original task worktree, and **Open Board** in that worktree showed the correct project.
+- The prerequisite reported 57,027 tokens against the initial 100,000-token limit. After the reviewer committed the worker's fixture file, **Approve** integrated `ec641570748f11653efe07cb75911a4def595588`, saved the edited handoff, and showed Done on both boards. At a limit of 57,027 tokens, the successor stayed queued after approval. Resetting the counter kept the prerequisite's recorded usage and released the successor. The successor's base and Git HEAD matched the approved commit, and its single hosted turn received the handoff and read the accepted file. Its 28,448 tokens persisted through restart and held a new task in a second project when the limit was set to that total.
+- Two standalone native Codex shell turns started while the runner was stopped. On startup, one appeared in the registered project and one in **Unassigned**. Both moved from In Progress to Review and retained their original runs, saved history, and one `GLOBAL_PLAN.md` entry per native ID after restart. The imported card opened the original session through its daemon socket in the native terminal.
+- The native usage read matched both hosted threads and returned USD 0 in native usage and 1.416568 estimated credits in total. Personal analytics returned no daily row for the matching UTC date. Posted workspace credit charges remain unverified.
+- `go test ./...`, `npm run test:extension`, and `npm run test:vscode -- dist/agent-dashboard-darwin-arm64.vsix` passed. The seven-task scheduler fixture filled five slots with four managed starts and one outside session. Reopening the store produced no duplicate starts, and raising capacity to six released one more task. The protocol fixture verified a single interrupt when reported usage reached the token cap.
 
 ## Decisions for review
 
