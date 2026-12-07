@@ -50,6 +50,7 @@ func (c *Codex) event(client *rpcSocket, message rpcMessage) {
 	c.eventsMu.Lock()
 	entry := c.threadEvents(event.ThreadID)
 	becameActive := false
+	refreshCost := false
 	if len(message.ID) != 0 {
 		request := requestFrom(message, client)
 		entry.requests[request.ID] = request
@@ -62,6 +63,8 @@ func (c *Codex) event(client *rpcSocket, message rpcMessage) {
 			entry.status, entry.reason = SessionActive, ""
 			becameActive = true
 		case "turn/completed":
+			refreshCost = event.Turn.ID != "" && event.Turn.ID != entry.costTurn
+			entry.costTurn = event.Turn.ID
 			entry.status, entry.reason = SessionDone, ""
 			if event.Turn.Status == "failed" || event.Turn.Status == "interrupted" {
 				entry.status, entry.reason = SessionFailed, "Codex turn "+event.Turn.Status
@@ -121,6 +124,10 @@ func (c *Codex) event(client *rpcSocket, message rpcMessage) {
 	c.eventsMu.Unlock()
 	if becameActive {
 		c.recordTurnActive(event.ThreadID)
+	}
+	if refreshCost && c.store != nil {
+		// The cost RPC needs the reader to keep processing App Server responses.
+		go c.refreshCompletedTaskCosts(event.ThreadID)
 	}
 	if c.signal != nil && !strings.HasSuffix(message.Method, "/delta") && !strings.HasSuffix(message.Method, "Delta") {
 		c.signal()

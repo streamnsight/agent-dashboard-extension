@@ -31,6 +31,7 @@ type codexEvents struct {
 	status         string
 	reason         string
 	budgetStopTurn string
+	costTurn       string
 }
 
 type Codex struct {

@@ -2,6 +2,7 @@ package dashboard
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -99,7 +100,7 @@ func TestCodexTaskCostsUseNativeThreadScope(t *testing.T) {
 			return `{}`
 		}
 	})
-	provider := &Codex{socket: socket, version: "fixture", store: store}
+	provider := &Codex{socket: socket, version: "fixture", store: store, events: map[string]*codexEvents{}}
 	engine := &Engine{store: store, providers: map[string]Provider{CodexAgent: provider}}
 	api := &localAPI{engine: engine}
 	must(t, store.Change(ctx, func(state *State) error {
@@ -124,6 +125,13 @@ func TestCodexTaskCostsUseNativeThreadScope(t *testing.T) {
 	}
 	if len(requested) != 0 {
 		t.Fatal("the cost read queried an imported session or an unscoped account total")
+	}
+	completed := rpcMessage{Method: "turn/completed", Params: json.RawMessage(`{"threadId":"with-cost","turn":{"id":"second","status":"completed"}}`)}
+	provider.event(nil, completed)
+	provider.event(nil, completed)
+	waitFor(t, requested, "with-cost")
+	if len(requested) != 0 {
+		t.Fatal("a replayed completion queried usage twice")
 	}
 	reopened, err := OpenStore(store.dataDir)
 	must(t, err)

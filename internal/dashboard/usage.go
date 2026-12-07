@@ -92,6 +92,21 @@ type codexThreadUsage struct {
 	EstimatedCreditMicros *int64 `json:"estimatedUsageCreditsMicros"`
 }
 
+func (c *Codex) refreshCompletedTaskCosts(threadID string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	state, err := c.store.Read(ctx)
+	if err != nil {
+		return
+	}
+	for _, run := range state.Runs {
+		if run.Agent == CodexAgent && run.SessionID == threadID && !run.Imported && run.TokensUsed > 0 {
+			c.refreshTaskCosts(ctx, state, run.TaskKey)
+			return
+		}
+	}
+}
+
 func (c *Codex) refreshTaskCosts(ctx context.Context, state State, key string) {
 	var attempts []*Run
 	for _, run := range state.Runs {
