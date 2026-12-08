@@ -74,6 +74,9 @@ func (e *Engine) queueApprovalRepair(ctx context.Context, project Project, task 
 			registered == nil || registered.IntegrationBranch != project.IntegrationBranch {
 			return errors.New("the task, session or integration target changed during approval")
 		}
+		if registered.Paused && failure.Operation == projectReviewOperation {
+			return errProjectPaused
+		}
 		for _, previous := range stored.ApprovalRepairs {
 			if previous.ID == id {
 				return fmt.Errorf("%s. A repair already exists for this result and target. Continue in the original session", failure.Message)
@@ -110,6 +113,8 @@ func repairHold(state State, task *Task, run *Run) string {
 	health := state.Providers[run.Agent]
 	_, _, occupied := activeCounts(state)
 	switch {
+	case state.Projects[task.ProjectID] != nil && state.Projects[task.ProjectID].Paused:
+		return projectPausedReason
 	case !state.Settings.DispatchEnabled:
 		return "Dispatch is paused"
 	case budgetHold != "":

@@ -48,7 +48,7 @@ func (p *Project) coordinates() bool {
 }
 
 func (p *Project) coordinationTurn() *coordinationTurn {
-	if p.Coordination == nil {
+	if p == nil || p.Coordination == nil {
 		return nil
 	}
 	return p.Coordination.Turn
@@ -130,7 +130,7 @@ func (e *Engine) reserveCoordination(state *State) ([]coordinationDispatch, erro
 	}
 	work := map[string][]*Task{}
 	for _, task := range state.Tasks {
-		if state.Projects[task.ProjectID].coordinates() {
+		if project := state.Projects[task.ProjectID]; project.coordinates() && !project.Paused {
 			work[task.ProjectID] = append(work[task.ProjectID], task)
 		}
 	}
@@ -205,6 +205,10 @@ func (e *Engine) claimAssignment(ctx context.Context, directory, sessionID, turn
 			task := state.Tasks[projectTaskKey(project.ID, taskID)]
 			if run := state.Runs[turn.Claims[taskID]]; run != nil {
 				receipt = assignmentReceipt{run.ID, run.Worktree, run.Branch, run.SessionID, run.Phase}
+				return nil
+			}
+			if project.Paused {
+				receipt.Status = projectPausedReason
 				return nil
 			}
 			version := turn.Events[queueEvent(taskID)]

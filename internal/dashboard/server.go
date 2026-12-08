@@ -101,6 +101,7 @@ type localAPI struct {
 type apiRequest struct {
 	Action                string   `json:"action"`
 	ProjectID             string   `json:"projectId"`
+	Paused                *bool    `json:"paused"`
 	TaskID                string   `json:"taskId"`
 	TaskKey               string   `json:"taskKey"`
 	TargetKey             string   `json:"targetKey"`
@@ -161,6 +162,11 @@ func (api *localAPI) invoke(ctx context.Context, in apiRequest) (any, error) {
 		return e.Board(ctx, in.ProjectID)
 	case "register":
 		return e.store.Register(ctx, in.Path, in.Agent)
+	case "projectRunState":
+		if in.Paused == nil {
+			return nil, errors.New("choose Run or Pause for this project")
+		}
+		return nil, e.SetProjectPaused(ctx, in.ProjectID, *in.Paused)
 	case "projectSettings":
 		err := e.store.ConfigureProject(ctx, in.ProjectID, in.Agent, in.Branch)
 		e.Signal()

@@ -52,7 +52,15 @@ func TestProjectAgentReviewsRepairsAndIntegrates(t *testing.T) {
 	}
 	fixture.finish(t, planning.ID, "Verified the corrected commit.", 0)
 	engine.confirmCoordination(ctx)
+	must(t, engine.SetProjectPaused(ctx, project.ID, true))
 	engine = fixture.restart(t, engine)
+	runCycle(t, engine)
+	held := readState(t, engine.store)
+	if held.Tasks[run.TaskKey].Status != Review || held.Runs[run.ID].currentProjectReview().Status != projectReviewPending ||
+		gitMust(t, project.Path, "rev-parse", "HEAD") != run.Base {
+		t.Fatal("the paused project applied or lost its pending review")
+	}
+	must(t, engine.SetProjectPaused(ctx, project.ID, false))
 	runCycle(t, engine)
 	state := readState(t, engine.store)
 	task, stored := state.Tasks[run.TaskKey], state.Runs[run.ID]

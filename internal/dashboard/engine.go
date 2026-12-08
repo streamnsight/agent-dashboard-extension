@@ -23,6 +23,7 @@ const (
 	phaseWaiting   = "waiting"
 	phaseReview    = "review"
 	phaseSetup     = "setup"
+	phasePaused    = "paused"
 	phaseDone      = "done"
 	phaseUncertain = "uncertain"
 )
@@ -59,6 +60,7 @@ func (e *Engine) Loop(ctx context.Context) {
 	defer ticker.Stop()
 	e.restoreApprovalRepairs(ctx)
 	e.restoreCoordination(ctx)
+	e.restoreWorkerStarts(ctx)
 	e.reconcile(ctx)
 	e.dispatch(ctx)
 	for {
@@ -124,6 +126,7 @@ func (e *Engine) dispatch(ctx context.Context) {
 	if err != nil {
 		return
 	}
+	e.pauseActiveWorkers(ctx, state)
 	if state.tokenBudgetHold(CodexAgent) != "" {
 		e.stopAtTokenLimit(ctx, state)
 		return
@@ -139,7 +142,9 @@ func (e *Engine) dispatch(ctx context.Context) {
 		}
 		var ready []*Task
 		for _, task := range state.Tasks {
-			if queuedApprovalRepair(*state, task) || (taskReady(*state, task) && !needsAssignment(*state, task)) {
+			run := state.Runs[task.RunID]
+			if queuedApprovalRepair(*state, task) || (taskReady(*state, task) && !needsAssignment(*state, task)) ||
+				(run != nil && run.Phase == phasePaused && pausedWorkerHold(*state, task, run) == "") {
 				ready = append(ready, task)
 			}
 		}
@@ -154,6 +159,11 @@ func (e *Engine) dispatch(ctx context.Context) {
 		})
 		for _, task := range ready[:min(len(ready), remainingCapacity(*state))] {
 			run := state.Runs[task.RunID]
+			if run != nil && run.Phase == phasePaused {
+				run.Phase, run.Updated = phaseStarting, nowMillis()
+				claims = append(claims, *run)
+				continue
+			}
 			if task.ReviewKind == "repair" {
 				run.Phase = phaseRepairStarting
 				claims = append(claims, *run)
@@ -163,7 +173,7 @@ func (e *Engine) dispatch(ctx context.Context) {
 			if err != nil {
 				return err
 			}
-			run.Phase, run.Updated = phasePreparing, nowMillis()
+			run.Phase, run.Updated, run.StartRequested = phasePreparing, nowMillis(), false
 			task.RunID, task.Reason = run.ID, "Preparing the task worktree"
 			claims = append(claims, *run)
 		}
@@ -180,6 +190,8 @@ func (e *Engine) dispatch(ctx context.Context) {
 			defer e.running.Done()
 			if run.Phase == phaseRepairStarting {
 				e.settleApprovalRepair(run, e.resumeApprovalRepair(ctx, run))
+			} else if run.Phase == phaseStarting && run.ProjectPauseTurn != "" {
+				e.resumePausedWorker(ctx, run)
 			} else {
 				e.launch(ctx, run)
 			}
@@ -227,7 +239,7 @@ func taskReady(state State, task *Task) bool {
 		return false
 	}
 	project := state.Projects[task.ProjectID]
-	if project == nil || len(prerequisites(state, task)) != 0 {
+	if project == nil || project.Paused || len(prerequisites(state, task)) != 0 {
 		return false
 	}
 	agent := chosenAgent(project, task)
@@ -250,9 +262,16 @@ func activeCounts(state State) (running, waiting, occupied int) {
 		}
 	}
 	for _, task := range state.Tasks {
-		if run := state.Runs[task.RunID]; run != nil &&
-			(run.Phase == phasePreparing || run.Phase == phaseStarting || run.Phase == phaseRepairStarting) &&
-			!counted[sessionKey(run.Agent, run.SessionID)] {
+		run := state.Runs[task.RunID]
+		if run == nil {
+			continue
+		}
+		key := sessionKey(run.Agent, run.SessionID)
+		session := state.Sessions[key]
+		confirmingPause := run.Phase == phaseActive && run.ProjectPauseTurn != "" &&
+			(session == nil || session.taskStatus() == SessionUnknown)
+		if !counted[key] && (run.Phase == phasePreparing || run.Phase == phaseStarting ||
+			run.Phase == phaseRepairStarting || confirmingPause) {
 			running++
 		}
 	}
@@ -292,6 +311,10 @@ func (e *Engine) launch(ctx context.Context, run Run) {
 		return
 	}
 	project := *state.Projects[task.ProjectID]
+	if project.Paused {
+		e.launchIssue(run, &HoldError{Kind: "deferred", Reason: projectPausedReason})
+		return
+	}
 	head, err := integrationHead(ctx, project)
 	if err != nil {
 		e.launchIssue(run, &HoldError{Kind: "setup", Reason: err.Error()})
@@ -319,13 +342,36 @@ func (e *Engine) launch(ctx context.Context, run Run) {
 		return
 	}
 	if err := e.store.Change(ctx, func(current *State) error {
+		if current.Projects[task.ProjectID].Paused {
+			return &HoldError{Kind: "deferred", Reason: projectPausedReason}
+		}
 		current.Runs[run.ID].Phase, current.Runs[run.ID].Updated = phaseStarting, nowMillis()
 		return nil
 	}); err != nil {
+		e.launchIssue(run, err)
 		return
 	}
 	launch := Launch{RunID: run.ID, Token: run.Token, Title: run.Spec.ID + " " + run.Spec.Title,
 		Directory: run.Worktree, Prompt: workerPrompt(&Task{Spec: run.Spec}, project) + prerequisitePrompt(run.Prerequisites), project: &project}
+	provider := e.providers[run.Agent]
+	if provider == nil {
+		e.launchIssue(run, &HoldError{Kind: "subscription", Reason: "The task's agent is unavailable"})
+		return
+	}
+	_, nativeCodex := provider.(*Codex)
+	if nativeCodex {
+		launch.Prompt = workerTurnMarker(&run) + "\n\n" + launch.Prompt
+		launch.beforeTurn = func() error {
+			return e.store.Change(ctx, func(state *State) error {
+				if err := authorizeWorker(*state, run); err != nil {
+					return err
+				}
+				stored := state.Runs[run.ID]
+				stored.StartRequested, stored.Updated = true, nowMillis()
+				return nil
+			})
+		}
+	}
 	startAuthorized := false
 	bind := func(session Session) error {
 		err := e.store.Change(ctx, func(state *State) error {
@@ -333,21 +379,18 @@ func (e *Engine) launch(ctx context.Context, run Run) {
 			if stored == nil || task == nil || task.RunID != run.ID {
 				return &HoldError{Kind: "deferred", Reason: "The task's launch claim has changed"}
 			}
-			if !startAuthorized {
-				_, _, occupied := activeCounts(*state)
-				if !state.Settings.DispatchEnabled || !state.Providers[run.Agent].Ready || occupied > state.Settings.MaxConcurrent ||
-					stored.Phase != phaseStarting || task.Status != TODO || !task.Published ||
-					!run.Spec.equal(task.Spec) || len(prerequisites(*state, task)) != 0 ||
-					!slices.Equal(run.Prerequisites, prerequisiteResults(*state, task)) || state.tokenBudgetHold(run.Agent) != "" {
-					return &HoldError{Kind: "deferred", Reason: "The task is no longer eligible for automatic dispatch"}
+			if !nativeCodex && !startAuthorized {
+				if err := authorizeWorker(*state, run); err != nil {
+					return err
 				}
+				stored.StartRequested = true
 			}
-			if startAuthorized && session.Agent == CodexAgent && session.ID != "" && session.ID == stored.SessionID &&
+			if (startAuthorized || nativeCodex) && session.Agent == CodexAgent && session.ID != "" && session.ID == stored.SessionID &&
 				stored.Phase != phaseStarting {
 				// A turn notification already updated the bound session.
 				return nil
 			}
-			stored.StartRequested, stored.Updated = true, nowMillis()
+			stored.Updated = nowMillis()
 			if session.ID == "" {
 				return nil
 			}
@@ -375,14 +418,11 @@ func (e *Engine) launch(ctx context.Context, run Run) {
 		}
 		return err
 	}
-	provider := e.providers[run.Agent]
-	if provider == nil {
-		e.launchIssue(run, &HoldError{Kind: "subscription", Reason: "The task's agent is unavailable"})
-		return
-	}
 	if run.Agent == CodexAgent && run.SessionID != "" {
 		session := Session{Agent: run.Agent, ID: run.SessionID, CWD: run.Worktree, Title: launch.Title, Launcher: "codex-app-server", Owned: true, Managed: true, Status: SessionUnknown, Updated: nowMillis()}
-		if err = bind(session); err == nil {
+		if nativeCodex {
+			err = provider.Reply(ctx, session, Reply{Text: launch.Prompt, project: &project, beforeTurn: launch.beforeTurn})
+		} else if err = bind(session); err == nil {
 			err = provider.Reply(ctx, session, Reply{Text: launch.Prompt, project: &project})
 		}
 		if err == nil {
@@ -397,6 +437,19 @@ func (e *Engine) launch(ctx context.Context, run Run) {
 	}
 }
 
+func authorizeWorker(state State, run Run) error {
+	stored, task := state.Runs[run.ID], state.Tasks[run.TaskKey]
+	_, _, occupied := activeCounts(state)
+	if stored == nil || task == nil || task.RunID != run.ID || state.Projects[task.ProjectID] == nil ||
+		state.Projects[task.ProjectID].Paused || !state.Settings.DispatchEnabled || !state.Providers[run.Agent].Ready ||
+		occupied > state.Settings.MaxConcurrent || stored.Phase != phaseStarting || stored.StartRequested ||
+		task.Status != TODO || !task.Published || !run.Spec.equal(task.Spec) || len(prerequisites(state, task)) != 0 ||
+		!slices.Equal(run.Prerequisites, prerequisiteResults(state, task)) || state.tokenBudgetHold(run.Agent) != "" {
+		return &HoldError{Kind: "deferred", Reason: "The task is no longer eligible for automatic dispatch"}
+	}
+	return nil
+}
+
 func (e *Engine) launchIssue(run Run, problem error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 	defer cancel()
@@ -405,7 +458,7 @@ func (e *Engine) launchIssue(run Run, problem error) {
 		if task == nil || stored == nil || task.RunID != run.ID {
 			return nil
 		}
-		if stored.Phase == phaseActive || stored.Phase == phaseWaiting || stored.Phase == phaseReview {
+		if stored.Phase != phasePreparing && stored.Phase != phaseStarting {
 			return nil
 		}
 		stored.Updated = nowMillis()
@@ -413,6 +466,9 @@ func (e *Engine) launchIssue(run Run, problem error) {
 		if errors.As(problem, &hold) {
 			stored.Phase, stored.StartRequested = phaseSetup, false
 			task.Status, task.Reason, task.ReviewKind = TODO, hold.Reason, ""
+			if stored.ProjectPauseTurn != "" {
+				stored.Phase, task.Status = phasePaused, InProgress
+			}
 			if hold.Kind == "deferred" {
 				task.Reason, task.RetryAt = "", 0
 				return nil
@@ -431,7 +487,11 @@ func (e *Engine) launchIssue(run Run, problem error) {
 			return nil
 		}
 		stored.Phase = phaseUncertain
-		task.Status, task.Reason, task.ReviewKind = Review, bounded(problem.Error(), 850), "interrupted"
+		reason := bounded(problem.Error(), 850)
+		if stored.ProjectPauseTurn != "" {
+			reason = "Could not confirm resume. Open the recorded session. " + reason
+		}
+		task.Status, task.Reason, task.ReviewKind = Review, reason, "interrupted"
 		return nil
 	}); err != nil {
 		slog.Warn("persist launch status", "task", run.TaskKey, "error", err)
@@ -498,6 +558,7 @@ type Board struct {
 	ProjectID        string            `json:"projectId,omitempty"`
 	Blocked          map[string]string `json:"blocked"`
 	ReviewInPlanning map[string]bool   `json:"reviewInPlanning"`
+	ProjectPausing   map[string]string `json:"projectPausing"`
 	Running          int               `json:"running"`
 	Waiting          int               `json:"waiting"`
 	Available        int               `json:"available"`
@@ -512,17 +573,23 @@ func (e *Engine) Board(ctx context.Context, projectID string) (Board, error) {
 		return Board{}, err
 	}
 	board := Board{State: state, ProjectID: projectID, Blocked: map[string]string{}, DataDir: e.store.dataDir,
-		ReviewInPlanning: map[string]bool{}, WorkspacePath: filepath.Join(e.store.dataDir, workspaceName)}
+		ReviewInPlanning: map[string]bool{}, ProjectPausing: map[string]string{}, WorkspacePath: filepath.Join(e.store.dataDir, workspaceName)}
 	var occupied int
 	board.Running, board.Waiting, occupied = activeCounts(state)
 	board.Available = max(0, state.Settings.MaxConcurrent-occupied)
+	for id, project := range state.Projects {
+		if project.Paused && project.coordinationTurn() != nil {
+			board.ProjectPausing[id] = "Waiting for the pinned Planning Chat to finish its managed turn"
+		}
+	}
 	for key, task := range state.Tasks {
 		if (projectID != "" && task.ProjectID != projectID) || (!task.Published && task.Source != "imported" && task.Status != InProgress && task.Status != Review) {
 			delete(board.Tasks, key)
 			continue
 		}
 		run := state.Runs[task.RunID]
-		if reason, openPlanning := projectReviewHold(state, task, run, state.Projects[task.ProjectID]); reason != "" {
+		project := state.Projects[task.ProjectID]
+		if reason, openPlanning := projectReviewHold(state, task, run, project); reason != "" {
 			board.Blocked[key], board.ReviewInPlanning[key] = reason, openPlanning
 		}
 		if repair := run.currentRepair(); repair != nil && repair.State != repairFinished &&
@@ -531,6 +598,25 @@ func (e *Engine) Board(ctx context.Context, projectID string) (Board, error) {
 			if queuedApprovalRepair(state, task) {
 				board.Ready++
 			}
+		}
+		if project != nil && project.Paused && task.Status != Done && (run == nil || !run.Imported) {
+			if activity := projectPauseActivity(state, run); activity != "" {
+				// The lane carries the overall state. Keep the turn-specific reason on its own card.
+				if shown := board.ProjectPausing[project.ID]; shown == "" || activity < shown {
+					board.ProjectPausing[project.ID] = activity
+				}
+				board.Blocked[key] = projectPausedReason + " · " + activity
+			} else if task.ReviewKind != "input" {
+				board.Blocked[key] = projectPausedReason
+			}
+		} else if run != nil && run.Phase == phasePaused {
+			reason := pausedWorkerHold(state, task, run)
+			if reason == "" && board.Available == 0 {
+				reason = "Ready · waiting for a slot"
+			}
+			board.Blocked[key] = firstNonempty(reason, "Ready · waiting to resume the original session")
+		} else if run != nil && run.Phase == phaseActive && run.ProjectPauseTurn != "" {
+			board.Blocked[key] = projectPauseActivity(state, run)
 		}
 		if task.Status == TODO {
 			if taskReady(state, task) {
@@ -578,6 +664,7 @@ type acceptance struct {
 	Handoff          string `json:"handoff"`
 	projectReviewID  string
 	projectReviewer  string
+	automatic        bool
 }
 
 func readyForApproval(task *Task) bool {
@@ -624,6 +711,10 @@ func (e *Engine) accept(ctx context.Context, key string, review acceptance) erro
 		return errors.New("there is no recorded run for this handoff")
 	}
 	project := state.Projects[task.ProjectID]
+	automatic := review.automatic || review.projectReviewID != ""
+	if automatic && project != nil && project.Paused {
+		return errProjectPaused
+	}
 	proof, err := e.approvalProjectReview(ctx, state, task, run, project, review)
 	if err != nil {
 		return err
@@ -649,6 +740,15 @@ func (e *Engine) accept(ctx context.Context, key string, review acceptance) erro
 				return changedProjectResult("The worker checkout changed before integration. Review the current result.")
 			}
 			if err == nil && accepted != "" {
+				if automatic {
+					current, err := e.store.Read(ctx)
+					if err != nil {
+						return err
+					}
+					if current.Projects[project.ID].Paused {
+						return errProjectPaused
+					}
+				}
 				err = integrateReview(ctx, *project, accepted, "")
 				if err == nil {
 					accepted, err = integratedCommit(ctx, *project, accepted)
@@ -687,6 +787,9 @@ func (e *Engine) accept(ctx context.Context, key string, review acceptance) erro
 		if current == nil || current.Status != Review || current.RunID != task.RunID ||
 			current.ReviewKind != task.ReviewKind || current.ProjectID != task.ProjectID {
 			return errors.New("the task changed while you were reviewing it")
+		}
+		if review.automatic && state.Projects[current.ProjectID].Paused {
+			return errProjectPaused
 		}
 		if run != nil {
 			if session := state.Sessions[sessionKey(run.Agent, run.SessionID)]; session != nil && session.Input.pending() {
