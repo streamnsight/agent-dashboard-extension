@@ -16,6 +16,7 @@ const (
 	projectReviewRepair    = "repair"
 	projectReviewAccepted  = "accepted"
 	projectReviewOperation = "Project agent review"
+	finishedWorkReviewHold = "Final review is required by the VS Code setting"
 )
 
 type projectReviewReport struct {
@@ -65,7 +66,7 @@ func (e *Engine) offerProjectReview(ctx context.Context, state State, project Pr
 	}
 	review.WorkerTurn = workerTurn
 	review.Commit, err = reviewedCommit(ctx, project, run)
-	var failure *approvalGitFailure
+	var failure *approvalFailure
 	switch {
 	case errors.As(err, &failure):
 		review.Commit, review.SourceSnapshot, review.Reason = failure.SourceCommit, failure.snapshot, failure.Message
@@ -82,15 +83,18 @@ func (e *Engine) finishedWorkerTurn(ctx context.Context, state State, run *Run) 
 	if session == nil || !sameDirectory(run.Worktree, session.CWD) {
 		return "", errors.New("Could not verify the original worker session")
 	}
+	if session.Input.pending() {
+		return "", errors.New(session.Input.Question)
+	}
 	if codex, ok := e.providers[run.Agent].(*Codex); ok {
 		return codex.finishedReviewTurn(ctx, *session)
 	}
 	if provider := e.providers[run.Agent]; provider != nil {
 		details, err := provider.Details(ctx, *session)
 		if err == nil && details.Session.ID == session.ID &&
-			(details.Session.Status == SessionDone || details.Session.Status == SessionIdle) && len(details.Requests) == 0 {
+			finishedSession(details.Session) && !details.Session.Input.pending() && len(details.Requests) == 0 {
 			last, _ := latestImportedResponse(details.Activity)
-			if !strings.Contains(last, "[[dashboard:needs-input]]") {
+			if !strings.Contains(last, blockingInputMarker) {
 				return fmt.Sprint(details.Session.Updated), nil
 			}
 			return "", errors.New("The worker needs a decision in its original session")
@@ -109,7 +113,10 @@ func (c *Codex) finishedReviewTurn(ctx context.Context, session Session) (string
 		return "", errors.New("Could not verify the Codex session history")
 	}
 	observed := c.planningObservation(thread, session)
-	if len(thread.Turns) == 0 || (observed.Status != SessionDone && observed.Status != SessionIdle) ||
+	if observed.Input.pending() {
+		return "", errors.New(observed.Input.Question)
+	}
+	if len(thread.Turns) == 0 || !finishedSession(*observed) ||
 		thread.Turns[len(thread.Turns)-1].Status != "completed" {
 		return "", errors.New(firstNonempty(observed.Reason, "Finish the Codex turn and answer its pending requests"))
 	}
@@ -206,7 +213,7 @@ func checkProjectReviewCommit(ctx context.Context, project Project, run *Run, re
 		return changedProjectResult("The integration branch changed during project-agent review")
 	}
 	commit, err := reviewedCommit(ctx, project, run)
-	var failure *approvalGitFailure
+	var failure *approvalFailure
 	if errors.As(err, &failure) && review.SourceSnapshot == failure.snapshot && review.Commit == failure.SourceCommit {
 		return nil
 	}
@@ -224,6 +231,19 @@ func (e *Engine) checkProjectReviewWorker(ctx context.Context, state State, run 
 	turn, err := e.finishedWorkerTurn(ctx, state, run)
 	if err == nil && turn != review.WorkerTurn {
 		return changedProjectResult("The worker finished another turn during project-agent review")
+	}
+	return err
+}
+
+func (e *Engine) checkProjectReviewPlanning(ctx context.Context, state State, review *projectReview) error {
+	codex, ok := e.providers[CodexAgent].(*Codex)
+	planning := state.Sessions[sessionKey(CodexAgent, review.SessionID)]
+	if !ok || planning == nil {
+		return errors.New("Open the pinned Planning Chat to verify the review")
+	}
+	turn, err := codex.finishedReviewTurn(ctx, *planning)
+	if err == nil && turn != review.NativeTurn {
+		return changedProjectResult("The pinned Planning Chat moved on before integration")
 	}
 	return err
 }
@@ -250,12 +270,12 @@ func (e *Engine) resolveProjectReviews(ctx context.Context) {
 	for _, task := range state.Tasks {
 		run, project := state.Runs[task.RunID], state.Projects[task.ProjectID]
 		review := run.currentProjectReview()
-		if review == nil || (review.Status != projectReviewPending && review.Status != projectReviewManual) || project == nil {
+		if review == nil || (review.Status != projectReviewPending && review.Status != projectReviewManual) || project == nil || project.Paused {
 			continue
 		}
 		if err := e.applyProjectReview(ctx, state, task, run, *project, review); err != nil {
 			var repair *approvalRepairRequested
-			if errors.As(err, &repair) {
+			if errors.As(err, &repair) || errors.Is(err, errCompletionChanged) || errors.Is(err, errProjectPaused) {
 				continue
 			}
 			status := projectReviewBlocked
@@ -269,13 +289,18 @@ func (e *Engine) resolveProjectReviews(ctx context.Context) {
 }
 
 func (e *Engine) applyProjectReview(ctx context.Context, state State, task *Task, run *Run, project Project, review *projectReview) error {
+	if project.Paused {
+		return errProjectPaused
+	}
 	if !review.matches(task, run) || project.PlanningSession != review.SessionID {
 		return changedProjectResult("The worker run or pinned Planning Chat changed during review")
 	}
 	if err := checkProjectReviewCommit(ctx, project, run, review); err != nil {
 		return err
 	}
-	if review.Status == projectReviewManual || !state.Settings.DispatchEnabled {
+	if (review.Status == projectReviewManual &&
+		(review.Reason != finishedWorkReviewHold || requiresFinishedWorkReview(state, &project))) ||
+		!state.Settings.DispatchEnabled {
 		return nil
 	}
 	if err := e.checkProjectReviewWorker(ctx, state, run, review); err != nil {
@@ -285,24 +310,16 @@ func (e *Engine) applyProjectReview(ctx context.Context, state State, task *Task
 		}
 		return e.updateProjectReview(ctx, run.ID, review.ID, projectReviewWorker, bounded(err.Error(), 1000))
 	}
-	codex, ok := e.providers[CodexAgent].(*Codex)
-	planning := state.Sessions[sessionKey(CodexAgent, review.SessionID)]
-	if !ok || planning == nil {
-		return errors.New("Open the pinned Planning Chat to verify the review")
-	}
-	planningTurn, err := codex.finishedReviewTurn(ctx, *planning)
-	if err != nil {
+	if err := e.checkProjectReviewPlanning(ctx, state, review); err != nil {
 		return err
 	}
-	if planningTurn != review.NativeTurn {
-		return changedProjectResult("The pinned Planning Chat moved on before integration")
-	}
 	if review.Report.Decision == "revise" {
-		return e.queueApprovalRepair(ctx, project, task, run, review.Report.Handoff, &approvalGitFailure{
+		return e.queueApprovalRepair(ctx, project, task, run, nil, &approvalFailure{
 			Operation: projectReviewOperation, Message: review.Report.Summary, Output: strings.Join(review.Report.Tests, "\n"),
 			SourceCommit: review.Commit, ProjectReviewID: review.ID, snapshot: review.SourceSnapshot,
-		})
+		}, true)
 	}
+	codex := e.providers[CodexAgent].(*Codex)
 	client, err := codex.connected(ctx)
 	if err != nil {
 		return err
@@ -311,12 +328,15 @@ func (e *Engine) applyProjectReview(ctx context.Context, state State, task *Task
 	if reason := firstNonempty(review.Report.ApprovalReason, projectApprovalHold(approval.Reviewer)); reason != "" {
 		return e.updateProjectReview(ctx, run.ID, review.ID, projectReviewManual, reason)
 	}
+	if requiresFinishedWorkReview(state, &project) {
+		return e.updateProjectReview(ctx, run.ID, review.ID, projectReviewManual, finishedWorkReviewHold)
+	}
 	err = e.accept(ctx, task.Key, acceptance{Approve: true, RunID: run.ID, RunUpdated: &review.RunUpdated,
 		Handoff: firstNonempty(review.Report.Handoff, review.Report.Summary), projectReviewID: review.ID,
 		projectReviewer: project.CodexApprovalReviewer})
 	var changed changedProjectResult
 	var repair *approvalRepairRequested
-	if err != nil && !errors.As(err, &changed) && !errors.As(err, &repair) {
+	if err != nil && !errors.As(err, &changed) && !errors.As(err, &repair) && !errors.Is(err, errCompletionChanged) && !errors.Is(err, errProjectPaused) {
 		return e.updateProjectReview(ctx, run.ID, review.ID, projectReviewManual, bounded(err.Error(), 1000))
 	}
 	return err
@@ -331,18 +351,30 @@ func (e *Engine) approvalProjectReview(ctx context.Context, state State, task *T
 		if turn != nil {
 			offer = turn.Reviews[task.Spec.ID]
 		}
-		if planning != nil && planning.Status == SessionWaiting &&
-			((review != nil && review.RunUpdated == run.Updated) || offer != nil) {
-			return nil, errors.New(firstNonempty(planning.Reason, "Answer the pending request in the pinned Planning Chat"))
+		currentReview := review != nil && review.RunUpdated == run.Updated
+		inPlanning := turn != nil && turn.Events[handoffEvent(task.Spec.ID)] != ""
+		if planning != nil && (planning.Status == SessionWaiting || planning.Input.pending()) &&
+			(currentReview || inPlanning || offer != nil) {
+			reason := planning.Reason
+			if planning.Input.pending() {
+				reason = planning.Input.Question
+			}
+			return nil, errors.New(firstNonempty(reason, "Answer the pending request in the pinned Planning Chat"))
 		}
 		if offer != nil && offer.Report != nil {
 			return nil, errors.New("wait for the pinned Planning Chat to finish this review")
 		}
 	}
 	if approval.projectReviewID != "" {
-		if review == nil || review.ID != approval.projectReviewID || review.Status != projectReviewPending ||
-			!project.coordinates() {
+		if review == nil || review.ID != approval.projectReviewID || !project.coordinates() ||
+			(review.Status != projectReviewPending && (review.Status != projectReviewManual || review.Reason != finishedWorkReviewHold)) {
 			return nil, errors.New("the project-agent review is no longer current")
+		}
+		if requiresFinishedWorkReview(state, project) || !state.Settings.DispatchEnabled {
+			return nil, errCompletionChanged
+		}
+		if !currentTaskDefinition(state, task, run) {
+			return nil, changedProjectResult("The task definition or its prerequisites changed during review")
 		}
 		if project.CodexApprovalReviewer != approval.projectReviewer {
 			return nil, changedProjectResult("The project's approval settings changed during review")
@@ -352,7 +384,7 @@ func (e *Engine) approvalProjectReview(ctx context.Context, state State, task *T
 			(review.Status == projectReviewPending || review.Status == projectReviewBlocked || review.Status == projectReviewWorker) {
 			return nil, errors.New(firstNonempty(review.Reason, "Wait for the project-agent review to finish"))
 		}
-		if project.coordinates() && task.ReviewKind == "final" && hasTaskWorktree(run) {
+		if !approval.automatic && project.coordinates() && task.ReviewKind == "final" && hasTaskWorktree(run) {
 			_, err := e.finishedWorkerTurn(ctx, state, run)
 			return nil, err
 		}
@@ -369,6 +401,15 @@ func (e *Engine) approvalProjectReview(ctx context.Context, state State, task *T
 	}
 	if err := e.checkProjectReviewWorker(ctx, state, run, review); err != nil {
 		return nil, err
+	}
+	if approval.projectReviewID != "" {
+		// A worker can also flag a repository requirement in its final report.
+		session := state.Sessions[sessionKey(run.Agent, run.SessionID)]
+		if response, err := e.workerCompletion(ctx, run, *session); err == nil {
+			if report, err := readCompletion(response); err == nil && strings.TrimSpace(report.HumanReview) != "" {
+				return nil, fmt.Errorf("Human sign-off required: %s", report.HumanReview)
+			}
+		}
 	}
 	return review, nil
 }

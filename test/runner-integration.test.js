@@ -98,6 +98,8 @@ test('independent extension hosts share a private runner and keep history across
     return state.providers.claude?.ready && state;
   });
   assert.equal(board.providers.claude.version, '2.1.337 (Claude Code)');
+  await runner.call('reviewPolicy', { reviewDefault: true, reviewWorkspace: 'file:///test.code-workspace',
+    reviewFolders: [{ path: project.path, folder: false, workspace: true }] });
 
   await runner.stop();
   assert.equal(await runner.health(), null);
@@ -107,6 +109,14 @@ test('independent extension hosts share a private runner and keep history across
   const saved = await runner.call('board', { projectId: project.id });
   assert.equal(saved.projects[project.id].name, 'Project with spaces');
   assert.equal(saved.tasks[`${project.id}:TEST-01`].status, 'todo');
+  assert.equal(saved.reviewDefault, true);
+  assert.equal(saved.projects[project.id].reviewPolicy.folder, false);
+  assert.equal(saved.projects[project.id].reviewPolicy.workspace, true);
+  await runner.call('reviewPolicy', { reviewDefault: false, reviewWorkspace: 'file:///test.code-workspace',
+    reviewFolders: [{ path: project.path, folder: null, workspace: null }, { path: path.join(root, 'task worktree'), folder: true }] });
+  const cleared = await runner.call('board');
+  assert.equal(cleared.reviewDefault, false);
+  assert.deepEqual(cleared.projects[project.id].reviewPolicy, {});
   assert.equal(await fs.readFile(path.join(dataDir, 'dashboard.sqlite')).then(data => data.toString('ascii', 0, 16)), 'SQLite format 3\0');
 });
 

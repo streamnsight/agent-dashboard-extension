@@ -32,12 +32,14 @@ type Project struct {
 	Name                  string               `json:"name"`
 	Path                  string               `json:"path"`
 	DefaultAgent          string               `json:"defaultAgent"`
+	Paused                bool                 `json:"paused"`
 	IntegrationBranch     string               `json:"integrationBranch,omitempty"`
 	Revision              string               `json:"revision,omitempty"`
 	PlanningAgent         string               `json:"planningAgent,omitempty"`
 	PlanningSession       string               `json:"planningSession,omitempty"`
 	CodexApprovalReviewer string               `json:"codexApprovalReviewer"`
 	Coordination          *projectCoordination `json:"coordination,omitempty"`
+	ReviewPolicy          projectReviewPolicy  `json:"reviewPolicy"`
 }
 
 type Task struct {
@@ -89,8 +91,14 @@ type Run struct {
 	AcceptedAt     int64                `json:"acceptedAt,omitempty"`
 	TokensUsed     int64                `json:"tokensUsed,omitempty"`
 
-	ApprovalRepairs []approvalRepair `json:"approvalRepairs,omitempty"`
-	ProjectReviews  []projectReview  `json:"projectReviews,omitempty"`
+	// Retain the interrupted native turn until the original session advances.
+	ProjectPauseTurn string `json:"projectPauseTurn,omitempty"`
+
+	ApprovalRepairs []approvalRepair    `json:"approvalRepairs,omitempty"`
+	ReviewDraft     *string             `json:"reviewDraft,omitempty"`
+	Completion      *completionEvidence `json:"completion,omitempty"`
+	CompletionIssue string              `json:"completionIssue,omitempty"`
+	ProjectReviews  []projectReview     `json:"projectReviews,omitempty"`
 
 	// This run was linked or resumed with an explicit task association.
 	ExplicitAssociation bool `json:"explicitAssociation,omitempty"`
@@ -115,7 +123,9 @@ type Session struct {
 	FromHook     bool   `json:"fromHook,omitempty"`
 	QuotaLimited bool   `json:"quotaLimited,omitempty"`
 
-	Input *codexInput `json:"input,omitempty"`
+	Input           *codexInput `json:"input,omitempty"`
+	TurnID          string      `json:"turnId,omitempty"`
+	TurnInterrupted bool        `json:"turnInterrupted,omitempty"`
 }
 
 const (
@@ -142,6 +152,7 @@ type State struct {
 	Sessions         map[string]*Session       `json:"sessions"`
 	Providers        map[string]ProviderHealth `json:"providers"`
 	BudgetTokensUsed int64                     `json:"budgetTokensUsed"`
+	ReviewDefault    *bool                     `json:"reviewDefault,omitempty"`
 }
 
 func initialState() State {

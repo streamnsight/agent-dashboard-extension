@@ -5,7 +5,10 @@ const fs = require('node:fs/promises');
 const path = require('node:path');
 const vscode = require('vscode');
 const { Runner } = require('../extension/runner');
-const { verifyBoardRouting, verifyChatIntakeWorkbench, verifyPackageSmoke, verifyWorkerInputWorkbench, verifyWorkbench, verifyPlanningReopen, until, importedFixtureId } = require('./workbench');
+const {
+  verifyBoardRouting, verifyChatIntakeWorkbench, verifyPackageSmoke, verifyWorkerInputWorkbench,
+  verifyProjectRunWorkbench, verifyWorkbench, verifyPlanningReopen, verifyReviewPolicy, verifyReviewWorktree, until, importedFixtureId
+} = require('./workbench');
 
 async function run() {
   const workspace = vscode.workspace.workspaceFile || vscode.workspace.workspaceFolders?.[0]?.uri;
@@ -37,7 +40,8 @@ async function run() {
     // The installed extension and its runner can find Git, but no build tools.
     process.env.PATH = process.env.AGENT_DASHBOARD_TEST_RUNTIME_PATH;
     try {
-      await verifyPackageSmoke(runner, first, extension.packageJSON.version, process.env.AGENT_DASHBOARD_TEST_PREVIOUS_VERSION);
+      await verifyPackageSmoke(runner, first, extension.packageJSON.version, process.env.AGENT_DASHBOARD_TEST_PREVIOUS_VERSION,
+        process.env.AGENT_DASHBOARD_TEST_UPGRADE_STATE);
     } finally {
       process.env.PATH = originalPath;
     }
@@ -57,6 +61,16 @@ async function run() {
     await until(() => fs.access(pid(peer)).then(() => true, () => false), 'the second VS Code window did not connect to the runner');
     assert.equal(Number(await fs.readFile(pid(peer), 'utf8')), runtime.pid);
     console.log(`Agent Dashboard ${scope} shared the runner`);
+    return;
+  }
+  if (scope === 'projectRun' || scope === 'projectRunReopen') {
+    await verifyProjectRunWorkbench(runner, first, second, scope === 'projectRunReopen');
+    return;
+  }
+  if (scope === 'reviewMaster' || scope === 'reviewWorktree') {
+    if (scope === 'reviewMaster') await verifyReviewPolicy(runner, first, second);
+    else await verifyReviewWorktree(runner, first);
+    console.log(`Agent Dashboard ${scope} passed`);
     return;
   }
   if (scope === 'chatIntake') {

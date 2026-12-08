@@ -104,6 +104,14 @@ func (c *Claude) Inventory(ctx context.Context, tracked []Session) ([]Session, e
 			session.Launcher = "claude-vscode"
 		}
 		previous := known[session.ID]
+		if previous.ID == "" {
+			previous = known[session.Token]
+		}
+		if previous.Managed && finishedSession(session) {
+			if reason := needsInputReason(latestWorkerResponse(claudeTranscriptActivity(session))); reason != "" {
+				session.Status, session.Reason = SessionWaiting, reason
+			}
+		}
 		if row.Kind == "background" && (session.Managed || previous.Managed) &&
 			(session.Status == SessionWaiting || (session.Status == SessionActive && previous.QuotaLimited)) {
 			limited, observed := claudeTranscriptUsageLimit(session)
@@ -228,6 +236,12 @@ func (c *Claude) Details(ctx context.Context, session Session) (SessionDetails, 
 	result := SessionDetails{Session: session}
 	if activity := claudeTranscriptActivity(session); len(activity) > 0 {
 		result.Activity, result.Tests = activity, testEvidence(activity)
+		result.completionResponse = latestWorkerResponse(activity)
+		if session.Managed && finishedSession(session) {
+			if reason := needsInputReason(result.completionResponse); reason != "" {
+				result.Session.Status, result.Session.Reason = SessionWaiting, reason
+			}
+		}
 		return result, nil
 	}
 	id := firstNonempty(session.Token, session.ID)

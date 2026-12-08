@@ -1,14 +1,15 @@
 'use strict';
 
 const assert = require('node:assert/strict');
-const path = require('node:path');
 const { test } = require('node:test');
 const { chromium } = require('playwright-core');
+const { loadBoard } = require('./fixtures/board-webview');
 
 test('task and project usage includes attempts, keeps cost units, and shows missing data', async () => {
   const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_EXECUTABLE_PATH });
   try {
-    const page = await browser.newPage({ locale: 'en-US' });
+    const context = await browser.newContext({ locale: 'en-US' });
+    const page = await context.newPage();
     const tasks = {
       done: { key: 'done', projectId: 'p', runId: 'done', status: 'done', spec: { id: 'ADE-01', title: 'Completed work' } },
       interrupted: { key: 'interrupted', projectId: 'p', runId: 'interrupted', status: 'review',
@@ -41,7 +42,7 @@ test('task and project usage includes attempts, keeps cost units, and shows miss
     await page.evaluate(state => window.dispatchEvent(new MessageEvent('message', { data: { type: 'board', state } })), fixture);
     assert.equal(await projectUsage.textContent(), expected);
 
-    const projectPage = await browser.newPage({ locale: 'en-US' });
+    const projectPage = await context.newPage();
     await loadBoard(projectPage, fixture, 'p');
     await projectPage.locator('.lane-usage').waitFor();
     assert.equal(await projectPage.locator('.lane-usage').textContent(), expected);
@@ -79,21 +80,3 @@ test('task and project usage includes attempts, keeps cost units, and shows miss
     await browser.close();
   }
 });
-
-async function loadBoard(page, fixture, projectId = '') {
-  await page.setContent(`<body data-project-id="${projectId}"><div id="board"></div><div id="drawer" hidden></div><div id="notice"></div></body>`);
-  await page.addStyleTag({ path: path.join(__dirname, '../media/board.css') });
-  await page.evaluate(state => {
-    window.acquireVsCodeApi = () => ({
-      getState() {}, setState() {},
-      postMessage(message) {
-        if (message.type === 'ready') window.postMessage({ type: 'board', state }, '*');
-        if (message.type === 'details') {
-          const task = state.tasks[message.taskKey];
-          window.postMessage({ type: 'details', open: true, key: task.key, task, run: state.runs[task.runId], details: {} }, '*');
-        }
-      }
-    });
-  }, fixture);
-  await page.addScriptTag({ path: path.join(__dirname, '../media/board.js') });
-}

@@ -202,7 +202,7 @@ func handoffDraft(activity []Activity) string {
 			if strings.EqualFold(line, "## Handoff") {
 				return strings.TrimSpace(strings.Join(lines[j+1:end], "\n"))
 			}
-			if strings.HasPrefix(line, "## ") || strings.HasPrefix(line, "# ") {
+			if strings.HasPrefix(line, "## ") || strings.HasPrefix(line, "# ") || strings.HasPrefix(line, verificationPrefix) {
 				end = j
 			}
 		}

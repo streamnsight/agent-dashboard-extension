@@ -66,20 +66,23 @@ test('runner upgrades retain the prior binaries and concurrent installs share a 
   assert.equal((await fs.readdir(path.dirname(legacy))).length, 3);
 });
 
-test('the matching folder claims each board and planning request independently, once', async t => {
+test('the matching folder claims each window request independently, once', async t => {
   const runner = new Runner('', () => ({}));
   runner.dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'dashboard-planning-'));
   t.after(() => fs.rm(runner.dataDir, { recursive: true, force: true }));
-  const request = { projectId: 'one', selection: { agent: 'codex', sessionId: 'chosen-chat' } };
-  await runner.queueProjectOpen('/projects/one', 'planning', request);
-  await runner.queueProjectOpen('/projects/one', 'board', { projectId: request.projectId });
-  assert.equal(await runner.takeProjectOpen('/projects/two', 'board'), null);
-  assert.equal(await runner.takeProjectOpen('/projects/two', 'planning'), null);
-  const claims = await Promise.all([runner.takeProjectOpen('/projects/one', 'board'), runner.takeProjectOpen('/projects/one', 'board')]);
-  const received = claims.filter(Boolean);
-  assert.equal(received.length, 1);
-  assert.equal(received[0].projectId, request.projectId);
-  const planning = await runner.takeProjectOpen('/projects/one', 'planning');
-  assert.equal(planning.projectId, request.projectId);
-  assert.deepEqual(planning.selection, request.selection);
+  const project = { projectId: 'one' };
+  const requests = Object.entries({
+    board: project,
+    planning: { ...project, selection: { agent: 'codex', sessionId: 'chosen-chat' } },
+    'review-settings': project
+  });
+  for (const [kind, request] of requests) await runner.queueWindowOpen(kind, '/projects/one', request);
+  for (const [kind, expected] of requests) {
+    assert.equal(await runner.takeWindowOpen(kind, '/projects/two'), null);
+    const claim = () => runner.takeWindowOpen(kind, '/projects/one');
+    const received = (await Promise.all([claim(), claim()])).filter(Boolean);
+    assert.equal(received.length, 1);
+    assert.equal(received[0].projectId, expected.projectId);
+    assert.deepEqual(received[0].selection, expected.selection);
+  }
 });

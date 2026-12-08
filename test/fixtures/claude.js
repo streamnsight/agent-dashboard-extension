@@ -33,10 +33,38 @@ if (args[0] === '--version') {
   const id = sessionId.slice(0, 8);
   const sessions = inventory();
   if (sessions.some(session => session.sessionId === sessionId)) throw new Error('The fixture session already exists.');
-  fs.writeFileSync(path.join(cwd, 'verified.txt'), 'completed by the Claude fixture\n');
-  execFileSync('git', ['add', 'verified.txt'], { cwd });
-  execFileSync('git', ['commit', '-m', 'Complete fixture task'], { cwd });
-  sessions.push({ id, sessionId, name, cwd, kind: 'background', state: 'done', startedAt: Date.now() });
+  const verificationOnly = name.includes('AUTO-02');
+  if (verificationOnly) {
+    if (fs.readFileSync(path.join(cwd, 'verified.txt'), 'utf8') !== 'completed by the Claude fixture\n') {
+      throw new Error('The dependent checkout is missing the accepted result.');
+    }
+  } else {
+    fs.writeFileSync(path.join(cwd, 'verified.txt'), 'completed by the Claude fixture\n');
+    execFileSync('git', ['add', 'verified.txt'], { cwd });
+    execFileSync('git', ['commit', '-m', 'Complete fixture task'], { cwd });
+  }
+  const state = process.env.AGENT_DASHBOARD_TEST_SCOPE === 'projectRun' ? 'working' : 'done';
+  const session = { id, sessionId, name, cwd, kind: 'background', state, startedAt: Date.now() };
+  if (/\b(?:AUTO-01|AUTO-02|MAN-01)\b/.test(name)) {
+    const prefix = 'Dashboard verification: ';
+    const prompt = args.at(-1);
+    const binding = JSON.parse(prompt.split('\n').find(line => line.startsWith(prefix)).slice(prefix.length));
+    const commit = execFileSync('git', ['rev-parse', 'HEAD'], { cwd, encoding: 'utf8' }).trim();
+    execFileSync('git', ['diff', '--exit-code', 'HEAD', '--'], { cwd });
+    session.completion = { runId: binding.runId, definition: binding.definition, commit,
+      tests: [{ command: 'git diff --exit-code HEAD --', status: 'passed', detail: 'The checkout matches the verified commit.' }],
+      criteria: [{ status: 'passed', detail: 'Read the expected contents of verified.txt.' }] };
+    if (verificationOnly) session.completion.deliverable = 'Verified the prerequisite file in the successor checkout.';
+    const response = name.includes('AUTO-01') ?
+      'Which fixture result should be integrated?\n[[dashboard:needs-input]]' :
+      `## Handoff\nThe fixture checked verified.txt.\n\n${prefix}${JSON.stringify(session.completion)}`;
+    const project = path.join(process.env.CLAUDE_CONFIG_DIR, 'projects', cwd.replace(/[^A-Za-z0-9]/g, '-'));
+    fs.mkdirSync(project, { recursive: true });
+    fs.writeFileSync(path.join(project, `${sessionId}.jsonl`), JSON.stringify({
+      type: 'assistant', sessionId, message: { content: response }
+    }) + '\n');
+  }
+  sessions.push(session);
   saveInventory(sessions);
   console.log(`backgrounded · ${id} · ${name}\n  claude attach ${id}    open in this terminal`);
 } else if (args[0] === '--session-id') {

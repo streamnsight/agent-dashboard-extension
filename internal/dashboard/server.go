@@ -99,28 +99,29 @@ type localAPI struct {
 }
 
 type apiRequest struct {
-	Action                string   `json:"action"`
-	ProjectID             string   `json:"projectId"`
-	TaskID                string   `json:"taskId"`
-	TaskKey               string   `json:"taskKey"`
-	TargetKey             string   `json:"targetKey"`
-	Path                  string   `json:"path"`
-	Agent                 string   `json:"agent"`
-	Title                 string   `json:"title"`
-	SessionID             string   `json:"sessionId"`
-	AssignmentID          string   `json:"assignmentId"`
-	Replace               bool     `json:"replace"`
-	Revision              string   `json:"revision"`
-	Branch                string   `json:"branch"`
-	Settings              Settings `json:"settings"`
-	Reply                 Reply    `json:"reply"`
-	RepairID              string   `json:"repairId"`
-	CodexApprovalReviewer string   `json:"codexApprovalReviewer"`
-	RefreshCost           bool     `json:"refreshCost"`
-	Instructions          string   `json:"instructions"`
-
-	Capture *chatTaskRequest     `json:"capture,omitempty"`
-	Review  *projectReviewReport `json:"review,omitempty"`
+	Action                string               `json:"action"`
+	Paused                *bool                `json:"paused"`
+	ProjectID             string               `json:"projectId"`
+	TaskID                string               `json:"taskId"`
+	TaskKey               string               `json:"taskKey"`
+	TargetKey             string               `json:"targetKey"`
+	Path                  string               `json:"path"`
+	Agent                 string               `json:"agent"`
+	Title                 string               `json:"title"`
+	SessionID             string               `json:"sessionId"`
+	AssignmentID          string               `json:"assignmentId"`
+	Replace               bool                 `json:"replace"`
+	Revision              string               `json:"revision"`
+	Branch                string               `json:"branch"`
+	Settings              Settings             `json:"settings"`
+	Reply                 Reply                `json:"reply"`
+	RepairID              string               `json:"repairId"`
+	CodexApprovalReviewer string               `json:"codexApprovalReviewer"`
+	RefreshCost           bool                 `json:"refreshCost"`
+	Instructions          string               `json:"instructions"`
+	Capture               *chatTaskRequest     `json:"capture,omitempty"`
+	Review                *projectReviewReport `json:"review,omitempty"`
+	reviewPolicyUpdate
 	acceptance
 }
 
@@ -161,6 +162,11 @@ func (api *localAPI) invoke(ctx context.Context, in apiRequest) (any, error) {
 		return e.Board(ctx, in.ProjectID)
 	case "register":
 		return e.store.Register(ctx, in.Path, in.Agent)
+	case "projectRunState":
+		if in.Paused == nil {
+			return nil, errors.New("choose Run or Pause for this project")
+		}
+		return nil, e.SetProjectPaused(ctx, in.ProjectID, *in.Paused)
 	case "projectSettings":
 		err := e.store.ConfigureProject(ctx, in.ProjectID, in.Agent, in.Branch)
 		e.Signal()
@@ -204,6 +210,8 @@ func (api *localAPI) invoke(ctx context.Context, in apiRequest) (any, error) {
 		return result, err
 	case "settings":
 		return nil, e.Settings(ctx, in.Settings)
+	case "reviewPolicy":
+		return nil, e.syncReviewPolicy(ctx, in.reviewPolicyUpdate)
 	case "resetBudget":
 		return nil, e.resetTokenBudget(ctx)
 	case "planning":
@@ -216,6 +224,8 @@ func (api *localAPI) invoke(ctx context.Context, in apiRequest) (any, error) {
 		return nil, e.watchCodex(ctx, in.TaskKey)
 	case "reply":
 		return nil, e.Reply(ctx, in.TaskKey, in.Reply)
+	case "reviewDraft":
+		return nil, e.saveReviewDraft(ctx, in.TaskKey, in.RunID, in.Handoff)
 	case "accept":
 		err := e.accept(ctx, in.TaskKey, in.acceptance)
 		var repair *approvalRepairRequested

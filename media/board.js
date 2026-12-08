@@ -6,10 +6,14 @@ const drawer = document.getElementById('drawer');
 const notice = document.getElementById('notice');
 const columns = [['todo', 'TODO'], ['in_progress', 'In Progress'], ['review', 'Review'], ['done', 'Done']];
 const dispatchSetting = 'Enable automatic dispatch';
+const reviewSetting = 'Require Review of Finished Work';
 const projectId = document.body.dataset.projectId;
 const saved = vscode.getState() || {};
 const collapsed = new Set(saved.collapsed || []);
+const laneHeights = new Map(Object.entries(saved.laneHeights || {}));
+const laneScroll = new Map();
 const runsByTask = new Map();
+let laneDrag;
 let state = null;
 let overlay = '';
 let detailKey;
@@ -17,6 +21,7 @@ let detailDrawerId;
 let lastDetails;
 
 const send = (type, data = {}) => vscode.postMessage({ type, ...data });
+const saveBoardState = () => vscode.setState({ projectId, collapsed: [...collapsed], laneHeights: Object.fromEntries(laneHeights) });
 
 function node(tag, className, value) {
   const result = document.createElement(tag);
@@ -93,7 +98,7 @@ function renderOffline() {
   header.append(node('h1', '', projectId ? 'Project Board' : 'Global Board'));
   const empty = node('section', 'empty');
   empty.append(node('h2', '', 'The local runner is stopped'), node('p', '', 'Start the runner to view projects, plans, and active sessions.'),
-    button('Start Runner', () => send('start'), 'primary'));
+    button('Start Runner', () => send('start'), 'primary'), button(reviewSetting, () => send('reviewSettings')));
   root.replaceChildren(header, empty);
 }
 
@@ -133,7 +138,15 @@ function renderBoard() {
   const usage = drawer.querySelector('#recorded-budget-tokens');
   if (usage && used !== undefined) usage.textContent = `${used.toLocaleString()} tokens used since the last reset.`;
 
-  const scroll = new Map(Array.from(root.querySelectorAll('.columns')).map(grid => [grid.dataset.lane, grid.scrollLeft]));
+  const pageScroll = document.scrollingElement.scrollTop;
+  const focusedHandle = document.activeElement?.dataset.laneResize;
+  const focusedRunControl = document.activeElement?.dataset?.projectRun;
+  for (const grid of root.querySelectorAll('.columns')) {
+    laneScroll.set(grid.dataset.lane, {
+      left: grid.scrollLeft,
+      columns: Array.from(grid.querySelectorAll('.card-list'), list => list.scrollTop)
+    });
+  }
   root.replaceChildren(header, capacity);
   const providerProblems = Object.entries(state.providers || {}).filter(([, result]) => !result.ready && result.reason);
   if (providerProblems.length) {
@@ -160,7 +173,16 @@ function renderBoard() {
     }
   }
   root.append(lanes);
-  for (const grid of root.querySelectorAll('.columns')) grid.scrollLeft = scroll.get(grid.dataset.lane) || 0;
+  fitLanes();
+  for (const grid of root.querySelectorAll('.columns')) {
+    const scroll = laneScroll.get(grid.dataset.lane);
+    if (!scroll) continue;
+    grid.scrollLeft = scroll.left;
+    grid.querySelectorAll('.card-list').forEach((list, index) => { list.scrollTop = scroll.columns[index]; });
+  }
+  document.scrollingElement.scrollTop = pageScroll;
+  if (focusedHandle !== undefined) findResizeHandle(focusedHandle)?.focus({ preventScroll: true });
+  else if (focusedRunControl) root.querySelector(`[data-project-run="${focusedRunControl}"]`)?.focus({ preventScroll: true });
 }
 
 function lane(project, tasks, collapsible) {
@@ -171,7 +193,7 @@ function lane(project, tasks, collapsible) {
   if (collapsible) {
     const toggle = button(closed ? '›' : '⌄', () => {
       if (closed) collapsed.delete(project.id); else collapsed.add(project.id);
-      vscode.setState({ projectId, collapsed: [...collapsed] });
+      saveBoardState();
       renderBoard();
       root.querySelector(`[data-lane-toggle="${project.id}"]`)?.focus();
     }, 'disclosure');
@@ -184,6 +206,12 @@ function lane(project, tasks, collapsible) {
   const name = node('h2', '', opensProjectBoard ? undefined : project.name);
   if (opensProjectBoard) name.append(button(project.name, () => send('projectBoard', { projectId: project.id }), 'project-name'));
   label.append(name);
+  const hasRunState = Object.hasOwn(project, 'paused');
+  if (hasRunState) {
+    const pausing = state.projectPausing?.[project.id];
+    label.append(node('span', `project-run-state ${project.paused ? 'held' : ''}`,
+      pausing ? `Pausing · ${pausing}` : project.paused ? 'Paused' : 'Running'));
+  }
   const planningSession = project.planningSession && state.sessions[`${project.planningAgent}:${project.planningSession}`];
   if (planningSession?.status === 'active' || planningSession?.status === 'waiting') {
     label.append(node('span', 'planning-activity', planningSession.status === 'active' ? 'Planning active' : 'Planning needs input'));
@@ -196,6 +224,12 @@ function lane(project, tasks, collapsible) {
   }
   if (project.id) {
     const actions = node('div', 'actions lane-actions');
+    if (hasRunState) {
+      const action = button(project.paused ? 'Run' : 'Pause',
+        () => send('projectRunState', { projectId: project.id, paused: !project.paused }));
+      action.dataset.projectRun = project.id;
+      actions.append(action);
+    }
     actions.append(button('Planning Chat', () => send('planning', { projectId: project.id })),
       button('Check Plan', () => send('preview', { projectId: project.id })));
     const more = node('details', 'more');
@@ -208,6 +242,7 @@ function lane(project, tasks, collapsible) {
     if (Object.hasOwn(project, 'codexApprovalReviewer')) {
       options.append(button('Codex Approvals', () => { more.removeAttribute('open'); send('projectCodexApprovals', { projectId: project.id }); }));
     }
+    if (!projectId) options.append(button(reviewSetting, () => { more.removeAttribute('open'); send('reviewSettings', { projectId: project.id }); }));
     more.append(options);
     actions.append(more);
     heading.append(actions);
@@ -227,20 +262,91 @@ function lane(project, tasks, collapsible) {
   }
   element.append(heading);
   if (closed) return element;
+  element.classList.add('expanded');
   const grid = node('div', 'columns');
+  grid.id = `columns-${project.id}`;
   grid.dataset.lane = project.id;
   for (const [id, title] of columns) {
     const column = node('section', `column ${id}`);
     const list = tasks.filter(task => task.status === id).sort((a, b) => a.spec.id.localeCompare(b.spec.id));
     const header = node('div', 'column-header');
     header.append(node('span', 'indicator'), node('h3', '', title), node('span', 'column-count', list.length));
-    column.append(header);
-    for (const task of list) column.append(card(task, project));
+    const cards = node('div', 'card-list');
+    for (const task of list) cards.append(card(task, project));
+    column.append(header, cards);
     grid.append(column);
   }
-  element.append(grid);
+  element.append(grid, resizeHandle(project, grid.id));
   return element;
 }
+
+function findResizeHandle(id) {
+  return root.querySelector(`[data-lane-resize="${CSS.escape(id)}"]`);
+}
+
+function fitLanes() {
+  for (const handle of root.querySelectorAll('.lane-resize')) sizeLane(handle);
+}
+
+function sizeLane(handle, requested) {
+  const lane = handle.parentElement;
+  const id = handle.dataset.laneResize;
+  const max = window.innerHeight;
+  // Leave room for the project header, the grip, and a usable card-list viewport.
+  const min = Math.min(max, lane.firstElementChild.offsetHeight + handle.offsetHeight + 74);
+  if (requested !== undefined) {
+    const height = lane.offsetHeight;
+    const next = Math.min(max, Math.max(Math.min(min, height), Math.round(requested)));
+    if (next !== height) laneHeights.set(id, next);
+  }
+  const preferred = laneHeights.get(id);
+  if (preferred !== undefined) lane.style.setProperty('--lane-height', `${Math.max(min, preferred)}px`);
+  const height = lane.offsetHeight;
+  handle.setAttribute('aria-valuemin', Math.min(min, height));
+  handle.setAttribute('aria-valuemax', max);
+  handle.setAttribute('aria-valuenow', height);
+}
+
+function resizeHandle(project, gridId) {
+  const handle = node('div', 'lane-resize');
+  handle.dataset.laneResize = project.id;
+  handle.tabIndex = 0;
+  handle.title = 'Drag or use the Up and Down arrow keys to resize';
+  handle.setAttribute('role', 'separator');
+  handle.setAttribute('aria-orientation', 'horizontal');
+  handle.setAttribute('aria-label', `Resize ${project.name} lane`);
+  handle.setAttribute('aria-controls', gridId);
+  handle.addEventListener('keydown', event => {
+    const height = handle.parentElement.offsetHeight;
+    const step = 24;
+    const sizes = { ArrowUp: height - step, ArrowDown: height + step, Home: 0, End: window.innerHeight };
+    if (!Object.hasOwn(sizes, event.key)) return;
+    event.preventDefault();
+    sizeLane(handle, sizes[event.key]);
+    saveBoardState();
+  });
+  handle.addEventListener('pointerdown', event => {
+    if (event.button !== 0 || laneDrag) return;
+    event.preventDefault();
+    handle.focus({ preventScroll: true });
+    laneDrag = { id: project.id, pointerId: event.pointerId, y: event.clientY, height: handle.parentElement.offsetHeight };
+    // The board can replace its lanes while the pointer is down.
+    root.setPointerCapture(event.pointerId);
+  });
+  return handle;
+}
+
+root.addEventListener('pointermove', event => {
+  if (event.pointerId !== laneDrag?.pointerId) return;
+  const handle = findResizeHandle(laneDrag.id);
+  if (handle) sizeLane(handle, laneDrag.height + event.clientY - laneDrag.y);
+});
+root.addEventListener('lostpointercapture', event => {
+  if (event.pointerId !== laneDrag?.pointerId) return;
+  laneDrag = undefined;
+  saveBoardState();
+});
+window.addEventListener('resize', fitLanes);
 
 function card(task, project) {
   const result = node('article', 'card');
@@ -339,7 +445,7 @@ function renderSettings() {
     send('settings', { settings });
     closeDrawer();
   });
-  body.append(form);
+  body.append(form, button(reviewSetting, () => send('reviewSettings', { projectId })));
 }
 
 function renderPreview(project, plan, title) {
@@ -431,6 +537,19 @@ function appendAcceptedResult(body, result, run) {
   if (result.integration) body.append(node('p', 'subtle', `Integrated at ${result.integration}`));
   if (result.deliverable && result.deliverable !== run?.handoff?.trim()) body.append(node('p', 'preserve', result.deliverable));
   if (run?.handoff) body.append(node('h3', '', 'Accepted handoff'), node('p', 'preserve', run.handoff));
+  if (run?.completion) {
+    const report = run.completion;
+    const verification = node('details', 'result-history');
+    verification.append(node('summary', '', 'Accepted verification'), node('p', 'preserve', `Verified commit ${report.commit}`));
+    if (report.noTests) verification.append(node('p', 'preserve', report.noTests));
+    const checks = node('ul', 'criteria');
+    for (const test of report.tests || []) checks.append(node('li', 'preserve', `${test.command}\n${test.detail}`));
+    for (const [index, criterion] of report.criteria.entries()) {
+      checks.append(node('li', 'preserve', `${run.spec.acceptance[index]}\n${criterion.detail}`));
+    }
+    verification.append(checks);
+    body.append(verification);
+  }
   if (run?.acceptedAt) {
     const revision = run.revision ? ` · Plan revision ${run.revision.slice(0, 12)}` : '';
     body.append(node('p', 'subtle', `Source run ${run.id}${revision}`));
@@ -459,7 +578,10 @@ function appendRepair(body, task, run, repair) {
   const section = node('details', 'result-history approval-repair');
   section.open = repair.state !== 'finished' && task.status !== 'done';
   const failure = repair.failure;
-  section.append(node('summary', '', failure.operation === 'Project agent review' ? 'Requested changes' : 'Git approval repair'));
+  let label = 'Git approval repair';
+  if (failure.kind === 'verification') label = 'Verification repair';
+  if (failure.operation === 'Project agent review') label = 'Requested changes';
+  section.append(node('summary', '', label));
   section.append(node('p', 'preserve', [failure.operation, failure.message, failure.output].filter(Boolean).join('\n')),
     node('p', 'preserve', `Task branch ${run.branch} at ${failure.sourceCommit}\nIntegration target ${failure.targetBranch} at ${failure.targetCommit}`));
   if (failure.conflicts?.length) {
@@ -491,7 +613,7 @@ function renderDetails(task, run, details) {
   const historyOpen = drawer.querySelector('.previous-results')?.open || false;
   lastDetails = raw;
   const body = showDrawer(task.spec.title, 'details', `${task.spec.id} · ${statusName(task.status)}`);
-  const reason = boardReason || (task.status === 'todo' && task.spec.hold) || task.reason;
+  const reason = boardReason || (task.reviewKind === 'final' && run?.completionIssue) || (task.status === 'todo' && task.spec.hold) || task.reason;
   if (reason) body.append(node('p', 'review-reason', reason));
   if (repair) appendRepair(body, task, run, repair);
   appendProjectReviews(body, run?.projectReviews);
@@ -623,10 +745,11 @@ function appendApproval(body, task, run, details) {
   const input = node('textarea');
   input.rows = 6;
   input.placeholder = result?.canVerify ? 'What you verified and what passed' : 'Decisions, changed files or deliverables, test results, and open caveats';
-  input.defaultValue = details?.handoffDraft || '';
-  const draftKey = `${task.key}/${run?.id}/${run?.updated}/${result?.id || ''}`;
+  input.defaultValue = run?.reviewDraft ?? (details?.handoffDraft || '');
+  const draftKey = `${task.key}/${run?.id}`;
   input.dataset.draft = `${draftKey}/handoff`;
   input.dataset.handoff = '';
+  if (run) input.addEventListener('input', () => send('reviewDraft', { taskKey: task.key, runId: run.id, handoff: input.value }));
   label.append(input);
   form.append(label);
   const verificationOnly = result?.canVerify === true;
@@ -761,6 +884,6 @@ window.addEventListener('message', event => {
   }
 });
 window.addEventListener('keydown', event => { if (event.key === 'Escape' && !drawer.hidden) closeDrawer(); });
-vscode.setState({ projectId, collapsed: [...collapsed] });
+saveBoardState();
 root.append(node('p', 'loading', 'Connecting to the local runner…'));
 send('ready');

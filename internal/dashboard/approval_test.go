@@ -53,7 +53,7 @@ func TestApproveIntegratesParallelWorktrees(t *testing.T) {
 	}
 }
 
-func TestIntegratedFinalReviewReleasesSuccessor(t *testing.T) {
+func TestIntegratedWorkStillRequiresManualApprovalByDefault(t *testing.T) {
 	ctx := context.Background()
 	store, root := testStore(t)
 	project := registerTestProject(t, store, filepath.Join(root, "app"), CodexAgent)
@@ -82,11 +82,16 @@ func TestIntegratedFinalReviewReleasesSuccessor(t *testing.T) {
 	}
 	codex.status(run.SessionID, SessionDone)
 	runCycle(t, engine)
+	state = readState(t, store)
+	if state.Tasks[key].ReviewKind != "final" || state.Tasks[dependent].RunID != "" {
+		t.Fatal("an already integrated result still needs final review by default")
+	}
+	must(t, engine.accept(ctx, key, acceptance{Approve: true, RunID: run.ID}))
 	runCycle(t, engine)
 	state = readState(t, store)
 	next := state.Runs[state.Tasks[dependent].RunID]
 	if state.Tasks[key].Status != Done || state.Runs[run.ID].Integration != commit ||
 		next == nil || next.Base != commit || state.Tasks[dependent].Status != InProgress || codex.starts != 2 {
-		t.Fatalf("automatic acceptance should release the successor once from the accepted commit: %+v", next)
+		t.Fatalf("manual approval should release the successor once from the accepted commit: %+v", next)
 	}
 }

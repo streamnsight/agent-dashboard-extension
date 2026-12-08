@@ -24,7 +24,15 @@ func TestProjectAgentAssignsAndResumesWithHandoffs(t *testing.T) {
 		t.Fatal("an empty project started an assignment turn")
 	}
 	saveCoordinationPlan(t, engine.store, project, "APP-01", "APP-02", "APP-03")
-	fixture.setStatus(planning.ID, "active")
+	codex := engine.providers[CodexAgent].(*Codex)
+	planningStatus := func(status string) {
+		fixture.setStatus(planning.ID, status)
+		// The App Server broadcasts status for chats opened elsewhere, even
+		// when it only sends turn/completed to the chat's owning connection.
+		codex.event(nil, rpcMessage{Method: "thread/status/changed", Params: json.RawMessage(fmt.Sprintf(
+			`{"threadId":%q,"status":{"type":%q}}`, planning.ID, status))})
+	}
+	planningStatus("active")
 	runCycle(t, engine)
 	board, err := engine.Board(ctx, project.ID)
 	must(t, err)
@@ -32,7 +40,7 @@ func TestProjectAgentAssignsAndResumesWithHandoffs(t *testing.T) {
 		board.Blocked[taskKey("APP-03")] != "Waiting for APP-01" || len(fixture.prompts(planning.ID)) != 0 {
 		t.Fatalf("busy chat or prerequisites were bypassed: %+v", board.Blocked)
 	}
-	fixture.setStatus(planning.ID, "idle")
+	planningStatus("idle")
 	engine.reconcile(ctx)
 
 	var triggers sync.WaitGroup
@@ -62,6 +70,13 @@ func TestProjectAgentAssignsAndResumesWithHandoffs(t *testing.T) {
 	if _, err := engine.claimAssignment(ctx, project.Path, planning.ID, turn.ID, "APP-03"); err == nil {
 		t.Fatal("the turn could claim a blocked card")
 	}
+	must(t, engine.SetProjectPaused(ctx, project.ID, true))
+	held, err := engine.claimAssignment(ctx, project.Path, planning.ID, turn.ID, "APP-01")
+	must(t, err)
+	if held.RunID != "" || held.Status != projectPausedReason {
+		t.Fatalf("the active Planning Chat claimed a paused card: %+v", held)
+	}
+	must(t, engine.SetProjectPaused(ctx, project.ID, false))
 	receipts := make(chan assignmentReceipt, 12)
 	for range cap(receipts) {
 		triggers.Add(1)
@@ -269,10 +284,11 @@ func saveCoordinationPlan(t *testing.T, store *Store, project Project, ids ...st
 }
 
 type projectAgentFixture struct {
-	mu          sync.Mutex
-	socketDir   string
-	threads     map[string]*codexThread
-	interrupted int
+	mu             sync.Mutex
+	socketDir      string
+	threads        map[string]*codexThread
+	interrupted    int
+	delayInterrupt bool
 }
 
 func coordinationFixture(t *testing.T, capacity int) (*Engine, *projectAgentFixture, Project, Session) {
@@ -399,10 +415,16 @@ func (f *projectAgentFixture) reply(message rpcMessage) any {
 		return map[string]any{"turn": turn}
 	case "turn/interrupt":
 		f.interrupted++
-		thread.Status.Type = "idle"
-		thread.Turns[len(thread.Turns)-1].Status = "interrupted"
+		if !f.delayInterrupt {
+			interruptFixtureTurn(thread)
+		}
 	}
 	return map[string]any{}
+}
+
+func interruptFixtureTurn(thread *codexThread) {
+	thread.Status.Type = "idle"
+	thread.Turns[len(thread.Turns)-1].Status = "interrupted"
 }
 
 func fixtureItem(value map[string]any) json.RawMessage {

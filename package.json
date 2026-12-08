@@ -57,6 +57,10 @@
     "configuration": {
       "title": "Agent Dashboard",
       "properties": {
+        "agentDashboard.requireReviewOfFinishedWork": {
+          "type": "boolean", "default": true, "scope": "resource",
+          "description": "Require an approval before accepting finished work. When disabled, the runner can accept verified results from managed task sessions. Outstanding requests and required human sign-off still appear in Review."
+        },
         "agentDashboard.codexExecutable": {
           "type": "string", "default": "", "scope": "machine",
           "description": "Path to the installed Codex CLI. Restart the dashboard runner after changing this value."
