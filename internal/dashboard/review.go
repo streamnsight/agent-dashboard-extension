@@ -40,6 +40,9 @@ func (e *Engine) Planning(ctx context.Context, projectID, agent, id, instruction
 				}
 			}
 			key := sessionKey(session.Agent, session.ID)
+			if existing := state.Sessions[key]; existing != nil && existing.Managed {
+				return errors.New("the selected chat belongs to a runner-managed task")
+			}
 			for _, task := range state.Tasks {
 				if run := state.Runs[task.RunID]; run != nil && run.Agent == session.Agent && run.SessionID == session.ID {
 					if task.Source == "plan" {
@@ -54,16 +57,15 @@ func (e *Engine) Planning(ctx context.Context, projectID, agent, id, instruction
 		})
 	}
 	if id != "" {
-		for _, session := range state.Sessions {
-			if session.Agent == agent && session.ID == id {
-				owner := resolveProject(ctx, state, session.CWD)
-				if owner == nil || owner.ID != projectID || !sameDirectory(project.Path, session.CWD) {
-					return Session{}, errors.New("choose a chat from the registered project folder")
-				}
-				return *session, save(*session)
-			}
+		session := state.Sessions[sessionKey(agent, id)]
+		if session == nil {
+			return Session{}, errors.New("the selected local session is unavailable")
 		}
-		return Session{}, errors.New("the selected local session is unavailable")
+		owner := resolveProject(ctx, state, session.CWD)
+		if owner == nil || owner.ID != projectID || !sameDirectory(project.Path, session.CWD) {
+			return Session{}, errors.New("choose a chat from the registered project folder")
+		}
+		return *session, save(*session)
 	}
 	if agent == ClaudeAgent {
 		id, err := newID()
@@ -348,20 +350,21 @@ func (e *Engine) SessionsForPlanning(ctx context.Context, projectID, directory s
 	seen := map[string]bool{}
 	add := func(session Session) {
 		key := sessionKey(session.Agent, session.ID)
-		if session.ID != "" && !session.Managed && !seen[key] && sameDirectory(root, session.CWD) {
-			seen[key] = true
+		if session.ID == "" || seen[key] {
+			return
+		}
+		seen[key] = true
+		if !session.Managed && sameDirectory(root, session.CWD) {
 			results = append(results, session)
 		}
 	}
+	// The store records whether a session is managed, even when the native inventory omits it.
 	for _, session := range state.Sessions {
 		add(*session)
 	}
-	// An inactive project-scoped chat can be pinned after it appears in the native inventory.
+	// Codex can return valid daemon sessions alongside an App Server error.
 	for _, provider := range e.providers {
-		sessions, err := provider.Inventory(ctx, nil)
-		if err != nil {
-			continue
-		}
+		sessions, _ := provider.Inventory(ctx, nil)
 		for _, session := range sessions {
 			add(session)
 		}

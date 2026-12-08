@@ -386,7 +386,10 @@ async function verifyAdoptionImport(runner, browser, folder) {
   const project = await runner.call('resolveProject', { path: folder });
   assert.equal(project.planningSession, '6d7a1ef8-f05a-481a-aa30-7f81180bf57a');
   preview = await draftInSelectedChat(browser, project, preview, 'Import with Planning Chat');
-  await preview.getByRole('button', { name: 'Refresh Preview' }).click();
+  const { frame } = await findBoard(browser);
+  await preview.getByRole('button', { name: 'Import with Planning Chat' }).click();
+  await frame.locator('#notice').filter({ hasText: 'The saved plan changed. Review the refreshed preview.' }).waitFor();
+  await assert.rejects(fs.access(planningReceiptFile('resumed')), { code: 'ENOENT' });
   await preview.getByText('TOOL-25 Export a CSV report', { exact: true }).waitFor();
   await preview.getByText('Confirm the delivery time zone with operations.', { exact: true }).waitFor();
   const imported = await fs.readFile(filename, 'utf8');
