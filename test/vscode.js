@@ -5,7 +5,7 @@ const fs = require('node:fs/promises');
 const path = require('node:path');
 const vscode = require('vscode');
 const { Runner } = require('../extension/runner');
-const { verifyLauncherSmoke, verifyChatIntakeWorkbench, verifyPackageSmoke, verifyWorkbench, verifyPlanningReopen, until, importedFixtureId } = require('./workbench');
+const { verifyLauncherSmoke, verifyChatIntakeWorkbench, verifyPackageSmoke, verifyWorkerInputWorkbench, verifyWorkbench, verifyPlanningReopen, until, importedFixtureId } = require('./workbench');
 
 async function run() {
   const workspace = vscode.workspace.workspaceFile || vscode.workspace.workspaceFolders?.[0]?.uri;
@@ -26,6 +26,11 @@ async function run() {
     return;
   }
   const runner = dashboard?.runner || new Runner(extension.extensionPath, () => ({}));
+  if (scope === 'workerInput') {
+    const runtime = await vscode.commands.executeCommand('agentDashboard.startRunner');
+    await verifyWorkerInputWorkbench(runner, first, runtime.codexSocket);
+    return;
+  }
   if (scope === 'packageSmoke') {
     const originalPath = process.env.PATH;
     // The installed extension and its runner can find Git, but no build tools.

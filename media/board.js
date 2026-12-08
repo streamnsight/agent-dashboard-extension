@@ -244,6 +244,7 @@ function lane(project, tasks, collapsible) {
 function card(task, project) {
   const result = node('article', 'card');
   const run = state.runs[task.runId];
+  const question = task.status === 'in_progress' && state.sessions[`${run?.agent}:${run?.sessionId}`]?.input?.question;
   const meta = node('div', 'card-meta');
   meta.append(node('span', 'task-id', task.spec.id));
   if (task.source === 'imported') meta.append(node('span', '', 'Discovered'));
@@ -255,13 +256,15 @@ function card(task, project) {
   result.append(meta, button(task.spec.title, () => send('session', { taskKey: task.key }), 'card-title'));
   const reason = state.blocked[task.key] || task.reason;
   if (reason) result.append(node('p', 'card-note', reason));
+  if (question) result.append(node('p', 'card-note', question));
   if (task.spec.dependencies?.length && !reason?.startsWith('Waiting for ')) {
     result.append(node('p', 'card-note', `Depends on ${task.spec.dependencies.join(', ')}`));
   }
   const footer = node('div', 'card-meta card-footer');
   const agent = run?.agent || task.spec.agent || project.defaultAgent;
   if (agent) footer.append(node('span', '', agentName(agent)));
-  footer.append(button(task.status === 'review' ? 'Review' : 'Details', () => send('details', { taskKey: task.key }), 'text-button'));
+  const details = question ? 'Needs input' : task.status === 'review' ? 'Review' : 'Details';
+  footer.append(button(details, () => send('details', { taskKey: task.key }), question ? 'text-button needs-input' : 'text-button'));
   result.append(footer);
   return result;
 }
@@ -519,13 +522,13 @@ function renderDetails(task, run, details) {
     if (task.status !== 'done') actions.append(button('Link to Plan Task', () => send('link', { taskKey: task.key })));
   }
   if (actions.children.length) body.append(actions);
-  if (task.status === 'review' && ['final', 'interrupted'].includes(task.reviewKind) && !live && !details?.requests?.length) {
+  if (task.status === 'review' && ['final', 'interrupted'].includes(task.reviewKind) && !live && !session?.input?.question && !details?.requests?.length) {
     appendApproval(body, task, run, details);
   }
   if (details?.requests?.length) {
     body.append(node('h3', '', 'Pending requests'));
     for (const request of details.requests) body.append(requestBlock(task, request));
-  } else if (details?.session?.owned && details.session.agent === 'codex' && task.status === 'review' &&
+  } else if (session?.owned && session.agent === 'codex' && !session.input?.question && task.status === 'review' &&
       task.reviewKind !== 'repair' && details.session.status !== 'active') {
     const form = node('form', 'reply');
     const input = node('textarea');
@@ -619,6 +622,22 @@ function requestBlock(task, request) {
       }
     }
     block.append(actions);
+  } else if (request.type === 'dashboard-input') {
+    const form = node('form', 'reply');
+    const label = node('label', '', 'Answer');
+    const field = node('textarea');
+    field.required = true;
+    field.dataset.draft = `${task.key}/${request.id}`;
+    label.append(field);
+    const actions = node('div', 'actions');
+    const cancel = button('Cancel Question', () => send('reply', { taskKey: task.key, reply: { requestId: request.id, decision: 'cancel' } }));
+    actions.append(node('button', 'primary', 'Send Reply'), cancel);
+    form.append(label, actions);
+    form.addEventListener('submit', event => {
+      event.preventDefault();
+      if (field.value.trim()) send('reply', { taskKey: task.key, reply: { requestId: request.id, text: field.value.trim() } });
+    });
+    block.append(form);
   } else if (request.type === 'question') {
     const form = node('form', 'reply');
     const fields = new Map();

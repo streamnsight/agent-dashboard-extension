@@ -85,6 +85,7 @@ textarea { min-height: 78px; resize: vertical; }
 .review .card-note { color: var(--amber); }
 .card-footer { margin-top: 3px; }
 .text-button { color: var(--accent); font-size: 11px; padding: 3px; min-height: 22px; margin-left: auto; }
+.needs-input { color: var(--amber); font-weight: 650; }
 .empty { border: 1px dashed var(--line); padding: 28px 18px; border-radius: 7px; text-align: center; }
 .empty p { color: var(--muted); margin: 6px 0 11px; }
 .loading { color: var(--muted); padding-top: 10px; }
