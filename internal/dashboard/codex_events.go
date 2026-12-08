@@ -155,7 +155,15 @@ func (c *Codex) event(client *rpcSocket, message rpcMessage) {
 	c.eventsMu.Unlock()
 	if updateStatus || updateInput != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
-		if err := c.recordWorkerState(ctx, event.ThreadID, status, reason, updateInput); err != nil {
+		err := c.recordWorkerState(ctx, event.ThreadID, func(session *Session) {
+			if status != "" {
+				session.Status, session.Reason = status, reason
+			}
+			if updateInput != nil {
+				session.Input = updateInput(session.Input)
+			}
+		})
+		if err != nil {
 			slog.Warn("record Codex worker state", "error", err)
 		}
 		cancel()
@@ -169,7 +177,7 @@ func (c *Codex) event(client *rpcSocket, message rpcMessage) {
 	}
 }
 
-func (c *Codex) recordWorkerState(ctx context.Context, threadID, status, reason string, updateInput func(*codexInput) *codexInput) error {
+func (c *Codex) recordWorkerState(ctx context.Context, threadID string, update func(*Session)) error {
 	if c.store == nil {
 		return nil
 	}
@@ -180,12 +188,7 @@ func (c *Codex) recordWorkerState(ctx context.Context, threadID, status, reason 
 			return nil
 		}
 		observation := *session
-		if status != "" {
-			observation.Status, observation.Reason = status, reason
-		}
-		if updateInput != nil {
-			observation.Input = updateInput(observation.Input)
-		}
+		update(&observation)
 		observation.Updated = max(updated, session.Updated+1)
 		return recordObservation(state, observation, "")
 	})

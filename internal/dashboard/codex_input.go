@@ -162,6 +162,7 @@ func (c *Codex) replyToInput(ctx context.Context, session Session, reply Reply) 
 		return errors.New("enter an answer or cancel the question")
 	}
 	reply.Text = "[[dashboard:input-resolved:" + input.ID + "]]\n" + answer
+	started := false
 	if thread.Status.Type == "active" {
 		turnID := ""
 		if len(thread.Turns) != 0 {
@@ -181,14 +182,20 @@ func (c *Codex) replyToInput(ctx context.Context, session Session, reply Reply) 
 		err = client.call(ctx, "thread/inject_items", map[string]any{"threadId": session.ID, "items": items}, nil)
 	} else {
 		err = c.Reply(ctx, session, Reply{Text: reply.Text, project: reply.project})
+		started = err == nil
 	}
 	if err != nil {
 		return err
 	}
-	return c.recordWorkerState(ctx, session.ID, "", "", func(latest *codexInput) *codexInput {
-		if latest == nil || latest.ID == input.ID || (current.Input != nil && *latest == *current.Input) {
-			return input.resolve()
+	return c.recordWorkerState(ctx, session.ID, func(observation *Session) {
+		// turn/start can return before its notification. Avoid exposing final
+		// acceptance in that gap or overwriting a more recent event.
+		if started && observation.Updated == current.Updated {
+			observation.Status, observation.Reason = SessionActive, ""
 		}
-		return latest
+		latest := observation.Input
+		if latest == nil || latest.ID == input.ID || (current.Input != nil && *latest == *current.Input) {
+			observation.Input = input.resolve()
+		}
 	})
 }

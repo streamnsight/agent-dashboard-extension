@@ -104,9 +104,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 				s.startTurn("dock-turn", "native")
 				s.requestNative()
 			case s.stage == "fallback" && rpc.Params.Input[0].Text == "[[dashboard:input-resolved:fallback-dock-turn]]\nDesktop 2 is assigned.":
-				s.startTurn("boards-turn", "active")
-				s.userItem("dock-answer", rpc.Params.Input[0].Text)
-				s.item(row{"id": "board-question", "type": "agentMessage", "text": "[[dashboard:input-request:boards]]\n" + ActiveQuestion})
+				result = row{"turn": s.startTurn("boards-turn", "follow-up")}
 			default:
 				failure = "unexpected new turn or an incorrect reply to the fallback"
 			}
@@ -156,6 +154,11 @@ func (s *Server) advance() bool {
 	case "tool-accepted":
 		s.item(row{"id": "dock-handoff", "type": "agentMessage", "text": "[[dashboard:needs-input]]\n" + FallbackQuestion})
 		s.finish("fallback")
+	case "follow-up":
+		s.stage = "active"
+		s.notify("turn/started", row{"turn": s.turns[len(s.turns)-1]})
+		s.userItem("dock-answer", "[[dashboard:input-resolved:fallback-dock-turn]]\nDesktop 2 is assigned.")
+		s.item(row{"id": "board-question", "type": "agentMessage", "text": "[[dashboard:input-request:boards]]\n" + ActiveQuestion})
 	case "answered":
 		s.stage = "cancel"
 		s.item(row{"id": "screenshot-question", "type": "agentMessage", "text": "[[dashboard:input-request:screenshot]]\n" + CancelQuestion})
@@ -193,11 +196,14 @@ func (s *Server) notify(method string, params row) {
 	_ = s.client.WriteJSON(row{"method": method, "params": params})
 }
 
-func (s *Server) startTurn(id, stage string) {
+func (s *Server) startTurn(id, stage string) row {
 	s.stage = stage
 	turn := row{"id": id, "status": "inProgress", "items": []row{}}
 	s.turns = append(s.turns, turn)
-	s.notify("turn/started", row{"turn": turn})
+	if stage != "follow-up" {
+		s.notify("turn/started", row{"turn": turn})
+	}
+	return turn
 }
 
 func (s *Server) finish(stage string) {

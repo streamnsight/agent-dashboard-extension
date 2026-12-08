@@ -146,6 +146,9 @@ func TestManagedCodexQuestionsStayWithOriginalRun(t *testing.T) {
 		t.Fatalf("the fallback changed after reconnect: %+v", replay)
 	}
 	must(t, engine.Reply(ctx, key, Reply{RequestID: handoff.ID, Text: "Desktop 2 is assigned."}))
+	checkBoard(InProgress, "", "", 1)
+	forbidden()
+	advance()
 
 	active := pending("dashboard-input", codexinput.ActiveQuestion)
 	checkBoard(InProgress, "", codexinput.ActiveQuestion, 1)

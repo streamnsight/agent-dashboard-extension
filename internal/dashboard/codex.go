@@ -326,6 +326,9 @@ func (c *Codex) threadSession(thread codexThread, known Session) Session {
 		result.Status = SessionFailed
 		result.Reason = "Codex reported a session error"
 	}
+	if result.Status == SessionUnknown && known.Input.pending() {
+		result.Status, result.Reason = known.Status, known.Reason
+	}
 	keepDisconnected := result.Status == SessionWaiting
 	if keepDisconnected && known.Status == SessionWaiting {
 		result.Reason = firstNonempty(known.Reason, result.Reason)

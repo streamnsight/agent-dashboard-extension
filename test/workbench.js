@@ -144,6 +144,8 @@ async function verifyWorkerInputWorkbench(runner, directory, socket) {
     dialog = await checkQuestion('global', 'review', 'Review', fallback, 'worker-input-fallback.png');
     await dialog.getByRole('textbox', { name: 'Answer' }).fill('Desktop 2 is assigned.');
     await dialog.getByRole('button', { name: 'Send Reply', exact: true }).click();
+    await dialog.getByRole('heading', { name: 'Pending requests' }).waitFor({ state: 'hidden' });
+    await advanceInputFixture(socket);
     await dialog.locator('.request').getByText('Which board should I check first?', { exact: true }).waitFor();
     await close(dialog);
 
