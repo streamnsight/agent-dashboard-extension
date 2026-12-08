@@ -40,9 +40,10 @@ type Reply struct {
 }
 
 type Activity struct {
-	Kind   string `json:"kind"`
-	Text   string `json:"text"`
-	Status string `json:"status,omitempty"`
+	Kind       string `json:"kind"`
+	Text       string `json:"text"`
+	Status     string `json:"status,omitempty"`
+	commentary bool
 }
 
 type Question struct {
@@ -124,9 +125,20 @@ Review instructions:
 - Work on the current task branch. Keep unrelated changes out of this task. Commit completed code changes to this branch.
 - Run the relevant tests and record their command and result in your final response under "Tests".
 - In your normal completion response, include a short "## Handoff" section summarizing decisions, changed files or deliverables, test results, and any open caveats.
-- If human input is needed and a native question or approval is unavailable, end your response with [[dashboard:needs-input]] and state the question.
+%s
 - Leave integration with %s to the reviewer.`, task.Spec.ID, task.Spec.Title, task.Spec.Description,
-		strings.Join(task.Spec.Acceptance, "\n- "), firstNonempty(project.IntegrationBranch, "the integration branch"))
+		strings.Join(task.Spec.Acceptance, "\n- "), workerInputInstructions(chosenAgent(&project, task)),
+		firstNonempty(project.IntegrationBranch, "the integration branch"))
+}
+
+func workerInputInstructions(agent string) string {
+	if agent != CodexAgent {
+		return "- If human input is needed and a native question or approval is unavailable, end your response with [[dashboard:needs-input]] and state the question."
+	}
+	return `- For blocking input, use a native Codex question or approval if it pauses the turn. If there is no blocking native request, put [[dashboard:needs-input]] on its own line in your final response and state the exact question.
+- The request_user_input_async tool (and send_message_to_user_async) can return while the turn continues without creating a pending request on the board. Use the Dashboard signals for any such question you need the board to show.
+- If you can continue while waiting, begin a standalone progress message with [[dashboard:input-request:ID]] on its own line, then state the exact question. Replace ID with a short identifier unique in this session using letters, digits, hyphens, or underscores. Keep one Dashboard question open at a time.
+- A board reply or cancellation arrives in this session with [[dashboard:input-resolved:ID]] followed by the answer or cancellation. If you receive the answer elsewhere or withdraw the question, send the same resolution marker as a standalone progress message.`
 }
 
 func firstNonempty(values ...string) string {

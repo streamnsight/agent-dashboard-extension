@@ -241,7 +241,7 @@ func taskReady(state State, task *Task) bool {
 func activeCounts(state State) (running, waiting, occupied int) {
 	counted := map[string]bool{}
 	for key, session := range state.Sessions {
-		switch session.Status {
+		switch session.taskStatus() {
 		case SessionActive:
 			running++
 			counted[key] = true
@@ -341,6 +341,11 @@ func (e *Engine) launch(ctx context.Context, run Run) {
 					!slices.Equal(run.Prerequisites, prerequisiteResults(*state, task)) || state.tokenBudgetHold(run.Agent) != "" {
 					return &HoldError{Kind: "deferred", Reason: "The task is no longer eligible for automatic dispatch"}
 				}
+			}
+			if startAuthorized && session.Agent == CodexAgent && session.ID != "" && session.ID == stored.SessionID &&
+				stored.Phase != phaseStarting {
+				// A turn notification already updated the bound session.
+				return nil
 			}
 			stored.StartRequested, stored.Updated = true, nowMillis()
 			if session.ID == "" {
@@ -593,6 +598,11 @@ func (e *Engine) accept(ctx context.Context, key string, review acceptance) erro
 	var run *Run
 	if task != nil {
 		run = state.Runs[task.RunID]
+		if run != nil {
+			if session := state.Sessions[sessionKey(run.Agent, run.SessionID)]; session != nil && session.Input.pending() {
+				return errors.New("answer or cancel the pending question before approving")
+			}
+		}
 		if repair := run.currentRepair(); review.Approve && repair != nil && (review.RunID == "" || review.RunID == run.ID) {
 			if repair.State != repairFinished && (review.RunUpdated == nil ||
 				*review.RunUpdated == repair.ReviewUpdated || *review.RunUpdated == run.Updated) {
@@ -677,6 +687,11 @@ func (e *Engine) accept(ctx context.Context, key string, review acceptance) erro
 		if current == nil || current.Status != Review || current.RunID != task.RunID ||
 			current.ReviewKind != task.ReviewKind || current.ProjectID != task.ProjectID {
 			return errors.New("the task changed while you were reviewing it")
+		}
+		if run != nil {
+			if session := state.Sessions[sessionKey(run.Agent, run.SessionID)]; session != nil && session.Input.pending() {
+				return errors.New("answer or cancel the pending question before approving")
+			}
 		}
 		if accepted != "" {
 			currentProject := state.Projects[current.ProjectID]

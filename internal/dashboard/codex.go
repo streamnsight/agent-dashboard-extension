@@ -18,10 +18,12 @@ import (
 
 type codexRequest struct {
 	Request
-	method string
-	id     json.RawMessage
-	data   json.RawMessage
-	client *rpcSocket
+	method  string
+	id      json.RawMessage
+	data    json.RawMessage
+	client  *rpcSocket
+	itemID  string
+	replied bool
 }
 
 type codexEvents struct {
@@ -30,6 +32,9 @@ type codexEvents struct {
 	order          []string
 	status         string
 	reason         string
+	lastAssistant  string
+	turnID         string
+	client         *rpcSocket
 	budgetStopTurn string
 	costTurn       string
 }
@@ -125,9 +130,8 @@ func (c *Codex) recordSubscription(client *rpcSocket, id string) {
 
 func (c *Codex) restoreSubscription(ctx context.Context, client *rpcSocket, id string) error {
 	c.connectMu.Lock()
-	needsSubscription := c.client == client && !c.subscribed[id]
-	c.connectMu.Unlock()
-	if !needsSubscription {
+	defer c.connectMu.Unlock()
+	if c.client != client || c.subscribed[id] {
 		return nil
 	}
 	// Resuming the thread lets Codex replay pending requests on this connection.
@@ -140,7 +144,7 @@ func (c *Codex) restoreSubscription(ctx context.Context, client *rpcSocket, id s
 	if resumed.Thread.ID != id {
 		return errors.New("Codex returned a different thread while restoring the subscription")
 	}
-	c.recordSubscription(client, id)
+	c.subscribed[id] = true
 	return nil
 }
 
@@ -322,28 +326,25 @@ func (c *Codex) threadSession(thread codexThread, known Session) Session {
 		result.Status = SessionFailed
 		result.Reason = "Codex reported a session error"
 	}
+	if result.Status == SessionUnknown && known.Input.pending() {
+		result.Status, result.Reason = known.Status, known.Reason
+	}
+	keepDisconnected := result.Status == SessionWaiting
+	if keepDisconnected && known.Status == SessionWaiting {
+		result.Reason = firstNonempty(known.Reason, result.Reason)
+	}
 	c.eventsMu.Lock()
 	if event := c.events[result.ID]; event != nil {
-		for id, request := range event.requests {
-			if request.client.closed() {
-				delete(event.requests, id)
-				if len(event.requests) == 0 && event.status == SessionWaiting {
-					event.status, event.reason = "", ""
-				}
-			}
-		}
-		if event.status != "" && (result.Status != SessionActive || event.status == SessionWaiting) {
+		if event.status != "" && (event.client == nil || !event.client.closed()) &&
+			(result.Status != SessionActive || event.status == SessionWaiting) {
 			result.Status, result.Reason = event.status, event.reason
 		}
-		for _, request := range event.requests {
-			if !request.client.closed() {
-				result.Status, result.Reason = SessionWaiting, firstNonempty(request.Text, "Waiting for Codex input")
-				break
-			}
+		if status, reason := event.requestStatus(keepDisconnected); status != "" {
+			result.Status, result.Reason = status, reason
 		}
 	}
 	c.eventsMu.Unlock()
-	if result.Status != SessionActive && len(thread.Turns) > 0 {
+	if len(thread.Turns) > 0 {
 		last := thread.Turns[len(thread.Turns)-1]
 		if result.Status == SessionIdle || result.Status == SessionUnknown {
 			switch last.Status {
@@ -356,11 +357,13 @@ func (c *Codex) threadSession(thread codexThread, known Session) Session {
 				}
 			}
 		}
-		if result.Status == SessionDone {
+		if result.Managed && result.Owned {
+			result.Input = replayCodexInput(known.Input, last)
+		} else if result.Status == SessionDone {
 			for _, raw := range last.Items {
 				activity, _ := codexItem(raw)
-				if activity.Kind == "assistant" && strings.Contains(activity.Text, "[[dashboard:needs-input]]") {
-					result.Status, result.Reason = SessionWaiting, bounded(strings.TrimSpace(strings.ReplaceAll(activity.Text, "[[dashboard:needs-input]]", "")), 650)
+				if activity.Kind == "assistant" && strings.Contains(activity.Text, blockingInputMarker) {
+					result.Status, result.Reason = SessionWaiting, bounded(strings.TrimSpace(strings.ReplaceAll(activity.Text, blockingInputMarker, "")), 650)
 				}
 			}
 		}
@@ -403,10 +406,18 @@ func (c *Codex) Inventory(ctx context.Context, tracked []Session) ([]Session, er
 			result = append(result, details.Session)
 		}
 	}
-	for _, session := range result {
-		if session.Owned && (session.Status == SessionActive || session.Status == SessionWaiting ||
+	for index, session := range result {
+		if session.Owned && (session.taskStatus() == SessionActive || session.taskStatus() == SessionWaiting ||
 			(session.Managed && session.Status == SessionIdle)) {
-			_ = c.restoreSubscription(ctx, client, session.ID)
+			c.connectMu.Lock()
+			reconnecting := !c.subscribed[session.ID]
+			c.connectMu.Unlock()
+			if err := c.restoreSubscription(ctx, client, session.ID); err == nil &&
+				session.Managed && (reconnecting || session.Status == SessionIdle) {
+				if details, err := c.readThread(ctx, client, session, true); err == nil {
+					result[index] = details.Session
+				}
+			}
 		}
 	}
 	return result, nil
@@ -500,15 +511,26 @@ func (c *Codex) checkTurn(ctx context.Context, directory string) error {
 	return nil
 }
 
-func (c *Codex) readThread(ctx context.Context, client *rpcSocket, session Session, turns bool) (SessionDetails, error) {
+func readCodexThread(ctx context.Context, client *rpcSocket, threadID string, turns bool) (codexThread, error) {
 	var read struct {
 		Thread codexThread `json:"thread"`
 	}
-	if err := client.call(ctx, "thread/read", map[string]any{"threadId": session.ID, "includeTurns": turns}, &read); err != nil {
+	if err := client.call(ctx, "thread/read", map[string]any{"threadId": threadID, "includeTurns": turns}, &read); err != nil {
+		return codexThread{}, err
+	}
+	if read.Thread.ID != threadID {
+		return codexThread{}, errors.New("Codex returned a different thread")
+	}
+	return read.Thread, nil
+}
+
+func (c *Codex) readThread(ctx context.Context, client *rpcSocket, session Session, turns bool) (SessionDetails, error) {
+	thread, err := readCodexThread(ctx, client, session.ID, turns)
+	if err != nil {
 		return SessionDetails{}, err
 	}
-	result := SessionDetails{Session: c.threadSession(read.Thread, session)}
-	for _, turn := range read.Thread.Turns[max(0, len(read.Thread.Turns)-5):] {
+	result := SessionDetails{Session: c.threadSession(thread, session)}
+	for _, turn := range thread.Turns[max(0, len(thread.Turns)-5):] {
 		for _, raw := range turn.Items[max(0, len(turn.Items)-80):] {
 			if activity, _ := codexItem(raw); activity.Text != "" {
 				result.Activity = append(result.Activity, activity)
@@ -534,7 +556,7 @@ func (c *Codex) Details(ctx context.Context, session Session) (SessionDetails, e
 	}
 	client, err := c.connected(ctx)
 	if err != nil {
-		return SessionDetails{Session: session}, nil
+		return c.withPendingRequests(SessionDetails{Session: session}), nil
 	}
 	if session.Owned && session.Managed {
 		_ = c.restoreSubscription(ctx, client, session.ID)
@@ -543,6 +565,11 @@ func (c *Codex) Details(ctx context.Context, session Session) (SessionDetails, e
 	if err != nil {
 		result = SessionDetails{Session: session}
 	}
+	return c.withPendingRequests(result), nil
+}
+
+func (c *Codex) withPendingRequests(result SessionDetails) SessionDetails {
+	session := result.Session
 	c.eventsMu.Lock()
 	if events := c.events[session.ID]; events != nil {
 		if len(result.Activity) == 0 || result.Session.Status == SessionActive || result.Session.Status == SessionWaiting {
@@ -553,28 +580,44 @@ func (c *Codex) Details(ctx context.Context, session Session) (SessionDetails, e
 			}
 		}
 		for _, request := range events.requests {
-			if !request.client.closed() {
+			if !request.client.closed() || session.Status == SessionWaiting {
 				result.Requests = append(result.Requests, request.Request)
 			}
 		}
 	}
 	c.eventsMu.Unlock()
+	if session.Input.pending() {
+		result.Requests = append(result.Requests, Request{ID: session.Input.requestID(session.ID), Type: "dashboard-input", Text: session.Input.Question})
+	}
+	slices.SortFunc(result.Requests, func(a, b Request) int { return strings.Compare(a.ID, b.ID) })
 	result.Activity = result.Activity[max(0, len(result.Activity)-80):]
 	result.Tests = testEvidence(result.Activity)
-	return result, nil
+	return result
 }
 
 func (c *Codex) Reply(ctx context.Context, session Session, reply Reply) error {
 	if reply.RequestID != "" {
 		c.replyMu.Lock()
 		defer c.replyMu.Unlock()
+		if strings.HasPrefix(reply.RequestID, dashboardInputPrefix) {
+			return c.replyToInput(ctx, session, reply)
+		}
+		if session.Managed && session.Owned {
+			client, err := c.connected(ctx)
+			if err != nil {
+				return err
+			}
+			if err := c.restoreSubscription(ctx, client, session.ID); err != nil {
+				return err
+			}
+		}
 		c.eventsMu.Lock()
 		var request codexRequest
 		if events := c.events[session.ID]; events != nil {
 			request = events.requests[reply.RequestID]
 		}
 		c.eventsMu.Unlock()
-		if request.client == nil || request.client.closed() {
+		if request.client == nil || request.client.closed() || request.replied {
 			return errors.New("the Codex request is no longer pending")
 		}
 		var result any
@@ -609,7 +652,11 @@ func (c *Codex) Reply(ctx context.Context, session Session, reply Reply) error {
 			return err
 		}
 		c.eventsMu.Lock()
-		delete(c.events[session.ID].requests, reply.RequestID)
+		// Keep displaying the request until Codex confirms it was answered or canceled.
+		if current, exists := c.events[session.ID].requests[reply.RequestID]; exists && current.client == request.client {
+			current.replied = true
+			c.events[session.ID].requests[reply.RequestID] = current
+		}
 		c.eventsMu.Unlock()
 		return nil
 	}

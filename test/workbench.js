@@ -2,6 +2,7 @@
 
 const assert = require('node:assert/strict');
 const fs = require('node:fs/promises');
+const http = require('node:http');
 const path = require('node:path');
 const { execFile, execFileSync } = require('node:child_process');
 const { promisify } = require('node:util');
@@ -25,7 +26,7 @@ async function verifyLauncherSmoke(plan) {
   }
 }
 
-async function verifyPackageSmoke(runner, directory, version, previousVersion) {
+async function verifyPackageSmoke(runner, directory, version, previousVersion, upgradeState) {
   assert.equal(await runner.health(), null, 'there is no runner before opening the board');
   const board = await vscode.commands.executeCommand('agentDashboard.openGlobalBoard');
   assert.ok(board, 'the installed extension opened its webview');
@@ -40,16 +41,41 @@ async function verifyPackageSmoke(runner, directory, version, previousVersion) {
     : await runner.call('register', { path: directory, agent: 'claude' });
   assert.ok(project, 'the board has the test project');
   assert.equal(project.integrationBranch, 'main', 'the runner used Git to register the test project');
+  const key = `${project.id}:TEST-01`;
+  const completedKey = `${project.id}:TEST-02`;
+  const retainedSettings = { maxConcurrent: 7, dispatchEnabled: false, tokenLimit: 12345, allowCodexWorkspaceCredits: false };
+  const evidence = 'Verified the initial project commit.';
+  const commit = upgradeState && execFileSync('git', ['rev-parse', 'HEAD'], { cwd: directory, encoding: 'utf8' }).trim();
   if (previousVersion) {
     assert.notEqual(runtime.version, previousVersion, 'the updated VSIX starts its own runner');
   } else {
-    await fs.writeFile(path.join(directory, 'PLAN.md'), draft);
+    const history = '\n### TEST-02 Earlier task\n\nRecorded before upgrading.\n\n#### Acceptance criteria\n- The initial project commit is on main.\n';
+    await fs.writeFile(path.join(directory, 'PLAN.md'), upgradeState ? draft + history : draft);
     const { revision } = await runner.call('preview', { projectId: project.id });
     await runner.call('publish', { projectId: project.id, revision });
+    if (upgradeState) {
+      await runner.call('recordCompleted', { taskKey: completedKey, revision, commit, deliverable: evidence });
+      await runner.call('settings', { settings: retainedSettings });
+    }
   }
-  const key = `${project.id}:TEST-01`;
   await until(() => board.state?.providers?.claude?.ready && board.state.tasks?.[key]?.status === 'todo',
     'the board did not load the native agent status and published task');
+  if (upgradeState) {
+    const { settings, projects, tasks } = await runner.call('board');
+    const database = path.join(runtime.dataDir, 'dashboard.sqlite');
+    assert.ok((await fs.stat(database)).isFile(), 'the runner has a SQLite database');
+    assert.equal(tasks[completedKey]?.status, 'done');
+    assert.equal(tasks[completedKey].integration, commit);
+    assert.equal(tasks[completedKey].deliverable, evidence);
+    assert.deepEqual(settings, retainedSettings);
+    const state = { database, project: projects[project.id], queued: tasks[key], completed: tasks[completedKey], settings, claude: runtime.claude };
+    if (previousVersion) {
+      assert.deepEqual(state, JSON.parse(await fs.readFile(upgradeState, 'utf8')), 'the upgrade preserved stored board data and settings');
+      console.log(`Installed VSIX upgrade ${previousVersion} to ${version} preserved the database, project path, task history and settings`);
+    } else {
+      await fs.writeFile(upgradeState, JSON.stringify(state));
+    }
+  }
 }
 
 async function verifyBoardLaunchers(page, document) {
@@ -93,6 +119,105 @@ async function verifyChatIntakeWorkbench(runner, first, second) {
   } finally {
     await browser.close();
   }
+}
+
+async function verifyWorkerInputWorkbench(runner, directory, socket) {
+  await fs.writeFile(path.join(directory, 'PLAN.md'), draft);
+  const project = await runner.call('register', { path: directory, agent: 'codex' });
+  const { revision } = await runner.call('preview', { projectId: project.id });
+  await runner.call('publish', { projectId: project.id, revision });
+  await runner.call('settings', { settings: { maxConcurrent: 1, dispatchEnabled: true } });
+  const key = `${project.id}:TEST-01`;
+  const browser = await connectWorkbench();
+  try {
+    const show = async scope => {
+      await vscode.commands.executeCommand(scope === 'global' ? 'agentDashboard.openGlobalBoard' : 'agentDashboard.openBoard');
+      let view;
+      const id = scope === 'global' ? '' : project.id;
+      await until(async () => {
+        view = await findBoard(browser);
+        return view.frame.locator(`body[data-project-id="${id}"]`).isVisible();
+      }, `the ${scope} board did not open`);
+      return view;
+    };
+    const checkQuestion = async (scope, column, question, screenshot) => {
+      const { frame, page } = await show(scope);
+      const card = lane(frame, project.name).locator(`.column.${column} article.card`);
+      await card.getByText(question, { exact: false }).waitFor();
+      if (column === 'in_progress') await card.getByText('Needs input', { exact: true }).waitFor();
+      await card.getByRole('button', { name: column === 'review' ? 'Review' : 'Details', exact: true }).click();
+      const dialog = frame.getByRole('dialog', { name: 'Sample task' });
+      await dialog.getByRole('heading', { name: 'Pending requests' }).waitFor();
+      await dialog.locator('.request').getByText(question).waitFor();
+      assert.equal(await dialog.getByRole('button', { name: 'Approve', exact: true }).count(), 0);
+      if (screenshot) await capture(page, screenshot);
+      return dialog;
+    };
+    const close = dialog => dialog.getByRole('button', { name: 'Close details' }).click();
+    const native = 'Which desktop should the test app use?';
+    await close(await checkQuestion('global', 'review', native, 'worker-input-native.png'));
+    let dialog = await checkQuestion('project', 'review', native);
+    const initial = await runner.call('board');
+    await dialog.locator('.request').getByRole('combobox').selectOption('Desktop 2');
+    await dialog.getByRole('button', { name: 'Send Answers' }).click();
+    await dialog.getByRole('heading', { name: 'Pending requests' }).waitFor({ state: 'hidden' });
+    await dialog.getByText('functions request_user_input_async', { exact: true }).waitFor();
+    await close(dialog);
+
+    await advanceInputFixture(socket);
+    const fallback = 'Can you confirm the test app is assigned to Desktop 2 in the Dock?';
+    await close(await checkQuestion('project', 'review', fallback));
+    dialog = await checkQuestion('global', 'review', fallback, 'worker-input-fallback.png');
+    await dialog.getByRole('textbox', { name: 'Answer' }).fill('Desktop 2 is assigned.');
+    await dialog.getByRole('button', { name: 'Send Reply', exact: true }).click();
+    await dialog.getByRole('heading', { name: 'Pending requests' }).waitFor({ state: 'hidden' });
+    await advanceInputFixture(socket);
+    await dialog.locator('.request').getByText('Which board should I check first?', { exact: true }).waitFor();
+    await close(dialog);
+
+    const active = 'Which board should I check first?';
+    await close(await checkQuestion('global', 'in_progress', active));
+    dialog = await checkQuestion('project', 'in_progress', active, 'worker-input-active.png');
+    const state = await runner.call('board');
+    assert.equal(state.tasks[key].runId, initial.tasks[key].runId);
+    assert.equal(state.runs[state.tasks[key].runId].sessionId, 'ade-39-fixture-thread');
+    assert.equal(state.running, 1);
+    assert.equal(state.available, 0);
+    await dialog.getByRole('textbox', { name: 'Answer' }).fill('Global first.');
+    await dialog.getByRole('button', { name: 'Send Reply', exact: true }).click();
+    await dialog.getByRole('heading', { name: 'Pending requests' }).waitFor({ state: 'hidden' });
+    await dialog.getByText('The checks are running. Could they finish before lunch?', { exact: true }).waitFor();
+    await close(dialog);
+    const { frame } = await show('global');
+    const card = lane(frame, project.name).locator('.column.in_progress article.card');
+    await card.getByRole('button', { name: 'Details', exact: true }).waitFor();
+    assert.equal(await card.getByText('Needs input', { exact: true }).count(), 0);
+
+    await advanceInputFixture(socket);
+    dialog = await checkQuestion('global', 'in_progress', 'Should I capture a second screenshot?');
+    await dialog.getByRole('button', { name: 'Cancel Question', exact: true }).click();
+    await dialog.getByRole('button', { name: 'Approve', exact: true }).waitFor();
+    await close(dialog);
+    const projectView = await show('project');
+    await lane(projectView.frame, project.name).locator('.column.review article.card')
+      .getByText('Ready for validation', { exact: true }).waitFor();
+    console.log('Global and Project Boards passed native, fallback, active and canceled worker input');
+  } finally {
+    await browser.close();
+  }
+}
+
+function advanceInputFixture(socketPath) {
+  return new Promise((resolve, reject) => {
+    const request = http.request({ socketPath, path: '/advance', method: 'POST', timeout: 3000 }, response => {
+      response.resume();
+      if (response.statusCode === 200) resolve();
+      else reject(new Error(`Codex fixture advance failed with HTTP ${response.statusCode}`));
+    });
+    request.on('error', reject);
+    request.on('timeout', () => request.destroy(new Error('Codex fixture advance timed out')));
+    request.end();
+  });
 }
 
 async function verifyWorkbench(runner, first, second, currentVersion) {
@@ -924,4 +1049,4 @@ async function until(condition, message = 'the real VS Code webview did not load
   assert.fail(message);
 }
 
-module.exports = { verifyLauncherSmoke, verifyChatIntakeWorkbench, verifyPackageSmoke, verifyWorkbench, verifyPlanningReopen, until, importedFixtureId };
+module.exports = { verifyLauncherSmoke, verifyChatIntakeWorkbench, verifyPackageSmoke, verifyWorkerInputWorkbench, verifyWorkbench, verifyPlanningReopen, until, importedFixtureId };
