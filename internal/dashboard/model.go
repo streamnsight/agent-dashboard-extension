@@ -28,15 +28,16 @@ func (s Settings) codexWorkspaceCreditsAllowed() bool {
 }
 
 type Project struct {
-	ID                    string `json:"id"`
-	Name                  string `json:"name"`
-	Path                  string `json:"path"`
-	DefaultAgent          string `json:"defaultAgent"`
-	IntegrationBranch     string `json:"integrationBranch,omitempty"`
-	Revision              string `json:"revision,omitempty"`
-	PlanningAgent         string `json:"planningAgent,omitempty"`
-	PlanningSession       string `json:"planningSession,omitempty"`
-	CodexApprovalReviewer string `json:"codexApprovalReviewer"`
+	ID                    string               `json:"id"`
+	Name                  string               `json:"name"`
+	Path                  string               `json:"path"`
+	DefaultAgent          string               `json:"defaultAgent"`
+	IntegrationBranch     string               `json:"integrationBranch,omitempty"`
+	Revision              string               `json:"revision,omitempty"`
+	PlanningAgent         string               `json:"planningAgent,omitempty"`
+	PlanningSession       string               `json:"planningSession,omitempty"`
+	CodexApprovalReviewer string               `json:"codexApprovalReviewer"`
+	Coordination          *projectCoordination `json:"coordination,omitempty"`
 }
 
 type Task struct {
@@ -84,6 +85,7 @@ type Run struct {
 	Deliverable    string               `json:"deliverable,omitempty"`
 	Handoff        string               `json:"handoff,omitempty"`
 	Prerequisites  []PrerequisiteResult `json:"prerequisites,omitempty"`
+	Assignment     string               `json:"assignment,omitempty"`
 	AcceptedAt     int64                `json:"acceptedAt,omitempty"`
 	TokensUsed     int64                `json:"tokensUsed,omitempty"`
 

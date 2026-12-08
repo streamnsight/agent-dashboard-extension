@@ -102,7 +102,7 @@ func repairHold(state State, task *Task, run *Run) string {
 	session := state.Sessions[sessionKey(run.Agent, run.SessionID)]
 	budgetHold := state.tokenBudgetHold(run.Agent)
 	health := state.Providers[run.Agent]
-	running, _ := activeCounts(state)
+	_, _, occupied := activeCounts(state)
 	switch {
 	case !state.Settings.DispatchEnabled:
 		return "Dispatch is paused"
@@ -112,8 +112,8 @@ func repairHold(state State, task *Task, run *Run) string {
 		return firstNonempty(health.Reason, "Checking "+agentLabel(run.Agent)+" availability")
 	case session == nil || session.Status == SessionActive || session.Status == SessionWaiting:
 		return "Waiting for the original session to be available"
-	case running >= state.Settings.MaxConcurrent && run.Phase != phaseRepairStarting,
-		running > state.Settings.MaxConcurrent:
+	case occupied >= state.Settings.MaxConcurrent && run.Phase != phaseRepairStarting,
+		occupied > state.Settings.MaxConcurrent:
 		return "Waiting for an agent slot"
 	case task.RetryAt > nowMillis():
 		return run.currentRepair().Reason

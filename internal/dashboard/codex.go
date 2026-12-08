@@ -455,7 +455,7 @@ func (c *Codex) Start(ctx context.Context, launch Launch, bind func(Session) err
 	if launch.Prompt == "" {
 		return nil
 	}
-	if err := c.startTurn(ctx, client, session, Reply{Text: launch.Prompt}, approvals); err != nil {
+	if _, err := c.startTurn(ctx, client, session, Reply{Text: launch.Prompt}, approvals); err != nil {
 		if quotaMessage(err.Error()) {
 			return &HoldError{Kind: "quota", Reason: "Codex subscription usage limit reached"}
 		}
@@ -465,9 +465,9 @@ func (c *Codex) Start(ctx context.Context, launch Launch, bind func(Session) err
 	return bind(session)
 }
 
-func (c *Codex) startTurn(ctx context.Context, client *rpcSocket, session Session, reply Reply, approvals codexApprovals) error {
+func (c *Codex) startTurn(ctx context.Context, client *rpcSocket, session Session, reply Reply, approvals codexApprovals) (string, error) {
 	if err := c.checkTurn(ctx, session.CWD); err != nil {
-		return err
+		return "", err
 	}
 	params := map[string]any{"threadId": session.ID, "cwd": session.CWD, "input": []map[string]any{
 		{"type": "text", "text": reply.Text, "textElements": []any{}},
@@ -475,10 +475,12 @@ func (c *Codex) startTurn(ctx context.Context, client *rpcSocket, session Sessio
 	approvals.apply(params)
 	if reply.beforeTurn != nil {
 		if err := reply.beforeTurn(); err != nil {
-			return err
+			return "", err
 		}
 	}
-	return client.call(ctx, "turn/start", params, nil)
+	var result struct{ Turn codexTurn }
+	err := client.call(ctx, "turn/start", params, &result)
+	return result.Turn.ID, err
 }
 
 func (c *Codex) checkTurn(ctx context.Context, directory string) error {
@@ -625,16 +627,23 @@ func (c *Codex) Reply(ctx context.Context, session Session, reply Reply) error {
 		return err
 	}
 	approvals := c.projectApprovals(ctx, client, reply.project)
+	if err := c.resumeThread(ctx, client, session, approvals); err != nil {
+		return err
+	}
+	_, err = c.startTurn(ctx, client, session, reply, approvals)
+	var rejected *rpcError
+	if reply.beforeTurn != nil && errors.As(err, &rejected) && quotaMessage(err.Error()) {
+		return &HoldError{Kind: "quota", Reason: "Codex subscription usage limit reached"}
+	}
+	return err
+}
+
+func (c *Codex) resumeThread(ctx context.Context, client *rpcSocket, session Session, approvals codexApprovals) error {
 	params := map[string]any{"threadId": session.ID, "modelProvider": "openai", "cwd": session.CWD, "sandbox": "workspace-write"}
 	approvals.apply(params)
 	if err := client.call(ctx, "thread/resume", params, nil); err != nil {
 		return err
 	}
 	c.recordSubscription(client, session.ID)
-	err = c.startTurn(ctx, client, session, reply, approvals)
-	var rejected *rpcError
-	if reply.beforeTurn != nil && errors.As(err, &rejected) && quotaMessage(err.Error()) {
-		return &HoldError{Kind: "quota", Reason: "Codex subscription usage limit reached"}
-	}
-	return err
+	return nil
 }

@@ -234,29 +234,35 @@ func (s *Store) QueueTask(ctx context.Context, projectID, taskID, expected strin
 		if draft.Revision != expected {
 			return errors.New("the saved plan changed before intake; run queue-task again")
 		}
-		spec, err := draft.taskForQueue(taskID)
-		if err != nil {
-			return err
-		}
-		key := projectTaskKey(projectID, taskID)
-		task := state.Tasks[key]
-		if task == nil {
-			task = &Task{Key: key, ProjectID: projectID, Source: "plan", Status: TODO, Created: nowMillis()}
-		}
-		if !task.Published {
-			if task.Status == Done && !task.Spec.equal(spec) {
-				resetTask(task)
-			}
-			task.Spec, task.Revision = spec, draft.Revision
-			if queueWouldCreateCycle(state, task) {
-				return fmt.Errorf("queuing %s would create a dependency cycle with existing cards; publish the updated plan to change their prerequisites", taskID)
-			}
-			task.Published = true
-		}
-		state.Tasks[key], queued = task, *task
-		return nil
+		queued, err = queueSavedTask(state, projectID, taskID, draft, false)
+		return err
 	})
 	return queued, err
+}
+
+func queueSavedTask(state *State, projectID, taskID string, draft Draft, updateUnclaimed bool) (Task, error) {
+	spec, err := draft.taskForQueue(taskID)
+	if err != nil {
+		return Task{}, err
+	}
+	key := projectTaskKey(projectID, taskID)
+	task := state.Tasks[key]
+	if task == nil {
+		task = &Task{Key: key, ProjectID: projectID, Source: "plan", Status: TODO, Created: nowMillis()}
+	}
+	if task.Published && (!updateUnclaimed || task.Status != TODO || task.RunID != "" || task.Spec.equal(spec)) {
+		return *task, nil
+	}
+	if task.Status == Done && !task.Spec.equal(spec) {
+		resetTask(task)
+	}
+	task.Spec, task.Revision = spec, draft.Revision
+	if queueWouldCreateCycle(state, task) {
+		return Task{}, fmt.Errorf("queuing %s would create a dependency cycle with existing cards; publish the updated plan to change their prerequisites", taskID)
+	}
+	task.Published = true
+	state.Tasks[key] = task
+	return *task, nil
 }
 
 func queueWouldCreateCycle(state *State, task *Task) bool {

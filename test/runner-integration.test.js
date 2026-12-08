@@ -85,6 +85,12 @@ test('independent extension hosts share a private runner and keep history across
   await fs.writeFile(path.join(projectDir, 'PLAN.md'), plan);
   const draft = await runner.call('preview', { projectId: project.id });
   await runner.call('publish', { projectId: project.id, revision: draft.revision });
+  const { stdout } = await run(path.join(source, 'dist', executableName), ['chat-intake', '--data-dir', dataDir, 'status'], {
+    cwd: projectDir, env: { ...fixtureEnv, CODEX_THREAD_ID: 'e0cb2521-9ed1-40f5-9f93-f6ad824a6e35' }
+  });
+  const status = JSON.parse(stdout);
+  assert.equal(status.project.id, project.id);
+  assert.equal(status.cards[0].spec.id, 'TEST-01');
   const args = await eventually(async () => JSON.parse(await fs.readFile(codexArgs, 'utf8')).slice(0, 3));
   assert.deepEqual(args, ['app-server', '--listen', `unix://${first.codexSocket}`]);
   const board = await eventually(async () => {

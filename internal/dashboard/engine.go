@@ -34,6 +34,7 @@ type Engine struct {
 	running    sync.WaitGroup
 	planningMu sync.Mutex
 	approvalMu sync.Mutex
+	executable string
 }
 
 func NewEngine(store *Store, paths ProviderConfig) *Engine {
@@ -57,6 +58,7 @@ func (e *Engine) Loop(ctx context.Context) {
 	ticker := time.NewTicker(4 * time.Second)
 	defer ticker.Stop()
 	e.restoreApprovalRepairs(ctx)
+	e.restoreCoordination(ctx)
 	e.reconcile(ctx)
 	e.dispatch(ctx)
 	for {
@@ -113,6 +115,7 @@ func (e *Engine) reconcile(ctx context.Context) {
 	}
 	e.confirmApprovalRepairs(ctx)
 	e.acceptIntegratedReviews(ctx)
+	e.confirmCoordination(ctx)
 }
 
 func (e *Engine) dispatch(ctx context.Context) {
@@ -128,13 +131,14 @@ func (e *Engine) dispatch(ctx context.Context) {
 		return
 	}
 	var claims []Run
+	var coordinators []coordinationDispatch
 	err = e.store.Change(ctx, func(state *State) error {
 		if !state.Settings.DispatchEnabled {
 			return nil
 		}
 		var ready []*Task
 		for _, task := range state.Tasks {
-			if queuedApprovalRepair(*state, task) || taskReady(*state, task) {
+			if queuedApprovalRepair(*state, task) || (taskReady(*state, task) && !needsAssignment(*state, task)) {
 				ready = append(ready, task)
 			}
 		}
@@ -154,24 +158,16 @@ func (e *Engine) dispatch(ctx context.Context) {
 				claims = append(claims, *run)
 				continue
 			}
-			agent := chosenAgent(state.Projects[task.ProjectID], task)
-			results := prerequisiteResults(*state, task)
-			if run == nil || run.Phase != phaseSetup || run.Agent != agent || !run.Spec.equal(task.Spec) ||
-				!slices.Equal(run.Prerequisites, results) {
-				id, err := newID()
-				if err != nil {
-					return err
-				}
-				branch := "dashboard/" + branchPart(task.Spec.ID) + "-" + id[:12]
-				run = &Run{ID: id, TaskKey: task.Key, Spec: task.Spec, Revision: task.Revision, Agent: agent, Prerequisites: results,
-					Worktree: filepath.Join(e.store.dataDir, "worktrees", id[:18]), Branch: branch, Token: id, Created: nowMillis()}
-				state.Runs[run.ID] = run
+			run, err = e.prepareClaim(state, task)
+			if err != nil {
+				return err
 			}
 			run.Phase, run.Updated = phasePreparing, nowMillis()
 			task.RunID, task.Reason = run.ID, "Preparing the task worktree"
 			claims = append(claims, *run)
 		}
-		return nil
+		coordinators, err = e.reserveCoordination(state)
+		return err
 	})
 	if err != nil {
 		slog.Warn("claim queued tasks", "error", err)
@@ -189,6 +185,34 @@ func (e *Engine) dispatch(ctx context.Context) {
 			e.Signal()
 		}()
 	}
+	for _, coordination := range coordinators {
+		e.running.Add(1)
+		go func() {
+			defer e.running.Done()
+			e.startCoordination(ctx, coordination)
+		}()
+	}
+}
+
+func reusableClaim(state State, task *Task, run *Run) bool {
+	return run != nil && run.Phase == phaseSetup && run.Agent == chosenAgent(state.Projects[task.ProjectID], task) &&
+		run.Spec.equal(task.Spec) && slices.Equal(run.Prerequisites, prerequisiteResults(state, task))
+}
+
+func (e *Engine) prepareClaim(state *State, task *Task) (*Run, error) {
+	if run := state.Runs[task.RunID]; reusableClaim(*state, task, run) {
+		return run, nil
+	}
+	id, err := newID()
+	if err != nil {
+		return nil, err
+	}
+	run := &Run{ID: id, TaskKey: task.Key, Spec: task.Spec, Revision: task.Revision,
+		Agent: chosenAgent(state.Projects[task.ProjectID], task), Prerequisites: prerequisiteResults(*state, task),
+		Worktree: filepath.Join(e.store.dataDir, "worktrees", id[:18]),
+		Branch:   "dashboard/" + branchPart(task.Spec.ID) + "-" + id[:12], Token: id, Created: nowMillis(), Updated: nowMillis(), Phase: phaseSetup}
+	state.Runs[id] = run
+	return run, nil
 }
 
 var branchCharacters = regexp.MustCompile(`[^a-z0-9_-]+`)
@@ -213,7 +237,7 @@ func taskReady(state State, task *Task) bool {
 	return run == nil || run.Phase == phaseSetup
 }
 
-func activeCounts(state State) (running, waiting int) {
+func activeCounts(state State) (running, waiting, occupied int) {
 	counted := map[string]bool{}
 	for key, session := range state.Sessions {
 		switch session.Status {
@@ -231,12 +255,26 @@ func activeCounts(state State) (running, waiting int) {
 			running++
 		}
 	}
-	return running, waiting
+	occupied = running
+	for _, project := range state.Projects {
+		if turn := project.coordinationTurn(); turn != nil {
+			key := sessionKey(CodexAgent, turn.SessionID)
+			if !counted[key] {
+				// Retain the coordinator's slot while a native request can
+				// resume its turn without a separate dispatch.
+				occupied++
+				if session := state.Sessions[key]; session == nil || session.Status != SessionWaiting {
+					running++
+				}
+			}
+		}
+	}
+	return running, waiting, occupied
 }
 
 func remainingCapacity(state State) int {
-	running, _ := activeCounts(state)
-	return max(0, state.Settings.MaxConcurrent-running)
+	_, _, occupied := activeCounts(state)
+	return max(0, state.Settings.MaxConcurrent-occupied)
 }
 
 func (e *Engine) launch(ctx context.Context, run Run) {
@@ -295,8 +333,8 @@ func (e *Engine) launch(ctx context.Context, run Run) {
 				return &HoldError{Kind: "deferred", Reason: "The task's launch claim has changed"}
 			}
 			if !startAuthorized {
-				running, _ := activeCounts(*state)
-				if !state.Settings.DispatchEnabled || !state.Providers[run.Agent].Ready || running > state.Settings.MaxConcurrent ||
+				_, _, occupied := activeCounts(*state)
+				if !state.Settings.DispatchEnabled || !state.Providers[run.Agent].Ready || occupied > state.Settings.MaxConcurrent ||
 					stored.Phase != phaseStarting || task.Status != TODO || !task.Published ||
 					!run.Spec.equal(task.Spec) || len(prerequisites(*state, task)) != 0 ||
 					!slices.Equal(run.Prerequisites, prerequisiteResults(*state, task)) || state.tokenBudgetHold(run.Agent) != "" {
@@ -468,8 +506,9 @@ func (e *Engine) Board(ctx context.Context, projectID string) (Board, error) {
 	}
 	board := Board{State: state, ProjectID: projectID, Blocked: map[string]string{}, DataDir: e.store.dataDir,
 		WorkspacePath: filepath.Join(e.store.dataDir, workspaceName)}
-	board.Running, board.Waiting = activeCounts(state)
-	board.Available = remainingCapacity(state)
+	var occupied int
+	board.Running, board.Waiting, occupied = activeCounts(state)
+	board.Available = max(0, state.Settings.MaxConcurrent-occupied)
 	for key, task := range state.Tasks {
 		if (projectID != "" && task.ProjectID != projectID) || (!task.Published && task.Source != "imported" && task.Status != InProgress && task.Status != Review) {
 			delete(board.Tasks, key)
@@ -506,6 +545,8 @@ func (e *Engine) Board(ctx context.Context, projectID string) (Board, error) {
 				board.Blocked[key] = "Ready · dispatch paused"
 			case agent != "" && !state.Providers[agent].Ready:
 				board.Blocked[key] = firstNonempty(state.Providers[agent].Reason, "Checking agent sign-in")
+			case needsAssignment(state, task):
+				board.Blocked[key] = assignmentHold(state, task, board.Available)
 			case board.Available == 0:
 				board.Blocked[key] = "Ready · waiting for a slot"
 			default:

@@ -10,12 +10,12 @@ const { downloadAndUnzipVSCode, runTests, resolveCliPathFromVSCodeExecutablePath
 const { Runner } = require('../extension/runner');
 
 async function main() {
-  const { values: { launcher, 'package-smoke': smoke }, positionals } = parseArgs({
-    options: { launcher: { type: 'boolean' }, 'package-smoke': { type: 'boolean' } },
+  const { values: { launcher, 'chat-intake': chatIntake, 'package-smoke': smoke }, positionals } = parseArgs({
+    options: { launcher: { type: 'boolean' }, 'chat-intake': { type: 'boolean' }, 'package-smoke': { type: 'boolean' } },
     allowPositionals: true
   });
-  if (positionals.length > (launcher ? 1 : 2) || (smoke && (launcher || !positionals.length))) {
-    throw new Error('Usage: test/run-vscode.js [--launcher | --package-smoke] [initial.vsix] [update.vsix]');
+  if ([launcher, chatIntake, smoke].filter(Boolean).length > 1 || positionals.length > (launcher || chatIntake ? 1 : 2) || (smoke && !positionals.length)) {
+    throw new Error('Usage: test/run-vscode.js [--launcher | --chat-intake | --package-smoke] [initial.vsix] [update.vsix]');
   }
   const [initialPackage, updatePackage] = positionals.map(filename => path.resolve(filename));
   const windows = process.platform === 'win32';
@@ -61,12 +61,13 @@ async function main() {
       await prepareWorkflow();
     }
     const scopes = smoke ? [['packageSmoke', first]] : launcher ? [['launcher', first]] :
+      chatIntake ? [['chatIntake', master]] :
       [['master', master], ['project', first], ['worktree', worktree], ['masterWithFolder', master]];
     const common = { AGENT_DASHBOARD_DATA_DIR: dataDir, AGENT_DASHBOARD_TEST_FIRST: first, AGENT_DASHBOARD_TEST_SECOND: second,
       AGENT_DASHBOARD_TEST_RUNNER_RACE: root,
       AGENT_DASHBOARD_TEST_CLAUDE_STATE: claudeState, CLAUDE_CONFIG_DIR: claudeConfig,
       CODEX_HOME: path.join(root, 'codex-config') };
-    if (!launcher && !initialPackage) {
+    if (!launcher && !chatIntake && !initialPackage) {
       const peers = await Promise.allSettled([runWindow('peer1', first), runWindow('peer2', second)]);
       for (const peer of peers) if (peer.status === 'rejected') throw peer.reason;
     }
@@ -89,7 +90,8 @@ async function main() {
           'agentDashboard.claudeExecutable': claude,
           'workbench.startupEditor': 'none', 'telemetry.telemetryLevel': 'off', 'window.restoreWindows': 'none', 'window.title': '${rootPath}',
           'files.simpleDialog.enable': true,
-          'git.openRepositoryInParentFolders': 'never'
+          'git.openRepositoryInParentFolders': 'never',
+          ...(chatIntake && { 'extensions.confirmedUriHandlerExtensionIds': ['local-agent-tools.agent-dashboard'] })
         }));
       }
       let updatedVersion = '';
@@ -104,12 +106,13 @@ async function main() {
       const launchArgs = [folder, '--user-data-dir', userData, '--extensions-dir', extensions, '--skip-welcome', '--disable-workspace-trust'];
       const env = { ...common, AGENT_DASHBOARD_TEST_SCOPE: scope, AGENT_DASHBOARD_TEST_WINDOW: folder,
         AGENT_DASHBOARD_TEST_UPDATED_VERSION: updatedVersion };
+      if (scope === 'chatIntake') env.AGENT_DASHBOARD_TEST_PROFILE = userData;
       if (scope === 'packageSmoke') {
         env.AGENT_DASHBOARD_TEST_RUNTIME_PATH = runtimePath;
         env.AGENT_DASHBOARD_TEST_PREVIOUS_VERSION = previousVersion;
         env.AGENT_DASHBOARD_TEST_UPGRADE_STATE = updatePackage ? upgradeState : '';
       }
-      if (['launcher', 'master', 'project', 'masterWithFolder'].includes(scope)) {
+      if (['launcher', 'chatIntake', 'master', 'project', 'masterWithFolder'].includes(scope)) {
         const port = await loopbackPort();
         launchArgs.push('--remote-debugging-address=127.0.0.1', `--remote-debugging-port=${port}`);
         env.AGENT_DASHBOARD_TEST_UI_PORT = String(port);
