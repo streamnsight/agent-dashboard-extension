@@ -3,12 +3,14 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs/promises');
 const path = require('node:path');
-const { execFileSync } = require('node:child_process');
+const { execFile, execFileSync } = require('node:child_process');
+const { promisify } = require('node:util');
 const { chromium } = require('playwright-core');
 const vscode = require('vscode');
 
 const draft = '# Test project\n\n## Tasks\n\n### TEST-01 Sample task\n\nDraft text.\n\n#### Acceptance criteria\n\n- The test passes.\n';
 const importedFixtureId = '2b31aad7-18c5-41aa-a7f8-6b64c8a61c24';
+const originatingCodexChat = 'ae6fd129-c8ca-418b-b1cd-32e0c9008792';
 
 async function verifyLauncherSmoke(plan) {
   const browser = await connectWorkbench();
@@ -43,6 +45,27 @@ async function verifyBoardLaunchers(page, document) {
   assert.equal(await sidebar.getByRole('button', { name: 'Open Board', exact: true }).count(), 0);
   const statusBar = page.locator('[id="workbench.parts.statusbar"]');
   assert.equal(await statusBar.getByText('Agent Dashboard', { exact: true }).count(), 0);
+}
+
+async function verifyChatIntakeWorkbench(runner, first, second) {
+  const browser = await connectWorkbench();
+  try {
+    await fs.writeFile(path.join(first, 'PLAN.md'), draft);
+    const project = await runner.call('register', { path: first, agent: 'codex' });
+    await vscode.commands.executeCommand('agentDashboard.openGlobalBoard');
+    const { page, frame } = await findBoard(browser);
+    await publishPlan(frame, project.name);
+    await verifyCodexChatIntake(runner, page, frame, project);
+    console.log('Packaged Codex chat intake and skill lifecycle passed');
+
+    const { adoptionUrl } = chatIntake(runner, second, 'status');
+    assert.ok(adoptionUrl?.startsWith('vscode://local-agent-tools.agent-dashboard/adopt?'));
+    await verifyAdoptionLink(browser, adoptionUrl, 'Tool planning chat');
+    await assert.rejects(fs.access(path.join(second, 'PLAN.md')), { code: 'ENOENT' });
+    console.log('Packaged chat adoption link passed');
+  } finally {
+    await browser.close();
+  }
 }
 
 async function verifyWorkbench(runner, first, second, currentVersion) {
@@ -492,6 +515,27 @@ async function verifyAdoptionImport(runner, browser, folder) {
   return project;
 }
 
+async function verifyAdoptionLink(browser, adoptionUrl, chat) {
+  await promisify(execFile)(path.join(vscode.env.appRoot, 'bin', 'code'), [
+    '--user-data-dir', process.env.AGENT_DASHBOARD_TEST_PROFILE, '--open-url', adoptionUrl
+  ], { timeout: 20000 });
+
+  // VS Code can send the external URI to the project window that last had native focus.
+  let picker;
+  await until(async () => {
+    for (const page of browser.contexts().flatMap(context => context.pages())) {
+      const current = page.locator('.quick-input-widget');
+      if (await current.getByText(chat, { exact: true }).isVisible()) {
+        picker = current;
+        return true;
+      }
+    }
+    return false;
+  }, 'the chat adoption link did not offer the matching planning chat');
+  await picker.locator('input:visible').press('Escape');
+  await picker.waitFor({ state: 'hidden' });
+}
+
 async function adoptFolder(browser, folder, chat) {
   await vscode.commands.executeCommand('agentDashboard.openGlobalBoard');
   const { page, frame } = await findBoard(browser);
@@ -670,6 +714,72 @@ async function verifyTaskIntake(frame, project, plan) {
   await card.waitFor({ state: 'detached' });
 }
 
+function chatIntake(runner, directory, mode, task) {
+  const executable = path.join(runner.dataDir, 'bin', 'agent-dashboard-runner');
+  return JSON.parse(execFileSync(executable, ['chat-intake', mode], {
+    cwd: directory, env: { ...process.env, CODEX_THREAD_ID: originatingCodexChat },
+    input: task && JSON.stringify(task), encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe']
+  }));
+}
+
+async function verifyCodexChatIntake(runner, page, frame, project) {
+  const plan = path.join(project.path, 'PLAN.md');
+  const original = await fs.readFile(plan, 'utf8');
+  const profile = process.env.CODEX_HOME;
+  const otherSkill = path.join(profile, 'skills', 'unrelated');
+  const manifest = path.join(profile, 'skills', 'agent-dashboard-intake', 'SKILL.md');
+  await fs.mkdir(otherSkill, { recursive: true });
+  const preserved = new Map([
+    [path.join(profile, 'config.toml'), 'model = "fixture"\n'],
+    [path.join(profile, 'hooks.json'), '{"hooks":{}}\n'],
+    [path.join(otherSkill, 'SKILL.md'), 'Other user skill.\n'],
+    [path.join(project.path, 'AGENTS.md'), 'Keep these project instructions.\n']
+  ]);
+  for (const [filename, content] of preserved) await fs.writeFile(filename, content);
+  await fs.access(path.join(project.path, 'docs'));
+  await assert.rejects(fs.access(path.join(project.path, 'scripts')), { code: 'ENOENT' });
+  const setup = async label => {
+    const command = vscode.commands.executeCommand('agentDashboard.chatIntakeSetup');
+    await page.locator('.quick-input-widget').getByText(label, { exact: true }).click();
+    await command;
+  };
+  const request = {
+    request: 'Investigate why the report takes so long.', title: 'Investigate slow reports',
+    description: 'Measure the slow report queries.', acceptance: ['Record query timings and the slowest query.']
+  };
+  try {
+    await setup('Enable');
+    assert.match(await fs.readFile(manifest, 'utf8'), /name: agent-dashboard-intake/);
+    await setup('Verify');
+    await page.getByText(/Codex Chat Intake is ready/).first().waitFor();
+
+    const directory = path.join(project.path, 'docs');
+    const before = chatIntake(runner, directory, 'status');
+    assert.equal(before.project.id, project.id);
+    assert.equal(before.cards.length, 1);
+    const { card } = chatIntake(runner, directory, 'capture', request);
+    assert.match(card.spec.id, /^CHAT-/);
+    assert.equal(card.spec.originSession, originatingCodexChat);
+    assert.equal(card.status, 'todo');
+    assert.equal(chatIntake(runner, directory, 'capture', request).card.key, card.key);
+    const item = lane(frame, project.name).locator('.column.todo article.card').filter({ hasText: card.spec.id });
+    await item.getByRole('button', { name: request.title, exact: true }).waitFor();
+    await item.getByRole('button', { name: 'Details', exact: true }).click();
+    const details = frame.getByRole('dialog', { name: request.title, exact: true });
+    assert.equal(await details.getByRole('button', { name: 'Open Originating Codex Chat' }).getAttribute('title'), originatingCodexChat);
+    await details.getByRole('button', { name: 'Close details' }).click();
+
+    await setup('Disable');
+    await assert.rejects(fs.access(manifest), { code: 'ENOENT' });
+    assert.throws(() => chatIntake(runner, directory, 'capture', request), /enable Codex Chat Intake/);
+    assert.equal(chatIntake(runner, directory, 'status').cards.length, 2);
+    for (const [filename, content] of preserved) assert.equal(await fs.readFile(filename, 'utf8'), content);
+  } finally {
+    await fs.writeFile(plan, original);
+  }
+  await publishPlan(frame, project.name);
+}
+
 async function checkPlan(frame, project) {
   await lane(frame, project).getByRole('button', { name: 'Check Plan', exact: true }).click();
   const dialog = frame.getByRole('dialog', { name: 'Plan Preview' });
@@ -715,4 +825,4 @@ async function until(condition, message = 'the real VS Code webview did not load
   assert.fail(message);
 }
 
-module.exports = { verifyLauncherSmoke, verifyWorkbench, verifyPlanningReopen, until, importedFixtureId };
+module.exports = { verifyLauncherSmoke, verifyChatIntakeWorkbench, verifyWorkbench, verifyPlanningReopen, until, importedFixtureId };

@@ -9,12 +9,12 @@ const { runTests, resolveCliPathFromVSCodeExecutablePath } = require('@vscode/te
 const { Runner } = require('../extension/runner');
 
 async function main() {
-  const { values: { launcher }, positionals } = parseArgs({
-    options: { launcher: { type: 'boolean' } },
+  const { values: { launcher, 'chat-intake': chatIntake }, positionals } = parseArgs({
+    options: { launcher: { type: 'boolean' }, 'chat-intake': { type: 'boolean' } },
     allowPositionals: true
   });
-  if (positionals.length > (launcher ? 1 : 2)) {
-    throw new Error('Usage: test/run-vscode.js [--launcher] [initial.vsix] [update.vsix for full workflow]');
+  if ((launcher && chatIntake) || positionals.length > (launcher || chatIntake ? 1 : 2)) {
+    throw new Error('Usage: test/run-vscode.js [--launcher | --chat-intake] [initial.vsix] [update.vsix for full workflow]');
   }
   const [initialPackage, updatePackage] = positionals.map(filename => path.resolve(filename));
   const root = await fs.mkdtemp('/tmp/agent-dashboard-vscode-');
@@ -52,7 +52,8 @@ async function main() {
     } else {
       await prepareWorkflow();
     }
-    const windows = launcher ? [['launcher', first]] :
+    const smoke = launcher ? [['launcher', first]] : [['chatIntake', master]];
+    const windows = launcher || chatIntake ? smoke :
       [['master', master], ['project', first], ['worktree', worktree], ['masterWithFolder', master]];
     const common = { AGENT_DASHBOARD_DATA_DIR: dataDir, AGENT_DASHBOARD_TEST_FIRST: first, AGENT_DASHBOARD_TEST_SECOND: second,
       AGENT_DASHBOARD_TEST_CLAUDE_STATE: claudeState, CLAUDE_CONFIG_DIR: path.join(root, 'claude-config'),
@@ -66,7 +67,8 @@ async function main() {
         'agentDashboard.claudeExecutable': claude,
         'workbench.startupEditor': 'none', 'telemetry.telemetryLevel': 'off', 'window.restoreWindows': 'none', 'window.title': '${rootPath}',
         'files.simpleDialog.enable': true,
-        'git.openRepositoryInParentFolders': 'never'
+        'git.openRepositoryInParentFolders': 'never',
+        ...(chatIntake && { 'extensions.confirmedUriHandlerExtensionIds': ['local-agent-tools.agent-dashboard'] })
       }));
       let updatedVersion = '';
       if (scope === 'masterWithFolder') {
@@ -79,7 +81,7 @@ async function main() {
       }
       const launchArgs = [folder, '--user-data-dir', userData, '--extensions-dir', extensions, '--skip-welcome', '--disable-workspace-trust'];
       const env = { ...common, AGENT_DASHBOARD_TEST_SCOPE: scope, AGENT_DASHBOARD_TEST_WINDOW: folder,
-        AGENT_DASHBOARD_TEST_UPDATED_VERSION: updatedVersion };
+        AGENT_DASHBOARD_TEST_UPDATED_VERSION: updatedVersion, AGENT_DASHBOARD_TEST_PROFILE: userData };
       if (scope !== 'worktree') {
         const port = await loopbackPort();
         launchArgs.push('--remote-debugging-address=127.0.0.1', `--remote-debugging-port=${port}`);

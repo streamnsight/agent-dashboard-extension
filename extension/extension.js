@@ -6,6 +6,7 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const { Runner } = require('./runner');
 const { Sessions } = require('./sessions');
+const { CodexChatIntake } = require('./chat-intake');
 
 const panelType = 'agentDashboard.board';
 const planningGuideScheme = 'agent-dashboard-planning';
@@ -26,12 +27,16 @@ function activate(context) {
     publishPlan: () => controller.checkPlan(),
     globalPlan: () => controller.openFile(path.join(controller.runner.dataDir, 'GLOBAL_PLAN.md')),
     discoverySetup: () => controller.discoverySetup(),
+    chatIntakeSetup: () => controller.configureChatIntake(),
     codexSidebar: () => controller.configureCodexSidebar(),
     planningInstructions: () => controller.showPlanningInstructions()
   };
   for (const [name, action] of Object.entries(commands)) {
     context.subscriptions.push(vscode.commands.registerCommand(`agentDashboard.${name}`, () => controller.guard(action)));
   }
+  context.subscriptions.push(vscode.window.registerUriHandler({
+    handleUri: uri => controller.guard(() => controller.adoptFromChat(uri))
+  }));
   const launcher = vscode.window.createTreeView('agentDashboard.launcher', {
     treeDataProvider: { getChildren: () => [], getTreeItem: item => item }
   });
@@ -80,6 +85,7 @@ class Dashboard {
       const config = vscode.workspace.getConfiguration('agentDashboard');
       return { codex: config.get('codexExecutable'), claude: config.get('claudeExecutable') };
     });
+    this.chatIntake = new CodexChatIntake(context.extensionPath, this.runner.dataDir);
   }
 
   async guard(work) {
@@ -237,15 +243,26 @@ class Dashboard {
     return this.showEnrolledProject({ project, agent: agent.id }, runtime);
   }
 
-  async adoptProject() {
+  async adoptFromChat(uri) {
+    if (uri.path !== '/adopt') return;
+    const query = new URLSearchParams(uri.query);
+    const encoded = query.get('folder');
+    const preferredSession = query.get('session');
+    const folder = encoded && /^[\w-]+$/.test(encoded) ? Buffer.from(encoded, 'base64url').toString('utf8') : '';
+    if (!path.isAbsolute(folder) || folder.includes('\0')) throw new Error('The chat did not provide a valid project folder.');
+    return this.adoptProject({ folder, preferredSession });
+  }
+
+  async adoptProject({ folder, preferredSession } = {}) {
     const runtime = await this.requireRunner();
     if (!runtime) return;
-    const folder = await this.chooseFolder('Select Project Folder');
+    const fromChat = Boolean(folder);
+    folder ||= await this.chooseFolder('Select Project Folder');
     if (!folder) return;
     const directory = await fs.realpath(folder);
     const registered = await this.runner.call('resolveProject', { path: directory });
     const selection = await this.choosePlanning(registered?.path === directory ? registered : { path: directory }, {
-      confirm: true, title: `Confirm a planning chat for ${path.basename(directory)}`
+      confirm: true, title: `Confirm a planning chat for ${fromChat ? directory : path.basename(directory)}`, preferredSession
     });
     if (!selection) return;
     const project = await this.runner.call('register', { path: directory, agent: selection.agent });
@@ -355,7 +372,7 @@ class Dashboard {
     if (selection) await this.openPlanning(project, runtime, selection);
   }
 
-  async choosePlanning(project, { confirm, title = `Pin a planning chat for ${project.name}`, agent } = {}) {
+  async choosePlanning(project, { confirm, title = `Pin a planning chat for ${project.name}`, agent, preferredSession } = {}) {
     if (!confirm && project.planningSession) return {};
     const sessions = await this.runner.call('planningChoices', { projectId: project.id, path: project.path }) || [];
     if (!confirm && !sessions.length) return { agent };
@@ -365,6 +382,12 @@ class Dashboard {
       detail: `${session.cwd} · ${session.id}`,
       selection: { agent: session.agent, sessionId: session.id }
     }));
+    const originating = items.findIndex(item => item.selection.agent === 'codex' && item.selection.sessionId === preferredSession);
+    if (originating >= 0) {
+      const [item] = items.splice(originating, 1);
+      item.description = 'Originating Codex chat';
+      items.unshift(item);
+    }
     if (project.planningSession) {
       const pinned = sessions.find(isPinned);
       items.unshift({ label: 'Use the pinned planning chat', description: pinned?.title,
@@ -529,6 +552,29 @@ class Dashboard {
     void vscode.window.showInformationMessage('Merge these hooks into your Codex hooks.json to observe sessions from other Codex clients.');
   }
 
+  async configureChatIntake() {
+    const status = await this.chatIntake.status();
+    const action = await vscode.window.showQuickPick(['Enable', 'Verify', 'Disable'], {
+      title: 'Codex Chat Intake', placeHolder: `User skill is ${status}`
+    });
+    if (action === 'Disable') {
+      await this.chatIntake.disable();
+      void vscode.window.showInformationMessage('Codex Chat Intake is disabled.');
+    }
+    if (action === 'Enable' || action === 'Verify') {
+      if (action === 'Verify' && status !== 'enabled') throw new Error(`The Codex Chat Intake skill is ${status}.`);
+      if (!(await this.requireRunner())) return;
+      try {
+        await this.runner.call('chatIntake', { path: this.runner.dataDir });
+      } catch (error) {
+        if (error.message !== 'unknown Agent Dashboard action') throw error;
+        throw new Error('Use Stop Runner and Start Runner to load the version with Codex Chat Intake.');
+      }
+      if (action === 'Enable') await this.chatIntake.enable();
+      void vscode.window.showInformationMessage('Codex Chat Intake is ready. Use $agent-dashboard-intake in your Codex chat.');
+    }
+  }
+
   async configureCodexSidebar() {
     const codex = vscode.extensions.getExtension('openai.chatgpt');
     if (!codex) throw new Error('Install the official Codex VS Code extension to connect its sidebar.');
@@ -608,6 +654,16 @@ class Dashboard {
       terminal, card: true, projectPath, boardColumn: connection.panel.viewColumn,
       watchCodex: () => this.runner.call('watchCodex', { taskKey: task.key })
     });
+  }
+
+  async openOriginatingChat(connection, task) {
+    const id = task.spec.originSession;
+    if (!id) return;
+    const projectPath = connection.state.projects[task.projectId]?.path;
+    const session = connection.state.sessions[`codex:${id}`] || { id, agent: 'codex', cwd: projectPath, status: 'unknown' };
+    const runtime = await this.runner.health();
+    if (runtime && await this.sessions.open(session, runtime, { planning: true, projectPath }).catch(() => false)) return;
+    void vscode.window.showInformationMessage(`Open originating Codex chat ${id} in its original client${session.cwd ? ` in ${session.cwd}` : ''}.`);
   }
 
   async showChanges(connection, task) {
@@ -704,6 +760,7 @@ class Dashboard {
         break;
       case 'details': if (task) await this.showDetails(connection, task.key); break;
       case 'session': if (task) await this.openSession(connection, task, msg.terminal === true); break;
+      case 'originatingChat': if (task) await this.openOriginatingChat(connection, task); break;
       case 'worktree': if (task && connection.state.runs[task.runId]?.worktree) await this.openFolder(connection.state.runs[task.runId].worktree); break;
       case 'changes': if (task) await this.showChanges(connection, task); break;
       case 'reply': if (task) await this.runner.call('reply', { taskKey: task.key, reply: msg.reply }); break;

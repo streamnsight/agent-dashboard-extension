@@ -163,7 +163,9 @@ func recordObservation(state *State, session Session, projectID string) error {
 	var associated, linked, standalone *Task
 	var linkedRun *Run
 	completedPlan := false
+	chatIntake := false
 	for _, task := range state.Tasks {
+		chatIntake = chatIntake || (session.Agent == CodexAgent && task.Spec.OriginSession == session.ID)
 		run := state.Runs[task.RunID]
 		if run == nil || run.Agent != session.Agent {
 			continue
@@ -206,7 +208,7 @@ func recordObservation(state *State, session Session, projectID string) error {
 	if standalone != nil {
 		return observeRun(state, standalone, state.Runs[standalone.RunID], session, projectID, false)
 	}
-	if completedPlan && !live {
+	if chatIntake || (completedPlan && !live) {
 		state.Sessions[key] = &session
 		return nil
 	}

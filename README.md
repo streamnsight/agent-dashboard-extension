@@ -23,6 +23,14 @@ For a project already in progress, use **Adopt Existing Project** on the Global 
 
 An item that needs a decision can carry `- Hold: reason` above its acceptance criteria. The preview and the published card show the reason. Resolve the issue, complete the task definition, and publish it with the hold removed to make it eligible for dispatch.
 
+### Capture work from Codex chat
+
+Run **Agent Dashboard: Set Up Codex Chat Intake** in VS Code and choose **Enable**, then **Verify**. The command installs the user skill under `~/.agents/skills` or the configured `CODEX_HOME` skill directory. It leaves your Codex settings, hooks, and project instructions in place. Return to an existing Codex chat in an enrolled project. If Codex has yet to discover the skill, restart the client and reopen the same chat. [Codex skill discovery](https://learn.chatgpt.com/docs/build-skills#where-codex-loads-local-skills)
+
+Ask for a feature, report a bug, or request an investigation. Codex can select `$agent-dashboard-intake` automatically, and you can invoke it by name in the same chat. The runner saves one task in the registered `PLAN.md` and returns its card ID. Open **Details → Open Originating Codex Chat** to find the request's original conversation. Follow up with the card ID to refine an unclaimed task, including clearing a hold. Started work keeps its existing run. A progress question reads card status without queueing work.
+
+Ask Codex to adopt an unenrolled project and follow the adoption link from that chat. Confirm the suggested planning chat and review the draft in **Plan Preview**. The setup command's **Disable** action removes the Dashboard user skill and turns off chat capture. Existing cards remain available on the board.
+
 Enable dispatch in the board's settings after checking the billing settings for the agents your tasks use. **Ready to start** counts published TODOs whose prerequisites and agent checks have cleared. Open slots show capacity across projects. Each blocked card shows its hold reason. The default maximum is five concurrent agents across all projects. Repositories need an initial commit and an integration branch before the runner can create worktrees.
 
 Codex uses your ChatGPT sign-in. Set a positive **Runner token limit** in Runner Settings to let queued Codex tasks use your workspace's billing rules. Eligible Business usage can draw from shared credits after the included allowance. The runner still checks the ChatGPT sign-in and honors reported usage and spend limits. A limit of `0` requires verified included usage. For Claude Code, check the account's Usage credits setting. [ChatGPT Business credits and spend controls](https://help.openai.com/en/articles/20001155-managing-credits-and-spend-controls-in-chatgpt-business)
@@ -72,6 +80,7 @@ Use Go 1.23 or newer, Apple command-line developer tools, and Node.js 22 or newe
 | Runner, plan parsing, scheduling, or agent adapters | `npm run test:runner` | Go tests for plan validation, queue and review state, Git worktrees, and agent protocol fixtures. |
 | Extension utilities | `npm run test:extension` | Node unit tests without VS Code or a runner. |
 | Board launcher | `npm run test:vscode:launcher` | One VS Code window checks opening and refocusing the Global Board from the Activity Bar. |
+| Codex chat intake | `npm run build`, then `npm run test:vscode -- --chat-intake` | An isolated VS Code profile checks intake, card provenance, skill setup, and the adoption link. |
 | Board workflow or extension-to-runner integration | `npm run build`, then `npm run test:vscode` | The full publish, review, and reconnect workflow across master, project, and worktree windows. |
 
 Use `npm run test:runner -- -run 'TestPlanValidation|TestPublishRequiresExactValidRevision'` to run only the plan and publish tests. `npm test` runs the Go and Node suites together.

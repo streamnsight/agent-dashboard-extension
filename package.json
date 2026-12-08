@@ -9,7 +9,7 @@
   "categories": ["Other"],
   "main": "./extension/extension.js",
   "extensionKind": ["ui"],
-  "activationEvents": ["onStartupFinished", "onWebviewPanel:agentDashboard.board"],
+  "activationEvents": ["onStartupFinished", "onWebviewPanel:agentDashboard.board", "onUri"],
   "files": ["extension/**", "media/**", "templates/**", "dist/agent-dashboard-runner", "README.md", "THIRD_PARTY_NOTICES.txt"],
   "scripts": {
     "build": "node scripts/build.js",
@@ -49,6 +49,7 @@
       { "command": "agentDashboard.globalPlan", "title": "Open Global Plan", "category": "Agent Dashboard" },
       { "command": "agentDashboard.codexSidebar", "title": "Connect or Disconnect Codex Sidebar", "category": "Agent Dashboard" },
       { "command": "agentDashboard.discoverySetup", "title": "Set Up Codex Discovery", "category": "Agent Dashboard" },
+      { "command": "agentDashboard.chatIntakeSetup", "title": "Set Up Codex Chat Intake", "category": "Agent Dashboard" },
       { "command": "agentDashboard.planningInstructions", "title": "Open Planning Instructions", "category": "Agent Dashboard" }
     ],
     "configuration": {

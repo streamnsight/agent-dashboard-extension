@@ -5,7 +5,7 @@ const fs = require('node:fs/promises');
 const path = require('node:path');
 const vscode = require('vscode');
 const { Runner } = require('../extension/runner');
-const { verifyLauncherSmoke, verifyWorkbench, verifyPlanningReopen, until, importedFixtureId } = require('./workbench');
+const { verifyLauncherSmoke, verifyChatIntakeWorkbench, verifyWorkbench, verifyPlanningReopen, until, importedFixtureId } = require('./workbench');
 
 async function run() {
   const workspace = vscode.workspace.workspaceFile || vscode.workspace.workspaceFolders?.[0]?.uri;
@@ -27,6 +27,11 @@ async function run() {
   }
   const runner = dashboard?.runner || new Runner(extension.extensionPath, () => ({}));
   const second = process.env.AGENT_DASHBOARD_TEST_SECOND;
+  if (scope === 'chatIntake') {
+    await vscode.commands.executeCommand('agentDashboard.startRunner');
+    await verifyChatIntakeWorkbench(runner, first, second);
+    return;
+  }
   if (scope === 'master') {
     assert.equal(vscode.workspace.workspaceFolders?.length ?? 0, 0);
     const runtime = await vscode.commands.executeCommand('agentDashboard.startRunner');

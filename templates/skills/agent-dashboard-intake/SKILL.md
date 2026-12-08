@@ -1,0 +1,31 @@
+---
+name: agent-dashboard-intake
+description: Capture actionable feature requests, bug reports, and investigations from local Codex project chats in Agent Dashboard. Check project enrollment from the chat, look up cards and follow-ups, or start adoption when requested. Board-assigned workers continue their assigned card.
+---
+
+# Agent Dashboard chat intake
+
+Run the bundled command from the originating chat's working directory. It uses the native `CODEX_THREAD_ID` and resolves the registered project, including chats in a subfolder or linked Git worktree.
+
+```sh
+"${AGENT_DASHBOARD_DATA_DIR:-$HOME/Library/Application Support/Agent Dashboard}/bin/agent-dashboard-runner" chat-intake status
+```
+
+- For a progress question, read the returned cards and hold reasons. General advice and planning discussion can continue in chat. Use Check Plan and Publish Plan for reviewed plan drafts.
+- A result with `managed` means the chat is already running assigned work. Continue that task.
+- A result with `adoptionUrl` means the folder is unenrolled. Continue ordinary project work. If the user requests adoption, share the returned link to confirm the project and chat in VS Code, then use its Plan Preview. The **Agent Dashboard: Adopt Existing Project** command opens the same flow.
+- If the runner is unavailable for an enrolled project, direct the user to **Agent Dashboard: Start Runner** and retry the same submission. Report a card only after receiving it from the runner.
+
+For an actionable request in an enrolled project, write a short title, scope, and observable acceptance criteria. For a bug, capture the observed and expected behavior and any reproduction details already given. For an investigation, scope the checks and the evidence to report. Set `hold` to the specific missing decision or agreed pause when work cannot start. Report the held card and ask for the missing information.
+
+Submit one JSON object to `capture` on stdin. Use the original user request in `request` for a new card and keep that value identical on retry. The runner uses it to identify the request. The task summary and criteria belong in the other fields.
+
+```sh
+"${AGENT_DASHBOARD_DATA_DIR:-$HOME/Library/Application Support/Agent Dashboard}/bin/agent-dashboard-runner" chat-intake capture <<'JSON'
+{"request":"Add CSV export to the report screen.","title":"Export reports as CSV","description":"Add CSV export to the report screen.","acceptance":["The CSV includes the visible columns in their displayed order."],"dependencies":[]}
+JSON
+```
+
+For a follow-up, find the existing card in `status`. Use `card.spec.id` as `taskId` and include `card.revision`. Supply the complete revised title, description, acceptance criteria, dependencies, and hold. Omit `hold` when clarification makes the task ready. Keep the ID and revision on submission retries. Started cards return their current state so work can continue on that card's existing run.
+
+Share the returned card ID, title, status, and any hold or runner message before proceeding. Leave queued execution to the Dashboard runner.

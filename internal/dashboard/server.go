@@ -144,6 +144,8 @@ type apiRequest struct {
 	CodexApprovalReviewer string   `json:"codexApprovalReviewer"`
 	RefreshCost           bool     `json:"refreshCost"`
 	Instructions          string   `json:"instructions"`
+
+	Capture *chatTaskRequest `json:"capture,omitempty"`
 	acceptance
 }
 
@@ -208,6 +210,19 @@ func (api *localAPI) invoke(ctx context.Context, in apiRequest) (any, error) {
 			e.Signal()
 		}
 		return task, err
+	case "chatIntake":
+		if in.Capture == nil {
+			return e.chatStatus(ctx, in.Path, in.SessionID)
+		}
+		installed, err := os.Stat(filepath.Join(e.store.dataDir, "skills", "agent-dashboard-intake", "SKILL.md"))
+		if err != nil || !installed.Mode().IsRegular() {
+			return nil, errors.New("enable Codex Chat Intake in Agent Dashboard before capturing requests")
+		}
+		result, changed, err := e.store.captureChatTask(ctx, in.Path, in.SessionID, *in.Capture)
+		if err == nil && changed {
+			e.Signal()
+		}
+		return result, err
 	case "settings":
 		return nil, e.Settings(ctx, in.Settings)
 	case "resetBudget":

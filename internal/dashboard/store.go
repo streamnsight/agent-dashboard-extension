@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/url"
@@ -152,18 +153,33 @@ func createFile(path string, content []byte) error {
 }
 
 func replaceFile(path string, content []byte) error {
+	return replaceFileRevision(path, content, 0o600, nil)
+}
+
+func replaceFileRevision(path string, content []byte, mode os.FileMode, expected []byte) error {
 	file, err := os.CreateTemp(filepath.Dir(path), ".dashboard-*")
 	if err != nil {
 		return err
 	}
 	defer os.Remove(file.Name())
-	_, err = file.Write(content)
+	if err = file.Chmod(mode); err == nil {
+		_, err = file.Write(content)
+	}
 	closeErr := file.Close()
 	if err == nil {
 		err = closeErr
 	}
 	if err != nil {
 		return err
+	}
+	if expected != nil {
+		current, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		if !bytes.Equal(current, expected) {
+			return errors.New("the saved plan changed during chat intake. Retry the same request")
+		}
 	}
 	return os.Rename(file.Name(), path)
 }

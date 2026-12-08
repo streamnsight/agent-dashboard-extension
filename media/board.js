@@ -499,6 +499,11 @@ function renderDetails(task, run, details) {
   if (run?.worktree) actions.append(
     button(run.imported ? 'View Checkout Changes' : 'View Changes', () => send('changes', { taskKey: task.key })),
     button(run.imported ? 'Open Checkout' : 'Open Worktree', () => send('worktree', { taskKey: task.key })));
+  if (task.spec.originSession) {
+    const origin = button('Open Originating Codex Chat', () => send('originatingChat', { taskKey: task.key }));
+    origin.title = task.spec.originSession;
+    actions.append(origin);
+  }
   if (task.reviewKind === 'trust' || (task.status === 'todo' && run?.phase === 'setup')) actions.append(button('Retry Task', () => send('retry', { taskKey: task.key })));
   if (task.reviewKind === 'repair' && repair?.state === 'queued' && task.published) {
     actions.append(button('Retry Repair', () => send('retry', { taskKey: task.key })));

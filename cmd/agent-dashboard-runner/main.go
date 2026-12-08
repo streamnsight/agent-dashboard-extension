@@ -23,7 +23,7 @@ func main() {
 
 func run(args []string) error {
 	if len(args) == 0 {
-		return errors.New("usage: agent-dashboard-runner serve|hook --data-dir <directory>")
+		return errors.New("usage: agent-dashboard-runner serve|hook|chat-intake [--data-dir <directory>]")
 	}
 	if args[0] == "--version" {
 		fmt.Println(dashboard.Version)
@@ -35,6 +35,16 @@ func run(args []string) error {
 	claude := flags.String("claude", "", "Path to the Claude Code CLI")
 	if err := flags.Parse(args[1:]); err != nil {
 		return err
+	}
+	if args[0] == "chat-intake" && *dataDir == "" {
+		*dataDir = os.Getenv("AGENT_DASHBOARD_DATA_DIR")
+		if *dataDir == "" {
+			home, err := os.UserHomeDir()
+			if err != nil {
+				return err
+			}
+			*dataDir = filepath.Join(home, "Library", "Application Support", "Agent Dashboard")
+		}
 	}
 	if *dataDir == "" || !filepath.IsAbs(*dataDir) {
 		return errors.New("pass an absolute --data-dir path")
@@ -56,6 +66,8 @@ func run(args []string) error {
 		return dashboard.SaveHook(*dataDir, input)
 	case "codex-sidebar":
 		return dashboard.CodexSidebar(*dataDir, *codex, flags.Args())
+	case "chat-intake":
+		return dashboard.RunChatIntake(*dataDir, flags.Args(), os.Stdin, os.Stdout)
 	default:
 		return fmt.Errorf("unknown runner command %q", args[0])
 	}
