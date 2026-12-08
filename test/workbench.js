@@ -23,7 +23,7 @@ async function verifyLauncherSmoke(plan) {
   }
 }
 
-async function verifyPackageSmoke(runner, directory, version, previousVersion) {
+async function verifyPackageSmoke(runner, directory, version, previousVersion, upgradeState) {
   assert.equal(await runner.health(), null, 'there is no runner before opening the board');
   const board = await vscode.commands.executeCommand('agentDashboard.openGlobalBoard');
   assert.ok(board, 'the installed extension opened its webview');
@@ -38,16 +38,41 @@ async function verifyPackageSmoke(runner, directory, version, previousVersion) {
     : await runner.call('register', { path: directory, agent: 'claude' });
   assert.ok(project, 'the board has the test project');
   assert.equal(project.integrationBranch, 'main', 'the runner used Git to register the test project');
+  const key = `${project.id}:TEST-01`;
+  const completedKey = `${project.id}:TEST-02`;
+  const retainedSettings = { maxConcurrent: 7, dispatchEnabled: false, tokenLimit: 12345, allowCodexWorkspaceCredits: false };
+  const evidence = 'Verified the initial project commit.';
+  const commit = upgradeState && execFileSync('git', ['rev-parse', 'HEAD'], { cwd: directory, encoding: 'utf8' }).trim();
   if (previousVersion) {
     assert.notEqual(runtime.version, previousVersion, 'the updated VSIX starts its own runner');
   } else {
-    await fs.writeFile(path.join(directory, 'PLAN.md'), draft);
+    const history = '\n### TEST-02 Earlier task\n\nRecorded before upgrading.\n\n#### Acceptance criteria\n- The initial project commit is on main.\n';
+    await fs.writeFile(path.join(directory, 'PLAN.md'), upgradeState ? draft + history : draft);
     const { revision } = await runner.call('preview', { projectId: project.id });
     await runner.call('publish', { projectId: project.id, revision });
+    if (upgradeState) {
+      await runner.call('recordCompleted', { taskKey: completedKey, revision, commit, deliverable: evidence });
+      await runner.call('settings', { settings: retainedSettings });
+    }
   }
-  const key = `${project.id}:TEST-01`;
   await until(() => board.state?.providers?.claude?.ready && board.state.tasks?.[key]?.status === 'todo',
     'the board did not load the native agent status and published task');
+  if (upgradeState) {
+    const { settings, projects, tasks } = await runner.call('board');
+    const database = path.join(runtime.dataDir, 'dashboard.sqlite');
+    assert.ok((await fs.stat(database)).isFile(), 'the runner has a SQLite database');
+    assert.equal(tasks[completedKey]?.status, 'done');
+    assert.equal(tasks[completedKey].integration, commit);
+    assert.equal(tasks[completedKey].deliverable, evidence);
+    assert.deepEqual(settings, retainedSettings);
+    const state = { database, project: projects[project.id], queued: tasks[key], completed: tasks[completedKey], settings, claude: runtime.claude };
+    if (previousVersion) {
+      assert.deepEqual(state, JSON.parse(await fs.readFile(upgradeState, 'utf8')), 'the upgrade preserved stored board data and settings');
+      console.log(`Installed VSIX upgrade ${previousVersion} to ${version} preserved the database, project path, task history and settings`);
+    } else {
+      await fs.writeFile(upgradeState, JSON.stringify(state));
+    }
+  }
 }
 
 async function verifyBoardLaunchers(page, document) {

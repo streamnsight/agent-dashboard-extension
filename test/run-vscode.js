@@ -25,13 +25,14 @@ async function main() {
   const extensionTestsPath = path.join(__dirname, 'vscode.js');
   const dataDir = path.join(root, 'state');
   const master = path.join(dataDir, 'Dashboard.code-workspace');
-  const first = path.join(root, 'site');
+  const first = path.join(root, smoke ? 'project with spaces' : 'site');
   const second = path.join(root, 'elsewhere', 'tool');
   const worktree = path.join(root, 'site-worktree');
   const extensions = path.join(root, 'extensions');
   const claude = path.join(root, windows ? 'claude-fixture.exe' : 'claude-fixture');
   const claudeConfig = path.join(root, 'claude-config');
   const claudeState = path.join(root, 'claude-state.json');
+  const upgradeState = path.join(root, 'package-upgrade.json');
   const prior = process.env.AGENT_DASHBOARD_DATA_DIR;
   const electronAsNode = process.env.ELECTRON_RUN_AS_NODE;
   delete process.env.ELECTRON_RUN_AS_NODE;
@@ -82,13 +83,15 @@ async function main() {
       console.log(`Testing VS Code ${scope} window`);
       const userData = path.join(root, `profile-${scope}`);
       await fs.mkdir(path.join(userData, 'User'), { recursive: true });
-      await fs.writeFile(path.join(userData, 'User', 'settings.json'), JSON.stringify({
-        'agentDashboard.codexExecutable': path.join(root, 'no-codex'),
-        'agentDashboard.claudeExecutable': claude,
-        'workbench.startupEditor': 'none', 'telemetry.telemetryLevel': 'off', 'window.restoreWindows': 'none', 'window.title': '${rootPath}',
-        'files.simpleDialog.enable': true,
-        'git.openRepositoryInParentFolders': 'never'
-      }));
+      if (!previousVersion) {
+        await fs.writeFile(path.join(userData, 'User', 'settings.json'), JSON.stringify({
+          'agentDashboard.codexExecutable': path.join(root, 'no-codex'),
+          'agentDashboard.claudeExecutable': claude,
+          'workbench.startupEditor': 'none', 'telemetry.telemetryLevel': 'off', 'window.restoreWindows': 'none', 'window.title': '${rootPath}',
+          'files.simpleDialog.enable': true,
+          'git.openRepositoryInParentFolders': 'never'
+        }));
+      }
       let updatedVersion = '';
       if (scope === 'masterWithFolder') {
         await fs.writeFile(master, JSON.stringify({ folders: [{ path: first }] }));
@@ -104,6 +107,7 @@ async function main() {
       if (scope === 'packageSmoke') {
         env.AGENT_DASHBOARD_TEST_RUNTIME_PATH = runtimePath;
         env.AGENT_DASHBOARD_TEST_PREVIOUS_VERSION = previousVersion;
+        env.AGENT_DASHBOARD_TEST_UPGRADE_STATE = updatePackage ? upgradeState : '';
       }
       if (['launcher', 'master', 'project', 'masterWithFolder'].includes(scope)) {
         const port = await loopbackPort();
