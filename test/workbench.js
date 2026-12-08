@@ -22,7 +22,9 @@ async function verifyReviewPolicy(runner, first, second) {
     const runtime = await vscode.commands.executeCommand('agentDashboard.startRunner');
     const site = await runner.call('register', { path: first, agent: 'claude' });
     const tool = await runner.call('register', { path: second, agent: 'claude' });
-    const config = () => vscode.workspace.getConfiguration(undefined, vscode.Uri.file(site.path));
+    const [siteFolder] = vscode.workspace.workspaceFolders;
+    assert.equal(await fs.realpath(siteFolder.uri.fsPath), site.path);
+    const config = () => vscode.workspace.getConfiguration(undefined, siteFolder.uri);
     const policy = async (user, folder, workspace) => {
       const board = await runner.call('board');
       return board.reviewDefault === user && board.projects[site.id].reviewPolicy.folder === folder &&
@@ -83,7 +85,8 @@ async function verifyReviewCompletion(frame, runner, site, tool) {
   const task = (id, title, depends = 'none') => `\n### ${id} ${title}\n\n- Depends on: ${depends}\n\nVerify the fixture.\n\n#### Acceptance criteria\n- The expected contents of verified.txt were checked.\n`;
   await fs.writeFile(path.join(site.path, 'PLAN.md'), '## Tasks\n' + task('AUTO-01', 'Automatic fixture') + task('AUTO-02', 'Verify the prerequisite', 'AUTO-01'));
   await publishPlan(frame, site.name);
-  await runner.call('settings', { settings: { maxConcurrent: 1, dispatchEnabled: true } });
+  // The workflow fixture keeps one outside session active.
+  await runner.call('settings', { settings: { maxConcurrent: 2, dispatchEnabled: true } });
   const card = (project, column, title) => lane(frame, project.name).locator(`.column.${column} article.card`)
     .filter({ has: frame.getByRole('button', { name: title, exact: true }) });
   const autoCard = card(site, 'review', 'Automatic fixture');
@@ -126,8 +129,9 @@ async function verifyReviewCompletion(frame, runner, site, tool) {
   const final = evidence => `## Handoff\nVerified the fixture file.\n\nDashboard verification: ${JSON.stringify(evidence)}`;
   await updateWorker('done', evidence => [['user', 'Integrate the fixture file.'], ['assistant', final({ ...evidence, commit: autoBase })]]);
   await autoCard.getByRole('button', { name: 'Review', exact: true }).click();
-  await review.getByText('Verification repair', { exact: true }).waitFor();
-  await review.getByText(/but the task worktree is at/).waitFor();
+  const repair = review.locator('.approval-repair');
+  await repair.getByText('Verification repair', { exact: true }).waitFor();
+  await repair.getByText(/but the task worktree is at/).waitFor();
   assert.equal(gitHead(site.path), autoBase);
 
   const clipboard = await vscode.env.clipboard.readText();
@@ -157,6 +161,7 @@ async function verifyReviewCompletion(frame, runner, site, tool) {
   assert.equal(next.prerequisites[0].handoff, accepted.handoff);
   assert.equal(next.completion.deliverable, 'Verified the prerequisite file in the successor checkout.');
   assert.equal(next.integration, undefined);
+  await review.getByRole('button', { name: 'Close details' }).click();
   await autoDone.getByRole('button', { name: 'Details', exact: true }).click();
   await review.getByText('Accepted verification', { exact: true }).click();
   await review.getByText(`Verified commit ${accepted.integration}`, { exact: true }).waitFor();
