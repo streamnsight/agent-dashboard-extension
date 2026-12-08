@@ -47,6 +47,8 @@ Claude Code discovery uses its Agent View inventory. The dashboard reads saved C
 
 When discovery hooks observe a chat from the Codex desktop app, clicking its card opens that chat in the app. [Codex desktop thread links](https://learn.chatgpt.com/docs/app/commands#chats)
 
+Completed linked tasks stay Done when their original chats are reused for other work. To follow up in a Codex chat with discovery hooks, begin the new prompt with `Dashboard task <ID>`.
+
 In the project window, a live Claude chat started in VS Code opens in its original sidebar. Live chats started in a terminal stay there, with available details on the card. Saved Claude chats can open beside the board, including chats from sibling Git worktrees with Claude Code for VS Code 2.1.300 or later. [Claude Code session links](https://code.claude.com/docs/en/vs-code#launch-a-vs-code-tab-from-other-tools)
 
 `~/Library/Application Support/Agent Dashboard/` holds `dashboard.sqlite`, `Dashboard.code-workspace`, `GLOBAL_PLAN.md`, runner binaries and logs, and task worktrees. Project draft files live in their selected project folders. Codex and Claude Code use their native credentials and session files.

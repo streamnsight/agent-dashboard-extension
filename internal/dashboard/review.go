@@ -222,6 +222,9 @@ func (e *Engine) replyForRun(ctx context.Context, state State, task *Task, run *
 		if task != nil && task.RunID == run.ID && task.Status != Done &&
 			currentRun != nil && currentRun.Phase == run.Phase && currentRun.Updated == run.Updated {
 			currentRun.Phase, currentRun.Updated = phaseActive, nowMillis()
+			if currentRun.Imported && task.Source == "plan" {
+				currentRun.ExplicitAssociation = true
+			}
 			task.Status, task.ReviewKind, task.Reason = InProgress, "", ""
 			if current := state.Sessions[sessionKey(session.Agent, session.ID)]; current != nil {
 				current.Status = SessionActive
@@ -250,6 +253,7 @@ func (e *Engine) LinkImported(ctx context.Context, sourceKey, targetKey string) 
 			return errors.New("the imported session is unavailable")
 		}
 		run.TaskKey, run.Spec, run.Revision = target.Key, target.Spec, target.Revision
+		run.ExplicitAssociation = true
 		target.RunID, target.Status, target.ReviewKind, target.Reason = run.ID, source.Status, source.ReviewKind, source.Reason
 		delete(state.Tasks, sourceKey)
 		return nil

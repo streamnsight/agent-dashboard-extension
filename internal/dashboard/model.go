@@ -87,6 +87,9 @@ type Run struct {
 	AcceptedAt     int64                `json:"acceptedAt,omitempty"`
 	TokensUsed     int64                `json:"tokensUsed,omitempty"`
 
+	// This run was linked or resumed with an explicit task association.
+	ExplicitAssociation bool `json:"explicitAssociation,omitempty"`
+
 	Usage *RunUsage `json:"usage,omitempty"`
 }
 
@@ -101,7 +104,7 @@ type Session struct {
 	Managed      bool   `json:"managed,omitempty"`
 	Owned        bool   `json:"owned,omitempty"`
 	Updated      int64  `json:"updated"`
-	TaskID       string `json:"taskId,omitempty"`
+	TaskID       string `json:"-"` // An explicit association on this observation.
 	Token        string `json:"token,omitempty"`
 	PID          int    `json:"pid,omitempty"`
 	FromHook     bool   `json:"fromHook,omitempty"`

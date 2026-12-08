@@ -63,7 +63,15 @@ func (e *Engine) applySnapshot(ctx context.Context, snapshot providerSnapshot) e
 				if run == nil || run.Agent != snapshot.agent || run.Phase == phaseDone || seen[sessionKey(run.Agent, run.SessionID)] {
 					continue
 				}
-				if session := state.Sessions[sessionKey(run.Agent, run.SessionID)]; session != nil && session.FromHook && fresh(session.Updated) {
+				session := state.Sessions[sessionKey(run.Agent, run.SessionID)]
+				restored := restoreAcceptedImport(state, task, run)
+				if session != nil && session.FromHook && fresh(session.Updated) {
+					continue
+				}
+				if restored {
+					if session != nil && (session.Status == SessionActive || session.Status == SessionWaiting) {
+						session.Status = SessionUnknown
+					}
 					continue
 				}
 				if nowMillis()-run.Updated < 45000 {
@@ -133,12 +141,18 @@ func recordObservation(state *State, session Session, projectID string) error {
 	if session.ID == "" {
 		return nil
 	}
+	taskID := session.TaskID
+	session.TaskID = ""
 	for _, project := range state.Projects {
 		if project.PlanningAgent == session.Agent && project.PlanningSession == session.ID {
 			state.Sessions[key] = &session
 			return nil
 		}
 	}
+	live := session.Status == SessionActive || session.Status == SessionWaiting
+	var associated, linked, standalone *Task
+	var linkedRun *Run
+	completedPlan := false
 	for _, task := range state.Tasks {
 		run := state.Runs[task.RunID]
 		if run == nil || run.Agent != session.Agent {
@@ -153,29 +167,37 @@ func recordObservation(state *State, session Session, projectID string) error {
 		if !matchedByID && !matchedByCheckout && !matchedClaudeLaunch {
 			continue
 		}
-		if run.Imported && task.Source == "imported" && task.ProjectID == "" && projectID != "" {
-			task.ProjectID = projectID
+		if !run.Imported {
+			return observeRun(state, task, run, session, projectID, false)
 		}
-		if run.Imported && run.Phase == phaseDone && session.Status == SessionActive {
-			// An imported chat can resume outside the board after acceptance.
-			// Keep its accepted run intact even though the card returns to In Progress.
-			id, err := newID()
-			if err != nil {
-				return err
-			}
-			run = &Run{ID: id, TaskKey: task.Key, Spec: task.Spec, Revision: task.Revision, Agent: run.Agent,
-				SessionID: run.SessionID, Worktree: run.Worktree, Imported: true, Created: nowMillis()}
-			resetTask(task)
-			state.Runs[id], task.RunID = run, id
+		if task.Source != "plan" {
+			standalone = task
+			continue
 		}
-		session.Managed = !run.Imported
-		session.Owned = !run.Imported && session.Agent == CodexAgent
-		if run.SessionID != session.ID {
-			delete(state.Sessions, sessionKey(run.Agent, run.SessionID))
-			run.SessionID = session.ID
+		if taskID != "" && taskID == task.Spec.ID && (projectID == "" || projectID == task.ProjectID) &&
+			run.Spec.equal(task.Spec) && (run.Phase != phaseDone || live) {
+			associated = task
+			continue
 		}
+		if restoreAcceptedImport(state, task, run) || run.Phase == phaseDone {
+			completedPlan = true
+			continue
+		}
+		if linkedRun == nil || run.Created > linkedRun.Created || (run.Created == linkedRun.Created && task.Key < linked.Key) {
+			linked, linkedRun = task, run
+		}
+	}
+	if associated != nil {
+		return observeRun(state, associated, state.Runs[associated.RunID], session, projectID, true)
+	}
+	if linked != nil {
+		return observeRun(state, linked, linkedRun, session, projectID, false)
+	}
+	if standalone != nil {
+		return observeRun(state, standalone, state.Runs[standalone.RunID], session, projectID, false)
+	}
+	if completedPlan && !live {
 		state.Sessions[key] = &session
-		updateRunFromSession(state, task, run, session)
 		return nil
 	}
 	if (state.Sessions[key] != nil && state.Sessions[key].Owned) || session.Managed || !isCurrent(session) || strings.TrimSpace(session.Title) == "" {
@@ -185,8 +207,8 @@ func recordObservation(state *State, session Session, projectID string) error {
 		return nil
 	}
 	var task *Task
-	if projectID != "" && session.TaskID != "" {
-		candidate := state.Tasks[projectTaskKey(projectID, session.TaskID)]
+	if projectID != "" && taskID != "" {
+		candidate := state.Tasks[projectTaskKey(projectID, taskID)]
 		if candidate != nil && candidate.Status == TODO && candidate.RunID == "" && candidate.Published && len(prerequisites(*state, candidate)) == 0 {
 			task = candidate
 			for _, run := range state.Runs {
@@ -198,6 +220,7 @@ func recordObservation(state *State, session Session, projectID string) error {
 			}
 		}
 	}
+	explicit := task != nil
 	if task == nil {
 		id := "LOCAL-" + strings.ToUpper(revisionOf([]byte(key))[:8])
 		task = &Task{Key: "external:" + key, ProjectID: projectID, Source: "imported", Created: nowMillis(),
@@ -209,10 +232,63 @@ func recordObservation(state *State, session Session, projectID string) error {
 		return err
 	}
 	run := &Run{ID: id, TaskKey: task.Key, SessionID: session.ID, Worktree: session.CWD, Agent: session.Agent,
-		Spec: task.Spec, Revision: task.Revision, Imported: true, Created: nowMillis(), Updated: nowMillis()}
+		Spec: task.Spec, Revision: task.Revision, Imported: true, ExplicitAssociation: explicit, Created: nowMillis(), Updated: nowMillis()}
 	state.Runs[id], state.Sessions[key], task.RunID = run, &session, id
 	updateRunFromSession(state, task, run, session)
 	return nil
+}
+
+func observeRun(state *State, task *Task, run *Run, session Session, projectID string, explicit bool) error {
+	if run.Imported && task.Source == "imported" && task.ProjectID == "" {
+		task.ProjectID = projectID
+	}
+	if run.Imported && run.Phase == phaseDone && (session.Status == SessionActive || (explicit && session.Status == SessionWaiting)) {
+		id, err := newID()
+		if err != nil {
+			return err
+		}
+		run = &Run{ID: id, TaskKey: task.Key, Spec: task.Spec, Revision: task.Revision, Agent: run.Agent,
+			SessionID: run.SessionID, Worktree: run.Worktree, Imported: true, Created: nowMillis()}
+		resetTask(task)
+		state.Runs[id], task.RunID = run, id
+	}
+	if explicit {
+		run.ExplicitAssociation = true
+	}
+	session.Managed = !run.Imported
+	session.Owned = !run.Imported && session.Agent == CodexAgent
+	if run.SessionID != session.ID {
+		delete(state.Sessions, sessionKey(run.Agent, run.SessionID))
+		run.SessionID = session.ID
+	}
+	state.Sessions[sessionKey(session.Agent, session.ID)] = &session
+	updateRunFromSession(state, task, run, session)
+	return nil
+}
+
+func restoreAcceptedImport(state *State, task *Task, run *Run) bool {
+	if task.Source != "plan" || (task.Status != InProgress && task.Status != Review) || !run.Imported ||
+		run.ExplicitAssociation || run.AcceptedAt != 0 || run.Phase == phaseDone || run.SessionID == "" || !run.Spec.equal(task.Spec) {
+		return false
+	}
+	var accepted *Run
+	for _, previous := range state.Runs {
+		if previous.TaskKey != task.Key || !previous.Imported || previous.Agent != run.Agent || previous.SessionID != run.SessionID ||
+			previous.Phase != phaseDone || previous.AcceptedAt == 0 || previous.AcceptedAt > run.Created || !previous.Spec.equal(task.Spec) {
+			continue
+		}
+		if accepted == nil || previous.AcceptedAt > accepted.AcceptedAt || (previous.AcceptedAt == accepted.AcceptedAt && previous.ID < accepted.ID) {
+			accepted = previous
+		}
+	}
+	if accepted == nil {
+		return false
+	}
+	// Restore the card and keep the later run in its history.
+	resetTask(task)
+	task.Status, task.RunID = Done, accepted.ID
+	task.Integration, task.Deliverable = accepted.Integration, accepted.Deliverable
+	return true
 }
 
 func updateRunFromSession(state *State, task *Task, run *Run, session Session) {
@@ -347,9 +423,12 @@ func (e *Engine) readHooks(ctx context.Context) {
 		}
 		session.ID, session.Agent, session.CWD = hook.SessionID, CodexAgent, firstNonempty(hook.CWD, session.CWD)
 		session.Updated, session.Title, session.FromHook = hook.Timestamp, firstNonempty(session.Title, hook.Prompt), true
-		session.TaskID, session.Launcher = firstNonempty(hook.TaskID, session.TaskID), firstNonempty(session.Launcher, "codex-cli")
-		if session.TaskID == "" && strings.HasPrefix(hook.Prompt, "Dashboard task ") {
-			session.TaskID, _, _ = strings.Cut(strings.TrimPrefix(hook.Prompt, "Dashboard task "), " ")
+		session.Launcher = firstNonempty(session.Launcher, "codex-cli")
+		session.TaskID = strings.TrimSpace(hook.TaskID)
+		if prompt, marked := strings.CutPrefix(hook.Prompt, "Dashboard task "); session.TaskID == "" && hook.Event == "UserPromptSubmit" && marked {
+			if fields := strings.Fields(prompt); len(fields) > 0 {
+				session.TaskID = fields[0]
+			}
 		}
 		switch hook.Event {
 		case "Stop", "SessionEnd":
