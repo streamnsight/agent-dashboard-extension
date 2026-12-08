@@ -1,3 +1,6 @@
+// Copyright (c) 2020-2022 Oracle and/or its affiliates. All rights reserved.
+// Licensed under the Universal Permissive License v 1.0 as shown at http://oss.oracle.com/licenses/upl.
+
 'use strict';
 
 const vscode = acquireVsCodeApi();
@@ -225,8 +228,10 @@ function lane(project, tasks, collapsible) {
   if (project.id) {
     const actions = node('div', 'actions lane-actions');
     if (hasRunState) {
-      const action = button(project.paused ? 'Run' : 'Pause',
-        () => send('projectRunState', { projectId: project.id, paused: !project.paused }));
+      const action = button('', () => send('projectRunState', { projectId: project.id, paused: !project.paused }),
+        project.paused ? 'project-run-control held' : 'project-run-control');
+      action.setAttribute('aria-label', project.paused ? 'Run' : 'Pause');
+      action.title = project.paused ? 'Start running the plan for this project' : 'Pause this project';
       action.dataset.projectRun = project.id;
       actions.append(action);
     }
