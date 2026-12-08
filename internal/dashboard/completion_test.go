@@ -178,7 +178,7 @@ func TestAutomaticApprovalReturnsFailedAndStaleEvidence(t *testing.T) {
 
 func TestAutomaticApprovalRechecksBeforeIntegration(t *testing.T) {
 	t.Parallel()
-	for _, blocker := range []string{"native question", "native tool approval", "new user default", "new commit", "new task definition"} {
+	for _, blocker := range []string{"native question", "native tool approval", "new user default", "project paused", "new commit", "new task definition"} {
 		t.Run(blocker, func(t *testing.T) {
 			t.Parallel()
 			ctx := context.Background()
@@ -198,6 +198,8 @@ func TestAutomaticApprovalRechecksBeforeIntegration(t *testing.T) {
 				case "new user default":
 					requireReview := true
 					must(t, engine.syncReviewPolicy(ctx, reviewPolicyUpdate{ReviewDefault: &requireReview}))
+				case "project paused":
+					must(t, engine.SetProjectPaused(ctx, project.ID, true))
 				case "new commit":
 					completionCommit(t, run, "changed after verification\n")
 				case "new task definition":
@@ -212,6 +214,16 @@ func TestAutomaticApprovalRechecksBeforeIntegration(t *testing.T) {
 			if reads != 2 || state.Tasks[run.TaskKey].Status != Review || state.Tasks[dependent].RunID != "" ||
 				gitMust(t, project.Path, "rev-parse", "HEAD") != run.Base {
 				t.Fatal("automatic approval should stop before changing Git if a guard changes")
+			}
+			if blocker == "project paused" {
+				worker.onRead = nil
+				must(t, engine.SetProjectPaused(ctx, project.ID, false))
+				runCycle(t, engine)
+				current := readState(t, engine.store)
+				if current.Tasks[run.TaskKey].Status != Done || current.Tasks[dependent].RunID == "" ||
+					gitMust(t, project.Path, "rev-parse", "HEAD") != commit {
+					t.Fatal("running the project did not apply the verified result and release its successor")
+				}
 			}
 			if blocker == "new task definition" {
 				runCycle(t, engine)

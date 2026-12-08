@@ -1,0 +1,172 @@
+package dashboard
+
+import (
+	"bytes"
+	"context"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+)
+
+func TestProjectRunStateDefaultsAndUpgrade(t *testing.T) {
+	ctx := context.Background()
+	store, root := testStore(t)
+	legacy := registerTestProject(t, store, filepath.Join(root, "legacy"), CodexAgent)
+	var payload []byte
+	must(t, store.db.QueryRow("SELECT payload FROM dashboard_state WHERE id = 1").Scan(&payload))
+	old := bytes.ReplaceAll(payload, []byte(`"paused":false,`), nil)
+	if bytes.Equal(old, payload) {
+		t.Fatal("fixture did not remove the run state from the legacy project")
+	}
+	_, err := store.db.Exec("UPDATE dashboard_state SET payload = ? WHERE id = 1", old)
+	must(t, err)
+	directory := filepath.Join(root, "new")
+	must(t, os.Mkdir(directory, 0o700))
+	project, err := store.Register(ctx, directory, ClaudeAgent)
+	must(t, err)
+	if !project.Paused || readState(t, store).Projects[legacy.ID].Paused {
+		t.Fatal("new projects should start paused and existing projects should remain enabled")
+	}
+	must(t, NewEngine(store, ProviderConfig{}).SetProjectPaused(ctx, project.ID, false))
+	registered, err := store.Register(ctx, directory, ClaudeAgent)
+	must(t, err)
+	if registered.ID != project.ID || registered.Paused {
+		t.Fatalf("registration reset the saved run state: %+v", registered)
+	}
+}
+
+func TestProjectPauseSharesCapacityAndResumesOriginalCodexSession(t *testing.T) {
+	ctx := context.Background()
+	engine, fixture, first, _ := coordinationFixture(t, 1)
+	second := registerTestProject(t, engine.store, filepath.Join(filepath.Dir(first.Path), "another project"), CodexAgent)
+	must(t, engine.store.Change(ctx, func(state *State) error {
+		state.Projects[first.ID].PlanningSession = ""
+		return nil
+	}))
+	saveCoordinationPlan(t, engine.store, first, "APP-01")
+	runCycle(t, engine)
+	firstKey, secondKey := projectTaskKey(first.ID, "APP-01"), projectTaskKey(second.ID, "APP-02")
+	board, err := engine.Board(ctx, "")
+	must(t, err)
+	original := *board.Runs[board.Tasks[firstKey].RunID]
+	write(t, filepath.Join(original.Worktree, "tracked.txt"), "in-progress work\n")
+	saveCoordinationPlan(t, engine.store, second, "APP-02")
+	must(t, engine.SetProjectPaused(ctx, first.ID, true))
+	fixture.mu.Lock()
+	fixture.delayInterrupt = true
+	fixture.mu.Unlock()
+	runCycle(t, engine)
+	board, err = engine.Board(ctx, "")
+	must(t, err)
+	if fixture.interrupts() != 1 || board.Available != 0 || board.Tasks[secondKey].RunID != "" ||
+		!strings.Contains(board.ProjectPausing[first.ID], "confirm") {
+		t.Fatalf("the shared slot should wait for provider confirmation: %+v, %d interrupts", board.ProjectPausing, fixture.interrupts())
+	}
+	fixture.mu.Lock()
+	interruptFixtureTurn(fixture.threads[original.SessionID])
+	fixture.threads[original.SessionID].Status.Type = "notLoaded"
+	fixture.mu.Unlock()
+	engine = fixture.restart(t, engine)
+	runCycle(t, engine)
+	board, err = engine.Board(ctx, "")
+	must(t, err)
+	if !board.Projects[first.ID].Paused || board.Blocked[firstKey] != projectPausedReason ||
+		board.Runs[original.ID].Phase != phasePaused || board.Tasks[secondKey].Status != InProgress {
+		t.Fatalf("restart lost the pause or did not free the shared slot: %+v", board.Blocked)
+	}
+	secondRun := board.Runs[board.Tasks[secondKey].RunID]
+	if len(fixture.prompts(original.SessionID)) != 1 {
+		t.Fatal("the interrupted task started again while paused")
+	}
+
+	var toggles sync.WaitGroup
+	for i := range 10 {
+		toggles.Add(1)
+		go func() {
+			defer toggles.Done()
+			if err := engine.SetProjectPaused(ctx, first.ID, i%2 == 0); err != nil {
+				t.Error(err)
+			}
+			engine.dispatch(ctx)
+		}()
+	}
+	toggles.Wait()
+	must(t, engine.SetProjectPaused(ctx, first.ID, false))
+	runCycle(t, engine)
+	if len(fixture.prompts(original.SessionID)) != 1 {
+		t.Fatal("resume bypassed the other project's occupied slot")
+	}
+	fixture.finish(t, secondRun.SessionID, "Other project finished.", 0)
+	runCycle(t, engine)
+	runCycle(t, engine)
+	board, err = engine.Board(ctx, "")
+	must(t, err)
+	current := board.Runs[board.Tasks[firstKey].RunID]
+	content, err := os.ReadFile(filepath.Join(current.Worktree, "tracked.txt"))
+	must(t, err)
+	if current.ID != original.ID || current.SessionID != original.SessionID || current.Branch != original.Branch ||
+		current.Worktree != original.Worktree || string(content) != "in-progress work\n" ||
+		len(board.Runs) != 2 || len(fixture.prompts(original.SessionID)) != 2 || current.Phase != phaseActive {
+		t.Fatalf("resume lost its original claim, session, or checkout: %+v", current)
+	}
+	fixture.finish(t, original.SessionID, "Resumed project finished.", 0)
+	runCycle(t, engine)
+	if readState(t, engine.store).Tasks[firstKey].Status != Review {
+		t.Fatal("the resumed session did not reach review")
+	}
+}
+
+func TestProjectPausePreservesCodexInputAndClaudeTurn(t *testing.T) {
+	ctx := context.Background()
+	engine, fixture, project, _ := coordinationFixture(t, 1)
+	must(t, engine.store.Change(ctx, func(state *State) error {
+		state.Projects[project.ID].PlanningSession = ""
+		return nil
+	}))
+	saveCoordinationPlan(t, engine.store, project, "APP-01")
+	runCycle(t, engine)
+	key := projectTaskKey(project.ID, "APP-01")
+	state := readState(t, engine.store)
+	run := state.Runs[state.Tasks[key].RunID]
+	fixture.setStatus(run.SessionID, "active", "waitingOnUserInput")
+	must(t, engine.SetProjectPaused(ctx, project.ID, true))
+	runCycle(t, engine)
+	board, err := engine.Board(ctx, project.ID)
+	must(t, err)
+	if fixture.interrupts() != 0 || board.Tasks[key].ReviewKind != "input" || board.Waiting != 1 ||
+		!strings.Contains(board.Tasks[key].Reason, "Waiting for Codex input") {
+		t.Fatalf("project pause changed the native request: %+v", board.Tasks[key])
+	}
+
+	store, root := testStore(t)
+	claudeProject := registerTestProject(t, store, filepath.Join(root, "claude project"), ClaudeAgent)
+	write(t, filepath.Join(claudeProject.Path, "PLAN.md"), "## Tasks\n"+taskMarkdown("APP-01", "none", "claude"))
+	publishTestPlan(t, store, claudeProject)
+	claudeEngine, _, claude := simulatedEngine(store)
+	must(t, claudeEngine.Settings(ctx, Settings{MaxConcurrent: 1, DispatchEnabled: true}))
+	runCycle(t, claudeEngine)
+	key = projectTaskKey(claudeProject.ID, "APP-01")
+	state = readState(t, store)
+	run = state.Runs[state.Tasks[key].RunID]
+	must(t, claudeEngine.SetProjectPaused(ctx, claudeProject.ID, true))
+	runCycle(t, claudeEngine)
+	board, err = claudeEngine.Board(ctx, claudeProject.ID)
+	must(t, err)
+	if board.Available != 0 || !strings.Contains(board.ProjectPausing[claudeProject.ID], "finishing its current turn") {
+		t.Fatalf("the Claude turn released its slot early: %+v", board.ProjectPausing)
+	}
+	claude.status(run.SessionID, SessionDone)
+	runCycle(t, claudeEngine)
+	board, err = claudeEngine.Board(ctx, claudeProject.ID)
+	must(t, err)
+	if board.Available != 1 || board.ProjectPausing[claudeProject.ID] != "" || board.Tasks[key].Status != Review {
+		t.Fatal("the completed Claude turn did not release its slot")
+	}
+	must(t, claudeEngine.SetProjectPaused(ctx, claudeProject.ID, false))
+	runCycle(t, claudeEngine)
+	if claude.starts != 1 || readState(t, store).Tasks[key].RunID != run.ID {
+		t.Fatal("running the project restarted a completed Claude turn")
+	}
+}

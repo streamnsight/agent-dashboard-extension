@@ -822,6 +822,11 @@ class Dashboard {
       case 'planning': if (project) await this.planning(project, msg.choose === true); break;
       case 'planningInstructions': if (project) await this.showPlanningInstructions(project); break;
       case 'projectSettings': if (project) await this.projectSettings(project); break;
+      case 'projectRunState':
+        if (project && typeof msg.paused === 'boolean') {
+          await this.runner.call('projectRunState', { projectId: project.id, paused: msg.paused });
+        }
+        break;
       case 'reviewSettings':
         if (!msg.projectId || project) await this.openReviewSettings(project);
         return;

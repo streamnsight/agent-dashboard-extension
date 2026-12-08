@@ -586,6 +586,9 @@ func registerTestProject(t *testing.T, store *Store, directory, agent string) Pr
 	gitMust(t, directory, "commit", "-m", "Initial commit")
 	project, err := store.Register(context.Background(), directory, agent)
 	must(t, err)
+	// Tests using this fixture exercise projects whose owners have enabled managed work.
+	must(t, NewEngine(store, ProviderConfig{}).SetProjectPaused(context.Background(), project.ID, false))
+	project.Paused = false
 	return project
 }
 

@@ -121,7 +121,7 @@ func automaticReviewCandidate(state State, task *Task, run *Run) bool {
 	}
 	project := state.Projects[task.ProjectID]
 	session := state.Sessions[sessionKey(run.Agent, run.SessionID)]
-	if project == nil || requiresFinishedWorkReview(state, project) || session == nil || !finishedSession(*session) ||
+	if project == nil || project.Paused || requiresFinishedWorkReview(state, project) || session == nil || !finishedSession(*session) ||
 		(run.currentRepair() != nil && run.currentRepair().State != repairFinished) {
 		return false
 	}
@@ -155,7 +155,7 @@ func (e *Engine) acceptFinishedWork(ctx context.Context) {
 		}
 		err := e.accept(ctx, task.Key, acceptance{Approve: true, RunID: run.ID, RunUpdated: &run.Updated, automatic: true})
 		var repair *approvalRepairRequested
-		if err == nil || errors.Is(err, errCompletionChanged) || errors.As(err, &repair) {
+		if err == nil || errors.Is(err, errCompletionChanged) || errors.Is(err, errProjectPaused) || errors.As(err, &repair) {
 			continue
 		}
 		_ = e.store.Change(ctx, func(current *State) error {
