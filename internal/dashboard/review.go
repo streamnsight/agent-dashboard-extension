@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"slices"
 	"strings"
 )
 
@@ -331,20 +330,31 @@ func (e *Engine) Worktree(ctx context.Context, key string) (Run, error) {
 	return result, nil
 }
 
-func (e *Engine) SessionsForPlanning(ctx context.Context, projectID string) ([]Session, error) {
+func (e *Engine) SessionsForPlanning(ctx context.Context, projectID, directory string) ([]Session, error) {
 	state, err := e.store.Read(ctx)
 	if err != nil {
 		return nil, err
 	}
-	project := state.Projects[projectID]
-	if project == nil {
+	if project := state.Projects[projectID]; project != nil {
+		directory = project.Path
+	} else if projectID != "" {
 		return nil, errors.New("project is unavailable")
 	}
+	root, err := canonicalDirectory(directory)
+	if err != nil {
+		return nil, err
+	}
 	var results []Session
-	for _, session := range state.Sessions {
-		if session.ID != "" && !session.Managed && sameDirectory(project.Path, session.CWD) {
-			results = append(results, *session)
+	seen := map[string]bool{}
+	add := func(session Session) {
+		key := sessionKey(session.Agent, session.ID)
+		if session.ID != "" && !session.Managed && !seen[key] && sameDirectory(root, session.CWD) {
+			seen[key] = true
+			results = append(results, session)
 		}
+	}
+	for _, session := range state.Sessions {
+		add(*session)
 	}
 	// An inactive project-scoped chat can be pinned after it appears in the native inventory.
 	for _, provider := range e.providers {
@@ -353,11 +363,7 @@ func (e *Engine) SessionsForPlanning(ctx context.Context, projectID string) ([]S
 			continue
 		}
 		for _, session := range sessions {
-			if session.ID == "" || session.Managed || !sameDirectory(project.Path, session.CWD) ||
-				slices.ContainsFunc(results, func(item Session) bool { return item.Agent == session.Agent && item.ID == session.ID }) {
-				continue
-			}
-			results = append(results, session)
+			add(session)
 		}
 	}
 	if err := e.store.Change(ctx, func(state *State) error {

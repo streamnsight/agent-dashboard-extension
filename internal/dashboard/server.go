@@ -214,7 +214,7 @@ func (api *localAPI) invoke(ctx context.Context, in apiRequest) (any, error) {
 	case "planning":
 		return e.Planning(ctx, in.ProjectID, in.Agent, in.SessionID, in.Instructions, in.Replace)
 	case "planningChoices":
-		return e.SessionsForPlanning(ctx, in.ProjectID)
+		return e.SessionsForPlanning(ctx, in.ProjectID, in.Path)
 	case "details":
 		return e.Details(ctx, in.TaskKey, in.RefreshCost)
 	case "watchCodex":

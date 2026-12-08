@@ -37,11 +37,12 @@ type TaskSpec struct {
 	Acceptance   []string `json:"acceptance"`
 	Dependencies []string `json:"dependencies"`
 	Agent        string   `json:"agent,omitempty"`
+	Hold         string   `json:"hold,omitempty"`
 }
 
 func (s TaskSpec) equal(other TaskSpec) bool {
 	return s.ID == other.ID && s.Title == other.Title && s.Description == other.Description &&
-		s.Agent == other.Agent && slices.Equal(s.Acceptance, other.Acceptance) &&
+		s.Agent == other.Agent && s.Hold == other.Hold && slices.Equal(s.Acceptance, other.Acceptance) &&
 		slices.Equal(s.Dependencies, other.Dependencies)
 }
 
@@ -138,17 +139,23 @@ func ParsePlan(content []byte) Draft {
 			}
 			field, value, _ := strings.Cut(item[1], ":")
 			field, value = strings.ToLower(strings.TrimSpace(field)), strings.TrimSpace(value)
-			if field == "depends on" || field == "agent" {
+			if field == "depends on" || field == "agent" || field == "hold" {
 				if task.metadata[field] {
 					draft.issue(number, task.ID, "Specify "+field+" once.")
 				}
 				task.metadata[field] = true
-				if field == "agent" {
+				switch {
+				case field == "agent":
 					task.Agent = strings.ToLower(value)
 					if !validAgent(task.Agent) {
 						draft.issue(number, task.ID, "Use codex or claude for the agent override.")
 					}
-				} else if value != "" && !strings.EqualFold(value, "none") {
+				case field == "hold":
+					task.Hold = value
+					if value == "" {
+						draft.issue(number, task.ID, "Describe what needs to be resolved in the hold reason.")
+					}
+				case value != "" && !strings.EqualFold(value, "none"):
 					for _, id := range strings.Fields(strings.ReplaceAll(value, ",", " ")) {
 						id = strings.Trim(id, "`")
 						if !slices.Contains(task.Dependencies, id) {
@@ -174,7 +181,7 @@ func ParsePlan(content []byte) Draft {
 			continue
 		}
 		byID[item.ID] = item
-		if item.Title == "" || item.Description == "" || len(item.Acceptance) == 0 {
+		if item.Title == "" || (item.Hold == "" && (item.Description == "" || len(item.Acceptance) == 0)) {
 			draft.issue(item.line, item.ID, "Provide a title, description, and at least one acceptance criterion.")
 		}
 		draft.Tasks = append(draft.Tasks, item.TaskSpec)

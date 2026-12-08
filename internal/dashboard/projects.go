@@ -12,10 +12,11 @@ import (
 )
 
 type PlanChange struct {
-	Kind  string `json:"kind"`
-	ID    string `json:"id"`
-	Title string `json:"title"`
-	Ready bool   `json:"ready"`
+	Kind   string `json:"kind"`
+	ID     string `json:"id"`
+	Title  string `json:"title"`
+	Ready  bool   `json:"ready"`
+	Reason string `json:"reason,omitempty"`
 }
 
 type PlanPreview struct {
@@ -136,7 +137,7 @@ func (s *Store) Preview(ctx context.Context, projectID string) (PlanPreview, err
 	}
 	for _, spec := range preview.Tasks {
 		old := state.Tasks[projectTaskKey(projectID, spec.ID)]
-		change := PlanChange{ID: spec.ID, Title: spec.Title, Ready: len(preview.Issues) == 0}
+		change := PlanChange{ID: spec.ID, Title: spec.Title, Reason: spec.Hold}
 		if old == nil || !old.Published {
 			change.Kind = "Add"
 		} else if !old.Spec.equal(spec) {
@@ -144,15 +145,21 @@ func (s *Store) Preview(ctx context.Context, projectID string) (PlanPreview, err
 		} else {
 			continue
 		}
-		for _, dependency := range spec.Dependencies {
-			previous := state.Tasks[projectTaskKey(projectID, dependency)]
-			if previous == nil || previous.Status != Done || !previous.Spec.equal(byID[dependency]) {
-				change.Ready = false
+		if change.Reason == "" {
+			var waiting []string
+			for _, dependency := range spec.Dependencies {
+				previous := state.Tasks[projectTaskKey(projectID, dependency)]
+				if previous == nil || previous.Status != Done || !previous.Spec.equal(byID[dependency]) {
+					waiting = append(waiting, dependency)
+				}
+			}
+			if len(waiting) != 0 {
+				change.Reason = "Waiting for " + strings.Join(waiting, ", ")
+			} else if old != nil && (old.Status == InProgress || old.Status == Review) {
+				change.Reason = "The current attempt is in progress or in Review."
 			}
 		}
-		if old != nil && (old.Status == InProgress || old.Status == Review) {
-			change.Ready = false
-		}
+		change.Ready = len(preview.Issues) == 0 && change.Reason == ""
 		preview.Changes = append(preview.Changes, change)
 	}
 	for _, task := range visibleTasks(state, projectID) {

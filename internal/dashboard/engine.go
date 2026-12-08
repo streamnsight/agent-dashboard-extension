@@ -186,7 +186,7 @@ func branchPart(id string) string {
 }
 
 func taskReady(state State, task *Task) bool {
-	if task.Status != TODO || task.Source != "plan" || !task.Published || task.RetryAt > nowMillis() {
+	if task.Status != TODO || task.Source != "plan" || !task.Published || task.Spec.Hold != "" || task.RetryAt > nowMillis() {
 		return false
 	}
 	project := state.Projects[task.ProjectID]
@@ -468,6 +468,8 @@ func (e *Engine) Board(ctx context.Context, projectID string) (Board, error) {
 			blockedBy := prerequisites(state, task)
 			budgetHold := state.tokenBudgetHold(agent)
 			switch {
+			case task.Spec.Hold != "":
+				board.Blocked[key] = task.Spec.Hold
 			case len(blockedBy) > 0:
 				board.Blocked[key] = "Waiting for " + strings.Join(blockedBy, ", ")
 			case agent != "" && budgetHold != "":

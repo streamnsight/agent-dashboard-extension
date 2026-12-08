@@ -43,6 +43,7 @@
       { "command": "agentDashboard.startRunner", "title": "Start Runner", "category": "Agent Dashboard" },
       { "command": "agentDashboard.stopRunner", "title": "Stop Runner", "category": "Agent Dashboard" },
       { "command": "agentDashboard.newProject", "title": "New Project Plan", "category": "Agent Dashboard" },
+      { "command": "agentDashboard.adoptProject", "title": "Adopt Existing Project", "category": "Agent Dashboard" },
       { "command": "agentDashboard.checkPlan", "title": "Check Plan", "category": "Agent Dashboard" },
       { "command": "agentDashboard.publishPlan", "title": "Publish Plan", "category": "Agent Dashboard" },
       { "command": "agentDashboard.globalPlan", "title": "Open Global Plan", "category": "Agent Dashboard" },
