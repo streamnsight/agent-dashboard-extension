@@ -44,16 +44,15 @@ async function verifyReviewPolicy(runner, first, second) {
     await toggle.click();
     await until(() => policy(false, undefined, undefined), 'the native User setting did not synchronize');
 
+    await config().update(reviewSetting, false, vscode.ConfigurationTarget.WorkspaceFolder);
+    await until(() => policy(false, false, undefined), 'the runner did not receive the folder setting');
     await vscode.commands.executeCommand('agentDashboard.openGlobalBoard');
     const siteLane = lane((await findBoard(browser, page)).frame, site.name);
     await siteLane.getByText('More', { exact: true }).click();
     await siteLane.getByRole('button', { name: reviewShortcut }).click();
+    await page.locator('.settings-tabs-widget .folder-settings.checked').getByText(siteFolder.name, { exact: true }).waitFor();
     await toggle.waitFor();
-    // VS Code shows scope defaults when there is no explicit folder setting.
-    if (await toggle.getAttribute('aria-checked') === 'true') {
-      await toggle.click();
-      await until(() => policy(false, false, undefined), 'the Global Board shortcut did not target the project folder');
-    }
+    assert.equal(await toggle.getAttribute('aria-checked'), 'false');
     await toggle.click();
     await until(() => policy(false, true, undefined), 'the project override did not take precedence over User settings');
     assert.equal(config().inspect(reviewSetting).workspaceFolderValue, true);
