@@ -74,6 +74,14 @@ func ListenRunner(_ string, socketDir string) (net.Listener, func(), error) {
 	return listener, func() { _ = listener.Close() }, nil
 }
 
+func DialRunner(ctx context.Context, dataDir string) (net.Conn, error) {
+	socketDir, err := SocketDirectory(dataDir)
+	if err != nil {
+		return nil, err
+	}
+	return (&net.Dialer{}).DialContext(ctx, "unix", filepath.Join(socketDir, "runner.sock"))
+}
+
 func Command(ctx context.Context, binary string, args ...string) *exec.Cmd {
 	return exec.CommandContext(ctx, binary, args...)
 }

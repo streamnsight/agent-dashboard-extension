@@ -20,15 +20,16 @@ func containsCommit(ctx context.Context, repo, head, commit string) bool {
 }
 
 type approvalFailure struct {
-	Kind         string   `json:"kind,omitempty"`
-	Operation    string   `json:"operation"`
-	Message      string   `json:"message"`
-	Output       string   `json:"output,omitempty"`
-	Conflicts    []string `json:"conflicts,omitempty"`
-	SourceCommit string   `json:"sourceCommit"`
-	TargetBranch string   `json:"targetBranch"`
-	TargetCommit string   `json:"targetCommit"`
-	snapshot     string
+	Kind            string   `json:"kind,omitempty"`
+	Operation       string   `json:"operation"`
+	Message         string   `json:"message"`
+	Output          string   `json:"output,omitempty"`
+	Conflicts       []string `json:"conflicts,omitempty"`
+	SourceCommit    string   `json:"sourceCommit"`
+	TargetBranch    string   `json:"targetBranch"`
+	TargetCommit    string   `json:"targetCommit"`
+	ProjectReviewID string   `json:"projectReviewId,omitempty"`
+	snapshot        string
 }
 
 func (f *approvalFailure) Error() string { return f.Message }

@@ -10,7 +10,6 @@ import (
 )
 
 const verificationPrefix = "Dashboard verification: "
-const needsInputMarker = "[[dashboard:needs-input]]"
 
 type completionCheck struct {
 	Command string `json:"command,omitempty"`
@@ -47,7 +46,9 @@ func latestWorkerResponse(activity []Activity) string {
 	for i := len(activity) - 1; i >= 0; i-- {
 		switch activity[i].Kind {
 		case "assistant":
-			return activity[i].Text
+			if !activity[i].commentary {
+				return activity[i].Text
+			}
 		case "user":
 			return ""
 		}
@@ -56,10 +57,10 @@ func latestWorkerResponse(activity []Activity) string {
 }
 
 func needsInputReason(response string) string {
-	if !strings.Contains(response, needsInputMarker) {
+	if !strings.Contains(response, blockingInputMarker) {
 		return ""
 	}
-	return firstNonempty(bounded(strings.TrimSpace(strings.ReplaceAll(response, needsInputMarker, "")), 650), "Waiting for human input")
+	return firstNonempty(bounded(strings.TrimSpace(strings.ReplaceAll(response, blockingInputMarker, "")), 650), "Waiting for human input")
 }
 
 func readCompletion(response string) (completionEvidence, error) {
@@ -120,12 +121,26 @@ func automaticReviewCandidate(state State, task *Task, run *Run) bool {
 	}
 	project := state.Projects[task.ProjectID]
 	session := state.Sessions[sessionKey(run.Agent, run.SessionID)]
-	return project != nil && !requiresFinishedWorkReview(state, project) &&
-		session != nil && finishedSession(*session) && (run.currentRepair() == nil || run.currentRepair().State == repairFinished)
+	if project == nil || requiresFinishedWorkReview(state, project) || session == nil || !finishedSession(*session) ||
+		(run.currentRepair() != nil && run.currentRepair().State != repairFinished) {
+		return false
+	}
+	if !project.coordinates() {
+		return true
+	}
+	if turn := project.coordinationTurn(); turn != nil && turn.Events[handoffEvent(task.Spec.ID)] != "" {
+		return false
+	}
+	if review := run.currentProjectReview(); review != nil && review.RunUpdated == run.Updated {
+		planning := state.Sessions[sessionKey(CodexAgent, project.PlanningSession)]
+		return review.Status == "" && review.Report == nil &&
+			(planning == nil || (planning.Status != SessionWaiting && !planning.Input.pending()))
+	}
+	return true
 }
 
 func finishedSession(session Session) bool {
-	return session.Status == SessionDone || session.Status == SessionIdle
+	return !session.Input.pending() && (session.Status == SessionDone || session.Status == SessionIdle)
 }
 
 func (e *Engine) acceptFinishedWork(ctx context.Context) {

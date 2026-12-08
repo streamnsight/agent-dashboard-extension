@@ -16,7 +16,11 @@ func (c *Codex) completionPending(threadID string) bool {
 	c.eventsMu.Lock()
 	defer c.eventsMu.Unlock()
 	entry := c.events[threadID]
-	return entry != nil && (entry.status == SessionActive || entry.status == SessionWaiting || entry.status == SessionFailed)
+	if entry == nil {
+		return false
+	}
+	status, _ := entry.requestStatus(false)
+	return status != "" || entry.status == SessionActive || entry.status == SessionWaiting || entry.status == SessionFailed
 }
 
 func (c *Codex) event(client *rpcSocket, message rpcMessage) {
@@ -56,23 +60,36 @@ func (c *Codex) event(client *rpcSocket, message rpcMessage) {
 	}
 	c.eventsMu.Lock()
 	entry := c.threadEvents(event.ThreadID)
-	becameActive := false
+	updateStatus := false
 	refreshCost := false
+	var updateInput func(*codexInput) *codexInput
 	if len(message.ID) != 0 {
 		request := requestFrom(message, client)
+		request.itemID = event.ItemID
+		for id, pending := range entry.requests {
+			if request.itemID != "" && request.itemID == pending.itemID && pending.client != client {
+				delete(entry.requests, id)
+			}
+		}
 		entry.requests[request.ID] = request
-		entry.status = SessionWaiting
-		entry.reason = request.Text
+		updateStatus = true
 	} else {
 		switch message.Method {
 		case "turn/started":
 			clear(entry.requests)
+			entry.turnID, entry.lastAssistant = event.Turn.ID, ""
 			entry.status, entry.reason = SessionActive, ""
-			becameActive = true
+			updateStatus = true
+			updateInput = func(input *codexInput) *codexInput { return inputAfterTurnStart(input, event.Turn.ID) }
 		case "turn/completed":
+			if entry.client == client && entry.turnID != "" && event.Turn.ID != "" && event.Turn.ID != entry.turnID {
+				break
+			}
 			refreshCost = event.Turn.ID != "" && event.Turn.ID != entry.costTurn
 			entry.costTurn = event.Turn.ID
+			clear(entry.requests)
 			entry.status, entry.reason = SessionDone, ""
+			updateStatus = true
 			if event.Turn.Status == "failed" || event.Turn.Status == "interrupted" {
 				entry.status, entry.reason = SessionFailed, "Codex turn "+event.Turn.Status
 				if event.Turn.Error != nil {
@@ -81,23 +98,22 @@ func (c *Codex) event(client *rpcSocket, message rpcMessage) {
 				if event.Turn.Status == "interrupted" && event.Turn.ID != "" && event.Turn.ID == entry.budgetStopTurn {
 					entry.reason = tokenLimitReached
 				}
-			} else if len(entry.order) > 0 {
-				for i := len(entry.order) - 1; i >= 0; i-- {
-					activity := entry.items[entry.order[i]]
-					if activity.Kind != "assistant" {
-						continue
+			} else if event.Turn.Status == "completed" {
+				fallback := blockingInput(entry.lastAssistant, event.Turn.ID)
+				updateInput = func(input *codexInput) *codexInput {
+					if len(event.Turn.Items) != 0 {
+						input = replayCodexInput(input, event.Turn)
 					}
-					if strings.Contains(activity.Text, "[[dashboard:needs-input]]") {
-						entry.status, entry.reason = SessionWaiting, bounded(strings.TrimSpace(strings.ReplaceAll(activity.Text, "[[dashboard:needs-input]]", "")), 650)
-					}
-					break
+					return trackedInput(input, fallback)
 				}
 			}
+			entry.turnID, entry.lastAssistant = "", ""
 			clear(entry.items)
 			entry.order = nil
 		case "thread/status/changed":
 			if event.Status.Type == "active" {
 				entry.status, entry.reason = SessionActive, ""
+				updateStatus = true
 				for _, flag := range event.Status.Flags {
 					if flag == "waitingOnApproval" || flag == "waitingOnUserInput" {
 						entry.status, entry.reason = SessionWaiting, "Waiting for Codex input"
@@ -105,10 +121,13 @@ func (c *Codex) event(client *rpcSocket, message rpcMessage) {
 				}
 			}
 		case "serverRequest/resolved":
-			delete(entry.requests, string(event.Request))
-			if len(entry.requests) == 0 && entry.status == SessionWaiting {
-				entry.status, entry.reason = SessionActive, ""
-				becameActive = true
+			id := string(event.Request)
+			if request, exists := entry.requests[id]; exists && (request.client == client || request.client.closed()) {
+				delete(entry.requests, id)
+				if len(entry.requests) == 0 && entry.status != SessionDone && entry.status != SessionFailed {
+					entry.status, entry.reason = SessionActive, ""
+				}
+				updateStatus = true
 			}
 		case "item/agentMessage/delta", "item/commandExecution/outputDelta":
 			if event.ItemID != "" {
@@ -125,12 +144,40 @@ func (c *Codex) event(client *rpcSocket, message rpcMessage) {
 		case "item/started", "item/completed":
 			if activity, item := codexItem(event.Item); item != "" && activity.Text != "" {
 				entry.setItem(item, activity)
+				if message.Method == "item/completed" && (entry.turnID == "" || entry.turnID == event.TurnID) {
+					if activity.Kind == "assistant" && !activity.commentary {
+						entry.lastAssistant = activity.Text
+					}
+					if signal := inputSignal(activity, event.TurnID); signal != nil {
+						updateInput = func(input *codexInput) *codexInput { return trackedInput(input, signal) }
+					}
+				}
 			}
 		}
 	}
+	status, reason := "", ""
+	if updateStatus {
+		entry.client = client
+		status, reason = entry.status, entry.reason
+		if requestStatus, requestReason := entry.requestStatus(true); requestStatus != "" {
+			status, reason = requestStatus, requestReason
+		}
+	}
 	c.eventsMu.Unlock()
-	if becameActive {
-		c.recordTurnActive(event.ThreadID)
+	if updateStatus || updateInput != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+		err := c.recordWorkerState(ctx, event.ThreadID, func(session *Session) {
+			if status != "" {
+				session.Status, session.Reason = status, reason
+			}
+			if updateInput != nil {
+				session.Input = updateInput(session.Input)
+			}
+		})
+		if err != nil {
+			slog.Warn("record Codex worker state", "error", err)
+		}
+		cancel()
 	}
 	if refreshCost && c.store != nil {
 		// The cost RPC needs the reader to keep processing App Server responses.
@@ -141,23 +188,47 @@ func (c *Codex) event(client *rpcSocket, message rpcMessage) {
 	}
 }
 
-func (c *Codex) recordTurnActive(threadID string) {
+func (c *Codex) recordWorkerState(ctx context.Context, threadID string, update func(*Session)) error {
 	if c.store == nil {
-		return
+		return nil
 	}
 	updated := nowMillis()
-	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
-	defer cancel()
-	if err := c.store.Change(ctx, func(state *State) error {
+	return c.store.Change(ctx, func(state *State) error {
 		session := state.Sessions[sessionKey(CodexAgent, threadID)]
-		if session == nil || !session.Owned || !session.Managed || session.Updated > updated {
+		if session == nil || !session.Owned || !session.Managed {
 			return nil
 		}
-		session.Status, session.Reason, session.Updated = SessionActive, "", updated
-		return recordObservation(state, *session, "")
-	}); err != nil {
-		slog.Warn("record active Codex turn", "error", err)
+		observation := *session
+		update(&observation)
+		observation.Updated = max(updated, session.Updated+1)
+		return recordObservation(state, observation, "")
+	})
+}
+
+// A disconnected client can still have a request that will be replayed on resume.
+// Prefer the live connection when both clients have reported a question.
+func (e *codexEvents) requestStatus(keepDisconnected bool) (string, string) {
+	var first, disconnected codexRequest
+	for id, request := range e.requests {
+		if request.client.closed() {
+			if disconnected.ID == "" || id < disconnected.ID {
+				disconnected = request
+			}
+		} else if first.ID == "" || id < first.ID {
+			first = request
+		}
 	}
+	if first.ID == "" && keepDisconnected {
+		first = disconnected
+	}
+	if first.ID != "" {
+		reason := first.Text
+		if len(first.Questions) != 0 {
+			reason += " · " + first.Questions[0].Text
+		}
+		return SessionWaiting, firstNonempty(bounded(reason, 650), "Waiting for Codex input")
+	}
+	return "", ""
 }
 
 // The caller holds eventsMu.
@@ -251,6 +322,7 @@ func codexItem(jsonItem json.RawMessage) (Activity, string) {
 	var item struct {
 		ID       string `json:"id"`
 		Type     string `json:"type"`
+		Phase    string `json:"phase"`
 		Text     string `json:"text"`
 		Name     string `json:"name"`
 		Server   string `json:"server"`
@@ -272,8 +344,11 @@ func codexItem(jsonItem json.RawMessage) (Activity, string) {
 	}
 	activity := Activity{Status: item.Status}
 	switch item.Type {
-	case "agentMessage", "plan":
+	case "agentMessage":
 		activity.Kind, activity.Text = "assistant", item.Text
+		activity.commentary = item.Phase == "commentary"
+	case "plan":
+		activity.Kind, activity.Text = "plan", item.Text
 	case "userMessage":
 		activity.Kind = "user"
 		for _, entry := range item.Content {

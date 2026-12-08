@@ -4,19 +4,23 @@ const fs = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
 const net = require('node:net');
-const { execFileSync } = require('node:child_process');
+const { execFileSync, spawn } = require('node:child_process');
+const { once } = require('node:events');
 const { parseArgs } = require('node:util');
 const { downloadAndUnzipVSCode, runTests, resolveCliPathFromVSCodeExecutablePath } = require('@vscode/test-electron');
 const { Runner } = require('../extension/runner');
 
 async function main() {
-  const { values: { launcher, 'package-smoke': smoke, 'review-policy': reviewPolicy }, positionals } = parseArgs({
-    options: { launcher: { type: 'boolean' }, 'package-smoke': { type: 'boolean' }, 'review-policy': { type: 'boolean' } },
+  const flags = ['launcher', 'chat-intake', 'package-smoke', 'review-policy', 'worker-input'];
+  const { values: { launcher, 'chat-intake': chatIntake, 'package-smoke': smoke,
+    'review-policy': reviewPolicy, 'worker-input': workerInput }, positionals } = parseArgs({
+    options: Object.fromEntries(flags.map(flag => [flag, { type: 'boolean' }])),
     allowPositionals: true
   });
-  if (positionals.length > (launcher ? 1 : 2) || (smoke && (launcher || !positionals.length)) ||
-      (reviewPolicy && (launcher || smoke || positionals.length))) {
-    throw new Error('Usage: test/run-vscode.js [--launcher | --package-smoke | --review-policy] [initial.vsix] [update.vsix]');
+  if ([launcher, chatIntake, smoke, reviewPolicy, workerInput].filter(Boolean).length > 1 ||
+      positionals.length > (launcher || chatIntake ? 1 : 2) ||
+      (smoke && !positionals.length) || ((reviewPolicy || workerInput) && positionals.length)) {
+    throw new Error('Usage: test/run-vscode.js [--launcher | --chat-intake | --package-smoke | --review-policy | --worker-input] [initial.vsix] [update.vsix]');
   }
   const [initialPackage, updatePackage] = positionals.map(filename => path.resolve(filename));
   const windows = process.platform === 'win32';
@@ -31,13 +35,15 @@ async function main() {
   const worktree = path.join(root, 'site-worktree');
   const extensions = path.join(root, 'extensions');
   const claude = path.join(root, windows ? 'claude-fixture.exe' : 'claude-fixture');
+  const codex = path.join(root, windows ? 'codex-fixture.exe' : 'codex-fixture');
   const claudeConfig = path.join(root, 'claude-config');
   const claudeState = path.join(root, 'claude-state.json');
   const prior = process.env.AGENT_DASHBOARD_DATA_DIR;
   const electronAsNode = process.env.ELECTRON_RUN_AS_NODE;
   delete process.env.ELECTRON_RUN_AS_NODE;
   process.env.AGENT_DASHBOARD_DATA_DIR = dataDir;
-  const runner = new Runner(sourcePath, () => ({ codex: path.join(root, 'no-codex'), claude }));
+  const runner = new Runner(sourcePath, () => ({ codex: workerInput ? codex : path.join(root, 'no-codex'), claude }));
+  let fixture, fixtureExited;
   try {
     const vscodeExecutablePath = process.env.VSCODE_EXECUTABLE_PATH || (smoke
       ? await downloadDesktop()
@@ -57,6 +63,19 @@ async function main() {
     if (launcher) {
       await fs.mkdir(first);
       await fs.writeFile(path.join(first, 'PLAN.md'), '# Launcher smoke test\n');
+    } else if (workerInput) {
+      await fs.mkdir(first);
+      git(first, ['init', '-b', 'main']);
+      git(first, ['-c', 'user.name=Dashboard test', '-c', 'user.email=dashboard-test@example.invalid',
+        '-c', 'commit.gpgsign=false', 'commit', '--allow-empty', '-m', 'Initialize project']);
+      execFileSync('go', ['build', '-o', codex, './test/fixtures/native-agent'], { cwd: sourcePath });
+      const socket = path.join(await fs.realpath(dataDir), 'codex.sock');
+      fixture = spawn(codex, ['serve-input-fixture', socket], { stdio: 'inherit' });
+      fixtureExited = once(fixture, 'exit');
+      await Promise.race([
+        onceSocket(socket),
+        fixtureExited.then(([code]) => { throw new Error(`The Codex fixture exited with ${code}`); })
+      ]);
     } else if (!smoke) {
       await prepareWorkflow();
     }
@@ -66,13 +85,14 @@ async function main() {
       await fs.writeFile(path.join(worktree, '.vscode', 'settings.json'), '{"agentDashboard.requireReviewOfFinishedWork":true}');
     }
     const scopes = smoke ? [['packageSmoke', first]] : launcher ? [['launcher', first]] :
+      chatIntake ? [['chatIntake', master]] : workerInput ? [['workerInput', first]] :
       reviewPolicy ? [['reviewMaster', master], ['reviewWorktree', worktree]] :
-        [['master', master], ['project', first], ['worktree', worktree], ['masterWithFolder', master]];
+      [['master', master], ['project', first], ['worktree', worktree], ['masterWithFolder', master]];
     const common = { AGENT_DASHBOARD_DATA_DIR: dataDir, AGENT_DASHBOARD_TEST_FIRST: first, AGENT_DASHBOARD_TEST_SECOND: second,
       AGENT_DASHBOARD_TEST_RUNNER_RACE: root,
       AGENT_DASHBOARD_TEST_CLAUDE_STATE: claudeState, CLAUDE_CONFIG_DIR: claudeConfig,
       CODEX_HOME: path.join(root, 'codex-config') };
-    if (!launcher && !initialPackage && !reviewPolicy) {
+    if (!launcher && !chatIntake && !workerInput && !initialPackage && !reviewPolicy) {
       const peers = await Promise.allSettled([runWindow('peer1', first), runWindow('peer2', second)]);
       for (const peer of peers) if (peer.status === 'rejected') throw peer.reason;
     }
@@ -103,11 +123,12 @@ async function main() {
       const userData = path.join(root, `profile-${reviewPolicy ? 'review' : scope}`);
       await fs.mkdir(path.join(userData, 'User'), { recursive: true });
       if (scope !== 'reviewWorktree') await fs.writeFile(path.join(userData, 'User', 'settings.json'), JSON.stringify({
-        'agentDashboard.codexExecutable': path.join(root, 'no-codex'),
+        'agentDashboard.codexExecutable': workerInput ? codex : path.join(root, 'no-codex'),
         'agentDashboard.claudeExecutable': claude,
         'workbench.startupEditor': 'none', 'telemetry.telemetryLevel': 'off', 'window.restoreWindows': 'none', 'window.title': '${rootPath}',
         'files.simpleDialog.enable': true,
-        'git.openRepositoryInParentFolders': 'never'
+        'git.openRepositoryInParentFolders': 'never',
+        ...(chatIntake && { 'extensions.confirmedUriHandlerExtensionIds': ['local-agent-tools.agent-dashboard'] })
       }));
       let updatedVersion = '';
       if (scope === 'masterWithFolder') {
@@ -121,11 +142,12 @@ async function main() {
       const launchArgs = [folder, '--user-data-dir', userData, '--extensions-dir', extensions, '--skip-welcome', '--disable-workspace-trust'];
       const env = { ...common, AGENT_DASHBOARD_TEST_SCOPE: scope, AGENT_DASHBOARD_TEST_WINDOW: folder,
         AGENT_DASHBOARD_TEST_UPDATED_VERSION: updatedVersion };
+      if (scope === 'chatIntake') env.AGENT_DASHBOARD_TEST_PROFILE = userData;
       if (scope === 'packageSmoke') {
         env.AGENT_DASHBOARD_TEST_RUNTIME_PATH = runtimePath;
         env.AGENT_DASHBOARD_TEST_PREVIOUS_VERSION = previousVersion;
       }
-      if (['launcher', 'master', 'project', 'masterWithFolder', 'reviewMaster', 'reviewWorktree'].includes(scope)) {
+      if (['launcher', 'chatIntake', 'workerInput', 'master', 'project', 'masterWithFolder', 'reviewMaster', 'reviewWorktree'].includes(scope)) {
         const port = await loopbackPort();
         launchArgs.push('--remote-debugging-address=127.0.0.1', `--remote-debugging-port=${port}`);
         env.AGENT_DASHBOARD_TEST_UI_PORT = String(port);
@@ -153,7 +175,14 @@ async function main() {
       execFileSync(vscodeExecutablePath, [cli, ...args], { stdio: 'inherit', env });
     }
   } finally {
-    await stopRunner();
+    try {
+      await stopRunner();
+    } finally {
+      if (fixture) {
+        fixture.kill();
+        await fixtureExited;
+      }
+    }
     if (prior === undefined) delete process.env.AGENT_DASHBOARD_DATA_DIR;
     else process.env.AGENT_DASHBOARD_DATA_DIR = prior;
     if (electronAsNode !== undefined) process.env.ELECTRON_RUN_AS_NODE = electronAsNode;
@@ -232,6 +261,14 @@ function loopbackPort() {
       listener.close(error => error ? reject(error) : resolve(port));
     });
   });
+}
+
+async function onceSocket(socket) {
+  for (let attempt = 0; attempt < 50; attempt++) {
+    if (await fs.stat(socket).then(stat => stat.isSocket(), () => false)) return;
+    await new Promise(resolve => setTimeout(resolve, 100));
+  }
+  throw new Error('The Codex fixture did not listen on its socket');
 }
 
 main().catch(error => { console.error(error); process.exitCode = 1; });

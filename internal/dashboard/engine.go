@@ -34,6 +34,7 @@ type Engine struct {
 	running    sync.WaitGroup
 	planningMu sync.Mutex
 	approvalMu sync.Mutex
+	executable string
 }
 
 func NewEngine(store *Store, paths ProviderConfig) *Engine {
@@ -57,6 +58,7 @@ func (e *Engine) Loop(ctx context.Context) {
 	ticker := time.NewTicker(4 * time.Second)
 	defer ticker.Stop()
 	e.restoreApprovalRepairs(ctx)
+	e.restoreCoordination(ctx)
 	e.reconcile(ctx)
 	e.dispatch(ctx)
 	for {
@@ -112,6 +114,8 @@ func (e *Engine) reconcile(ctx context.Context) {
 		}
 	}
 	e.confirmApprovalRepairs(ctx)
+	e.confirmCoordination(ctx)
+	e.resolveProjectReviews(ctx)
 	e.acceptFinishedWork(ctx)
 }
 
@@ -128,13 +132,14 @@ func (e *Engine) dispatch(ctx context.Context) {
 		return
 	}
 	var claims []Run
+	var coordinators []coordinationDispatch
 	err = e.store.Change(ctx, func(state *State) error {
 		if !state.Settings.DispatchEnabled {
 			return nil
 		}
 		var ready []*Task
 		for _, task := range state.Tasks {
-			if queuedApprovalRepair(*state, task) || taskReady(*state, task) {
+			if queuedApprovalRepair(*state, task) || (taskReady(*state, task) && !needsAssignment(*state, task)) {
 				ready = append(ready, task)
 			}
 		}
@@ -154,24 +159,16 @@ func (e *Engine) dispatch(ctx context.Context) {
 				claims = append(claims, *run)
 				continue
 			}
-			agent := chosenAgent(state.Projects[task.ProjectID], task)
-			results := prerequisiteResults(*state, task)
-			if run == nil || run.Phase != phaseSetup || run.Agent != agent || !run.Spec.equal(task.Spec) ||
-				!slices.Equal(run.Prerequisites, results) {
-				id, err := newID()
-				if err != nil {
-					return err
-				}
-				branch := "dashboard/" + branchPart(task.Spec.ID) + "-" + id[:12]
-				run = &Run{ID: id, TaskKey: task.Key, Spec: task.Spec, Revision: task.Revision, Agent: agent, Prerequisites: results,
-					Worktree: filepath.Join(e.store.dataDir, "worktrees", id[:18]), Branch: branch, Token: id, Created: nowMillis()}
-				state.Runs[run.ID] = run
+			run, err = e.prepareClaim(state, task)
+			if err != nil {
+				return err
 			}
 			run.Phase, run.Updated = phasePreparing, nowMillis()
 			task.RunID, task.Reason = run.ID, "Preparing the task worktree"
 			claims = append(claims, *run)
 		}
-		return nil
+		coordinators, err = e.reserveCoordination(state)
+		return err
 	})
 	if err != nil {
 		slog.Warn("claim queued tasks", "error", err)
@@ -189,6 +186,34 @@ func (e *Engine) dispatch(ctx context.Context) {
 			e.Signal()
 		}()
 	}
+	for _, coordination := range coordinators {
+		e.running.Add(1)
+		go func() {
+			defer e.running.Done()
+			e.startCoordination(ctx, coordination)
+		}()
+	}
+}
+
+func reusableClaim(state State, task *Task, run *Run) bool {
+	return run != nil && run.Phase == phaseSetup && run.Agent == chosenAgent(state.Projects[task.ProjectID], task) &&
+		run.Spec.equal(task.Spec) && slices.Equal(run.Prerequisites, prerequisiteResults(state, task))
+}
+
+func (e *Engine) prepareClaim(state *State, task *Task) (*Run, error) {
+	if run := state.Runs[task.RunID]; reusableClaim(*state, task, run) {
+		return run, nil
+	}
+	id, err := newID()
+	if err != nil {
+		return nil, err
+	}
+	run := &Run{ID: id, TaskKey: task.Key, Spec: task.Spec, Revision: task.Revision,
+		Agent: chosenAgent(state.Projects[task.ProjectID], task), Prerequisites: prerequisiteResults(*state, task),
+		Worktree: filepath.Join(e.store.dataDir, "worktrees", id[:18]),
+		Branch:   "dashboard/" + branchPart(task.Spec.ID) + "-" + id[:12], Token: id, Created: nowMillis(), Updated: nowMillis(), Phase: phaseSetup}
+	state.Runs[id] = run
+	return run, nil
 }
 
 var branchCharacters = regexp.MustCompile(`[^a-z0-9_-]+`)
@@ -213,10 +238,10 @@ func taskReady(state State, task *Task) bool {
 	return run == nil || run.Phase == phaseSetup
 }
 
-func activeCounts(state State) (running, waiting int) {
+func activeCounts(state State) (running, waiting, occupied int) {
 	counted := map[string]bool{}
 	for key, session := range state.Sessions {
-		switch session.Status {
+		switch session.taskStatus() {
 		case SessionActive:
 			running++
 			counted[key] = true
@@ -231,12 +256,26 @@ func activeCounts(state State) (running, waiting int) {
 			running++
 		}
 	}
-	return running, waiting
+	occupied = running
+	for _, project := range state.Projects {
+		if turn := project.coordinationTurn(); turn != nil {
+			key := sessionKey(CodexAgent, turn.SessionID)
+			if !counted[key] {
+				// Retain the coordinator's slot while a native request can
+				// resume its turn without a separate dispatch.
+				occupied++
+				if session := state.Sessions[key]; session == nil || session.Status != SessionWaiting {
+					running++
+				}
+			}
+		}
+	}
+	return running, waiting, occupied
 }
 
 func remainingCapacity(state State) int {
-	running, _ := activeCounts(state)
-	return max(0, state.Settings.MaxConcurrent-running)
+	_, _, occupied := activeCounts(state)
+	return max(0, state.Settings.MaxConcurrent-occupied)
 }
 
 func (e *Engine) launch(ctx context.Context, run Run) {
@@ -295,13 +334,18 @@ func (e *Engine) launch(ctx context.Context, run Run) {
 				return &HoldError{Kind: "deferred", Reason: "The task's launch claim has changed"}
 			}
 			if !startAuthorized {
-				running, _ := activeCounts(*state)
-				if !state.Settings.DispatchEnabled || !state.Providers[run.Agent].Ready || running > state.Settings.MaxConcurrent ||
+				_, _, occupied := activeCounts(*state)
+				if !state.Settings.DispatchEnabled || !state.Providers[run.Agent].Ready || occupied > state.Settings.MaxConcurrent ||
 					stored.Phase != phaseStarting || task.Status != TODO || !task.Published ||
 					!run.Spec.equal(task.Spec) || len(prerequisites(*state, task)) != 0 ||
 					!slices.Equal(run.Prerequisites, prerequisiteResults(*state, task)) || state.tokenBudgetHold(run.Agent) != "" {
 					return &HoldError{Kind: "deferred", Reason: "The task is no longer eligible for automatic dispatch"}
 				}
+			}
+			if startAuthorized && session.Agent == CodexAgent && session.ID != "" && session.ID == stored.SessionID &&
+				stored.Phase != phaseStarting {
+				// A turn notification already updated the bound session.
+				return nil
 			}
 			stored.StartRequested, stored.Updated = true, nowMillis()
 			if session.ID == "" {
@@ -451,14 +495,15 @@ func (e *Engine) Retry(ctx context.Context, key string) error {
 
 type Board struct {
 	State
-	ProjectID     string            `json:"projectId,omitempty"`
-	Blocked       map[string]string `json:"blocked"`
-	Running       int               `json:"running"`
-	Waiting       int               `json:"waiting"`
-	Available     int               `json:"available"`
-	Ready         int               `json:"ready"`
-	DataDir       string            `json:"dataDir"`
-	WorkspacePath string            `json:"workspacePath"`
+	ProjectID        string            `json:"projectId,omitempty"`
+	Blocked          map[string]string `json:"blocked"`
+	ReviewInPlanning map[string]bool   `json:"reviewInPlanning"`
+	Running          int               `json:"running"`
+	Waiting          int               `json:"waiting"`
+	Available        int               `json:"available"`
+	Ready            int               `json:"ready"`
+	DataDir          string            `json:"dataDir"`
+	WorkspacePath    string            `json:"workspacePath"`
 }
 
 func (e *Engine) Board(ctx context.Context, projectID string) (Board, error) {
@@ -467,15 +512,19 @@ func (e *Engine) Board(ctx context.Context, projectID string) (Board, error) {
 		return Board{}, err
 	}
 	board := Board{State: state, ProjectID: projectID, Blocked: map[string]string{}, DataDir: e.store.dataDir,
-		WorkspacePath: filepath.Join(e.store.dataDir, workspaceName)}
-	board.Running, board.Waiting = activeCounts(state)
-	board.Available = remainingCapacity(state)
+		ReviewInPlanning: map[string]bool{}, WorkspacePath: filepath.Join(e.store.dataDir, workspaceName)}
+	var occupied int
+	board.Running, board.Waiting, occupied = activeCounts(state)
+	board.Available = max(0, state.Settings.MaxConcurrent-occupied)
 	for key, task := range state.Tasks {
 		if (projectID != "" && task.ProjectID != projectID) || (!task.Published && task.Source != "imported" && task.Status != InProgress && task.Status != Review) {
 			delete(board.Tasks, key)
 			continue
 		}
 		run := state.Runs[task.RunID]
+		if reason, openPlanning := projectReviewHold(state, task, run, state.Projects[task.ProjectID]); reason != "" {
+			board.Blocked[key], board.ReviewInPlanning[key] = reason, openPlanning
+		}
 		if repair := run.currentRepair(); repair != nil && repair.State != repairFinished &&
 			task.Status != Done && task.ReviewKind != "input" {
 			board.Blocked[key] = repair.outcome(state, task, run).Reason
@@ -506,6 +555,8 @@ func (e *Engine) Board(ctx context.Context, projectID string) (Board, error) {
 				board.Blocked[key] = "Ready · dispatch paused"
 			case agent != "" && !state.Providers[agent].Ready:
 				board.Blocked[key] = firstNonempty(state.Providers[agent].Reason, "Checking agent sign-in")
+			case needsAssignment(state, task):
+				board.Blocked[key] = assignmentHold(state, task, board.Available)
 			case board.Available == 0:
 				board.Blocked[key] = "Ready · waiting for a slot"
 			default:
@@ -526,6 +577,8 @@ type acceptance struct {
 	Deliverable      string `json:"deliverable"`
 	Handoff          string `json:"handoff"`
 	automatic        bool
+	projectReviewID  string
+	projectReviewer  string
 }
 
 func readyForApproval(task *Task) bool {
@@ -546,6 +599,11 @@ func (e *Engine) accept(ctx context.Context, key string, review acceptance) erro
 	var run *Run
 	if task != nil {
 		run = state.Runs[task.RunID]
+		if run != nil {
+			if session := state.Sessions[sessionKey(run.Agent, run.SessionID)]; session != nil && session.Input.pending() {
+				return errors.New("answer or cancel the pending question before approving")
+			}
+		}
 		if repair := run.currentRepair(); review.Approve && repair != nil && (review.RunID == "" || review.RunID == run.ID) {
 			if repair.State != repairFinished && (review.RunUpdated == nil ||
 				*review.RunUpdated == repair.ReviewUpdated || *review.RunUpdated == run.Updated) {
@@ -567,12 +625,7 @@ func (e *Engine) accept(ctx context.Context, key string, review acceptance) erro
 		return errors.New("there is no recorded run for this handoff")
 	}
 	project := state.Projects[task.ProjectID]
-	deliverable := strings.TrimSpace(review.Deliverable)
-	var accepted string
-	var response string
-	var evidence *completionEvidence
-	var applyIntegration func() error
-	var session *Session
+	automatic := review.automatic || review.projectReviewID != ""
 	if review.automatic {
 		if !automaticReviewCandidate(state, task, run) {
 			return errCompletionChanged
@@ -580,12 +633,17 @@ func (e *Engine) accept(ctx context.Context, key string, review acceptance) erro
 		if !currentPrerequisites(state, task, run) {
 			return errors.New("The task is held or its accepted prerequisites changed. Review this run against the current plan.")
 		}
-		session = state.Sessions[sessionKey(run.Agent, run.SessionID)]
-		response, err = e.workerCompletion(ctx, run, *session)
-		if err != nil {
-			return err
-		}
 	}
+	proof, err := e.approvalProjectReview(ctx, state, task, run, project, review)
+	if err != nil {
+		return err
+	}
+	deliverable := strings.TrimSpace(review.Deliverable)
+	var accepted string
+	var response string
+	var evidence *completionEvidence
+	var applyIntegration func() error
+	var session *Session
 	if review.Approve {
 		if run != nil {
 			session := state.Sessions[sessionKey(run.Agent, run.SessionID)]
@@ -601,7 +659,19 @@ func (e *Engine) accept(ctx context.Context, key string, review acceptance) erro
 				return errors.New("the project's integration branch is unavailable")
 			}
 			accepted, err = reviewedCommit(ctx, *project, run)
+			if review.automatic && project.coordinates() && (err != nil || accepted != "") {
+				// Planning Chat reviews Git results in coordinated projects.
+				return errCompletionChanged
+			}
+			if proof != nil && (err != nil || accepted != proof.Commit) {
+				return changedProjectResult("The worker checkout changed before integration. Review the current result.")
+			}
 			if err == nil && review.automatic {
+				session = state.Sessions[sessionKey(run.Agent, run.SessionID)]
+				response, err = e.workerCompletion(ctx, run, *session)
+				if err != nil {
+					return err
+				}
 				report, problem := readCompletion(response)
 				if problem == nil && strings.TrimSpace(report.HumanReview) != "" {
 					return fmt.Errorf("Human sign-off required: %s", report.HumanReview)
@@ -625,7 +695,7 @@ func (e *Engine) accept(ctx context.Context, key string, review acceptance) erro
 				switch {
 				case accepted != "":
 					var requiredParent string
-					if review.automatic {
+					if automatic {
 						requiredParent = run.Base
 					}
 					applyIntegration, err = prepareReviewIntegration(ctx, *project, accepted, requiredParent)
@@ -660,14 +730,28 @@ func (e *Engine) accept(ctx context.Context, key string, review acceptance) erro
 			return errCompletionChanged
 		}
 	}
+	if proof != nil {
+		if err := checkProjectReviewCommit(ctx, *project, run, proof); err != nil {
+			_ = e.updateProjectReview(ctx, run.ID, proof.ID, projectReviewStale, err.Error())
+			return err
+		}
+		if err := e.checkProjectReviewWorker(ctx, state, run, proof); err != nil {
+			return err
+		}
+		if automatic {
+			if err := e.checkProjectReviewPlanning(ctx, state, proof); err != nil {
+				return err
+			}
+		}
+	}
 	err = e.store.Change(ctx, func(state *State) error {
 		current := state.Tasks[key]
 		if current == nil || current.Status != Review || current.RunID != task.RunID ||
 			current.ReviewKind != task.ReviewKind || current.ProjectID != task.ProjectID {
 			return errors.New("the task changed while you were reviewing it")
 		}
-		if accepted != "" || review.automatic {
-			currentProject := state.Projects[current.ProjectID]
+		currentProject := state.Projects[current.ProjectID]
+		if accepted != "" || automatic {
 			if currentProject == nil || currentProject.IntegrationBranch != project.IntegrationBranch {
 				return errors.New("the integration branch changed while you were reviewing the task")
 			}
@@ -678,12 +762,16 @@ func (e *Engine) accept(ctx context.Context, key string, review acceptance) erro
 				return errors.New("the session changed while you were reviewing it")
 			}
 			latest := state.Sessions[sessionKey(stored.Agent, stored.SessionID)]
+			if latest != nil && latest.Input.pending() {
+				return errors.New("answer or cancel the pending question before approving")
+			}
 			if review.Approve && latest != nil && (latest.Status == SessionActive || latest.Status == SessionWaiting) {
 				return errors.New("finish the active turn and answer any pending requests before approving")
 			}
 			if review.automatic {
 				if !automaticReviewCandidate(*state, current, stored) || !currentTaskDefinition(*state, current, stored) ||
-					stored.SessionID != run.SessionID || latest.Updated != session.Updated {
+					stored.SessionID != run.SessionID || latest.Updated != session.Updated ||
+					currentProject.PlanningSession != project.PlanningSession || currentProject.PlanningAgent != project.PlanningAgent {
 					return errCompletionChanged
 				}
 				commit, err := reviewedCommit(ctx, *project, stored)
@@ -698,12 +786,38 @@ func (e *Engine) accept(ctx context.Context, key string, review acceptance) erro
 						return fmt.Errorf("the verified starting commit is no longer on the integration branch: %w", err)
 					}
 				}
-				if stored.ReviewDraft != nil && strings.TrimSpace(*stored.ReviewDraft) != "" {
-					review.Handoff = *stored.ReviewDraft
+			}
+			if proof != nil {
+				currentProof := stored.currentProjectReview()
+				if currentProof == nil || currentProof.ID != proof.ID || currentProof.Status != proof.Status ||
+					!currentProject.coordinates() || currentProject.PlanningSession != proof.SessionID {
+					return changedProjectResult("The project-agent review changed during approval")
 				}
-				if codex, ok := e.providers[CodexAgent].(*Codex); run.Agent == CodexAgent && ok && codex.completionPending(run.SessionID) {
+				if latest == nil || !finishedSession(*latest) {
+					return errors.New("finish the worker turn and answer its pending requests before accepting")
+				}
+				planning := state.Sessions[sessionKey(CodexAgent, proof.SessionID)]
+				if planning != nil && (planning.Input.pending() || planning.Status == SessionWaiting) {
+					return errors.New("answer the pending request in the pinned Planning Chat before approving")
+				}
+				if automatic && (requiresFinishedWorkReview(*state, currentProject) || !state.Settings.DispatchEnabled ||
+					currentProject.CodexApprovalReviewer != review.projectReviewer || !currentTaskDefinition(*state, current, stored) ||
+					planning == nil || !finishedSession(*planning)) {
 					return errCompletionChanged
 				}
+				if err := checkProjectReviewCommit(ctx, *currentProject, stored, proof); err != nil {
+					return err
+				}
+				currentProof.Status, currentProof.Reason = projectReviewAccepted, ""
+			}
+			if codex, ok := e.providers[CodexAgent].(*Codex); ok && (automatic || proof != nil) {
+				if (run.Agent == CodexAgent && codex.completionPending(run.SessionID)) ||
+					(review.projectReviewID != "" && codex.completionPending(proof.SessionID)) {
+					return errCompletionChanged
+				}
+			}
+			if automatic && stored.ReviewDraft != nil && strings.TrimSpace(*stored.ReviewDraft) != "" {
+				review.Handoff = *stored.ReviewDraft
 			}
 			if applyIntegration != nil {
 				if err := applyIntegration(); err != nil {
@@ -734,8 +848,12 @@ func (e *Engine) accept(ctx context.Context, key string, review acceptance) erro
 
 func (e *Engine) acceptanceRepair(ctx context.Context, project Project, task *Task, run *Run, review acceptance, failure *approvalFailure) error {
 	var draft *string
-	if !review.automatic {
+	if !review.automatic && review.projectReviewID == "" {
 		draft = &review.Handoff
+	}
+	if proof := run.currentProjectReview(); proof != nil && (review.projectReviewID == proof.ID ||
+		(proof.Status == projectReviewManual && proof.RunUpdated == run.Updated)) {
+		failure.ProjectReviewID = proof.ID
 	}
 	return e.queueApprovalRepair(ctx, project, task, run, draft, failure, review.automatic)
 }

@@ -3,6 +3,7 @@ package runnerplatform
 import (
 	"context"
 	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net"
@@ -16,6 +17,8 @@ import (
 	"github.com/Microsoft/go-winio"
 	"golang.org/x/sys/windows"
 )
+
+const runnerPipePrefix = `\\.\pipe\agent-dashboard-`
 
 func lockFile(file *os.File) error {
 	err := windows.LockFileEx(windows.Handle(file.Fd()), windows.LOCKFILE_EXCLUSIVE_LOCK|windows.LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &windows.Overlapped{})
@@ -65,7 +68,7 @@ func ListenRunner(dataDir string, _ string) (net.Listener, func(), error) {
 	if _, err := rand.Read(nonce[:]); err != nil {
 		return nil, nil, err
 	}
-	pipe := fmt.Sprintf(`\\.\pipe\agent-dashboard-%x`, nonce)
+	pipe := runnerPipePrefix + hex.EncodeToString(nonce[:])
 	private := "D:P(A;;GA;;;" + sid.String() + ")"
 	listener, err := winio.ListenPipe(pipe, &winio.PipeConfig{SecurityDescriptor: private})
 	if err != nil {
@@ -82,6 +85,22 @@ func ListenRunner(dataDir string, _ string) (net.Listener, func(), error) {
 		_ = listener.Close()
 		_ = os.Remove(endpoint)
 	}, nil
+}
+
+func DialRunner(ctx context.Context, dataDir string) (net.Conn, error) {
+	endpoint, err := os.ReadFile(filepath.Join(dataDir, "runner.endpoint"))
+	if err != nil {
+		return nil, err
+	}
+	pipe := string(endpoint)
+	nonce, ok := strings.CutPrefix(pipe, runnerPipePrefix)
+	if !ok || len(nonce) != 32 {
+		return nil, errors.New("the runner pipe endpoint is invalid")
+	}
+	if _, err := hex.DecodeString(nonce); err != nil {
+		return nil, errors.New("the runner pipe endpoint is invalid")
+	}
+	return winio.DialPipeContext(ctx, pipe)
 }
 
 func publishPipe(endpoint, pipe, private string) error {

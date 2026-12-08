@@ -2,13 +2,16 @@
 
 const assert = require('node:assert/strict');
 const fs = require('node:fs/promises');
+const http = require('node:http');
 const path = require('node:path');
-const { execFileSync } = require('node:child_process');
+const { execFile, execFileSync } = require('node:child_process');
+const { promisify } = require('node:util');
 const { chromium } = require('playwright-core');
 const vscode = require('vscode');
 
 const draft = '# Test project\n\n## Tasks\n\n### TEST-01 Sample task\n\nDraft text.\n\n#### Acceptance criteria\n\n- The test passes.\n';
 const importedFixtureId = '2b31aad7-18c5-41aa-a7f8-6b64c8a61c24';
+const originatingCodexChat = 'ae6fd129-c8ca-418b-b1cd-32e0c9008792';
 const reviewSetting = 'agentDashboard.requireReviewOfFinishedWork';
 const reviewShortcut = 'Require Review of Finished Work';
 
@@ -257,6 +260,126 @@ async function verifyBoardLaunchers(page, document) {
   assert.equal(await sidebar.getByRole('button', { name: 'Open Board', exact: true }).count(), 0);
   const statusBar = page.locator('[id="workbench.parts.statusbar"]');
   assert.equal(await statusBar.getByText('Agent Dashboard', { exact: true }).count(), 0);
+}
+
+async function verifyChatIntakeWorkbench(runner, first, second) {
+  const browser = await connectWorkbench();
+  try {
+    await fs.writeFile(path.join(first, 'PLAN.md'), draft);
+    const project = await runner.call('register', { path: first, agent: 'codex' });
+    await vscode.commands.executeCommand('agentDashboard.openGlobalBoard');
+    const { page, frame } = await findBoard(browser);
+    await publishPlan(frame, project.name);
+    const launch = await verifyCodexChatIntake(runner, page, frame, project);
+    console.log('Packaged Codex chat intake and skill lifecycle passed');
+
+    const { adoptionUrl } = chatIntake(launch, second, 'status');
+    assert.ok(adoptionUrl?.startsWith('vscode://local-agent-tools.agent-dashboard/adopt?'));
+    await verifyAdoptionLink(browser, adoptionUrl, 'Tool planning chat');
+    await assert.rejects(fs.access(path.join(second, 'PLAN.md')), { code: 'ENOENT' });
+    console.log('Packaged chat adoption link passed');
+  } finally {
+    await browser.close();
+  }
+}
+
+async function verifyWorkerInputWorkbench(runner, directory, socket) {
+  await fs.writeFile(path.join(directory, 'PLAN.md'), draft);
+  const project = await runner.call('register', { path: directory, agent: 'codex' });
+  const { revision } = await runner.call('preview', { projectId: project.id });
+  await runner.call('publish', { projectId: project.id, revision });
+  await runner.call('settings', { settings: { maxConcurrent: 1, dispatchEnabled: true } });
+  const key = `${project.id}:TEST-01`;
+  const browser = await connectWorkbench();
+  try {
+    const show = async scope => {
+      await vscode.commands.executeCommand(scope === 'global' ? 'agentDashboard.openGlobalBoard' : 'agentDashboard.openBoard');
+      let view;
+      const id = scope === 'global' ? '' : project.id;
+      await until(async () => {
+        view = await findBoard(browser);
+        return view.frame.locator(`body[data-project-id="${id}"]`).isVisible();
+      }, `the ${scope} board did not open`);
+      return view;
+    };
+    const checkQuestion = async (scope, column, question, screenshot) => {
+      const { frame, page } = await show(scope);
+      const card = lane(frame, project.name).locator(`.column.${column} article.card`);
+      await card.getByText(question, { exact: false }).waitFor();
+      if (column === 'in_progress') await card.getByText('Needs input', { exact: true }).waitFor();
+      await card.getByRole('button', { name: column === 'review' ? 'Review' : 'Details', exact: true }).click();
+      const dialog = frame.getByRole('dialog', { name: 'Sample task' });
+      await dialog.getByRole('heading', { name: 'Pending requests' }).waitFor();
+      await dialog.locator('.request').getByText(question).waitFor();
+      assert.equal(await dialog.getByRole('button', { name: 'Approve', exact: true }).count(), 0);
+      if (screenshot) await capture(page, screenshot);
+      return dialog;
+    };
+    const close = dialog => dialog.getByRole('button', { name: 'Close details' }).click();
+    const native = 'Which desktop should the test app use?';
+    await close(await checkQuestion('global', 'review', native, 'worker-input-native.png'));
+    let dialog = await checkQuestion('project', 'review', native);
+    const initial = await runner.call('board');
+    await dialog.locator('.request').getByRole('combobox').selectOption('Desktop 2');
+    await dialog.getByRole('button', { name: 'Send Answers' }).click();
+    await dialog.getByRole('heading', { name: 'Pending requests' }).waitFor({ state: 'hidden' });
+    await dialog.getByText('functions request_user_input_async', { exact: true }).waitFor();
+    await close(dialog);
+
+    await advanceInputFixture(socket);
+    const fallback = 'Can you confirm the test app is assigned to Desktop 2 in the Dock?';
+    await close(await checkQuestion('project', 'review', fallback));
+    dialog = await checkQuestion('global', 'review', fallback, 'worker-input-fallback.png');
+    await dialog.getByRole('textbox', { name: 'Answer' }).fill('Desktop 2 is assigned.');
+    await dialog.getByRole('button', { name: 'Send Reply', exact: true }).click();
+    await dialog.getByRole('heading', { name: 'Pending requests' }).waitFor({ state: 'hidden' });
+    await advanceInputFixture(socket);
+    await dialog.locator('.request').getByText('Which board should I check first?', { exact: true }).waitFor();
+    await close(dialog);
+
+    const active = 'Which board should I check first?';
+    await close(await checkQuestion('global', 'in_progress', active));
+    dialog = await checkQuestion('project', 'in_progress', active, 'worker-input-active.png');
+    const state = await runner.call('board');
+    assert.equal(state.tasks[key].runId, initial.tasks[key].runId);
+    assert.equal(state.runs[state.tasks[key].runId].sessionId, 'ade-39-fixture-thread');
+    assert.equal(state.running, 1);
+    assert.equal(state.available, 0);
+    await dialog.getByRole('textbox', { name: 'Answer' }).fill('Global first.');
+    await dialog.getByRole('button', { name: 'Send Reply', exact: true }).click();
+    await dialog.getByRole('heading', { name: 'Pending requests' }).waitFor({ state: 'hidden' });
+    await dialog.getByText('The checks are running. Could they finish before lunch?', { exact: true }).waitFor();
+    await close(dialog);
+    const { frame } = await show('global');
+    const card = lane(frame, project.name).locator('.column.in_progress article.card');
+    await card.getByRole('button', { name: 'Details', exact: true }).waitFor();
+    assert.equal(await card.getByText('Needs input', { exact: true }).count(), 0);
+
+    await advanceInputFixture(socket);
+    dialog = await checkQuestion('global', 'in_progress', 'Should I capture a second screenshot?');
+    await dialog.getByRole('button', { name: 'Cancel Question', exact: true }).click();
+    await dialog.getByRole('button', { name: 'Approve', exact: true }).waitFor();
+    await close(dialog);
+    const projectView = await show('project');
+    await lane(projectView.frame, project.name).locator('.column.review article.card')
+      .getByText('Ready for validation', { exact: true }).waitFor();
+    console.log('Global and Project Boards passed native, fallback, active and canceled worker input');
+  } finally {
+    await browser.close();
+  }
+}
+
+function advanceInputFixture(socketPath) {
+  return new Promise((resolve, reject) => {
+    const request = http.request({ socketPath, path: '/advance', method: 'POST', timeout: 3000 }, response => {
+      response.resume();
+      if (response.statusCode === 200) resolve();
+      else reject(new Error(`Codex fixture advance failed with HTTP ${response.statusCode}`));
+    });
+    request.on('error', reject);
+    request.on('timeout', () => request.destroy(new Error('Codex fixture advance timed out')));
+    request.end();
+  });
 }
 
 async function verifyWorkbench(runner, first, second, currentVersion) {
@@ -772,6 +895,27 @@ async function verifyAdoptionImport(runner, browser, folder) {
   return project;
 }
 
+async function verifyAdoptionLink(browser, adoptionUrl, chat) {
+  await promisify(execFile)(path.join(vscode.env.appRoot, 'bin', 'code'), [
+    '--user-data-dir', process.env.AGENT_DASHBOARD_TEST_PROFILE, '--open-url', adoptionUrl
+  ], { timeout: 20000 });
+
+  // VS Code can send the external URI to the project window that last had native focus.
+  let picker;
+  await until(async () => {
+    for (const page of browser.contexts().flatMap(context => context.pages())) {
+      const current = page.locator('.quick-input-widget');
+      if (await current.getByText(chat, { exact: true }).isVisible()) {
+        picker = current;
+        return true;
+      }
+    }
+    return false;
+  }, 'the chat adoption link did not offer the matching planning chat');
+  await picker.locator('input:visible').press('Escape');
+  await picker.waitFor({ state: 'hidden' });
+}
+
 async function adoptFolder(browser, folder, chat) {
   await vscode.commands.executeCommand('agentDashboard.openGlobalBoard');
   const { page, frame } = await findBoard(browser);
@@ -950,6 +1094,78 @@ async function verifyTaskIntake(frame, project, plan) {
   await card.waitFor({ state: 'detached' });
 }
 
+function chatIntake({ executable, dataDir }, directory, mode, task) {
+  return JSON.parse(execFileSync(executable, ['chat-intake', '--data-dir', dataDir, mode], {
+    cwd: directory, env: { ...process.env, CODEX_THREAD_ID: originatingCodexChat },
+    input: task && JSON.stringify(task), encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe']
+  }));
+}
+
+async function verifyCodexChatIntake(runner, page, frame, project) {
+  const plan = path.join(project.path, 'PLAN.md');
+  const original = await fs.readFile(plan, 'utf8');
+  const profile = process.env.CODEX_HOME;
+  const otherSkill = path.join(profile, 'skills', 'unrelated');
+  const skill = path.join(profile, 'skills', 'agent-dashboard-intake');
+  const manifest = path.join(skill, 'SKILL.md');
+  const runnerFile = path.join(skill, 'runner.json');
+  await fs.mkdir(otherSkill, { recursive: true });
+  const preserved = new Map([
+    [path.join(profile, 'config.toml'), 'model = "fixture"\n'],
+    [path.join(profile, 'hooks.json'), '{"hooks":{}}\n'],
+    [path.join(otherSkill, 'SKILL.md'), 'Other user skill.\n'],
+    [path.join(project.path, 'AGENTS.md'), 'Keep these project instructions.\n']
+  ]);
+  for (const [filename, content] of preserved) await fs.writeFile(filename, content);
+  await fs.access(path.join(project.path, 'docs'));
+  await assert.rejects(fs.access(path.join(project.path, 'scripts')), { code: 'ENOENT' });
+  const setup = async label => {
+    const command = vscode.commands.executeCommand('agentDashboard.chatIntakeSetup');
+    await page.locator('.quick-input-widget').getByText(label, { exact: true }).click();
+    await command;
+  };
+  const request = {
+    request: 'Investigate why the report takes so long.', title: 'Investigate slow reports',
+    description: 'Measure the slow report queries.', acceptance: ['Record query timings and the slowest query.']
+  };
+  let launch;
+  try {
+    await setup('Enable');
+    assert.match(await fs.readFile(manifest, 'utf8'), /name: agent-dashboard-intake/);
+    launch = JSON.parse(await fs.readFile(runnerFile, 'utf8'));
+    assert.equal(launch.dataDir, await fs.realpath(runner.dataDir));
+    await setup('Verify');
+    await page.getByText(/Codex Chat Intake is ready/).first().waitFor();
+
+    const directory = path.join(project.path, 'docs');
+    const before = chatIntake(launch, directory, 'status');
+    assert.equal(before.project.id, project.id);
+    assert.equal(before.cards.length, 1);
+    const { card } = chatIntake(launch, directory, 'capture', request);
+    assert.match(card.spec.id, /^CHAT-/);
+    assert.equal(card.spec.originSession, originatingCodexChat);
+    assert.equal(card.status, 'todo');
+    assert.equal(chatIntake(launch, directory, 'capture', request).card.key, card.key);
+    const item = lane(frame, project.name).locator('.column.todo article.card').filter({ hasText: card.spec.id });
+    await item.getByRole('button', { name: request.title, exact: true }).waitFor();
+    await item.getByRole('button', { name: 'Details', exact: true }).click();
+    const details = frame.getByRole('dialog', { name: request.title, exact: true });
+    assert.equal(await details.getByRole('button', { name: 'Open Originating Codex Chat' }).getAttribute('title'), originatingCodexChat);
+    await details.getByRole('button', { name: 'Close details' }).click();
+
+    await setup('Disable');
+    await assert.rejects(fs.access(manifest), { code: 'ENOENT' });
+    await assert.rejects(fs.access(runnerFile), { code: 'ENOENT' });
+    assert.throws(() => chatIntake(launch, directory, 'capture', request), /enable Codex Chat Intake/);
+    assert.equal(chatIntake(launch, directory, 'status').cards.length, 2);
+    for (const [filename, content] of preserved) assert.equal(await fs.readFile(filename, 'utf8'), content);
+  } finally {
+    await fs.writeFile(plan, original);
+  }
+  await publishPlan(frame, project.name);
+  return launch;
+}
+
 async function checkPlan(frame, project) {
   await lane(frame, project).getByRole('button', { name: 'Check Plan', exact: true }).click();
   const dialog = frame.getByRole('dialog', { name: 'Plan Preview' });
@@ -995,4 +1211,7 @@ async function until(condition, message = 'the real VS Code webview did not load
   assert.fail(message);
 }
 
-module.exports = { verifyLauncherSmoke, verifyPackageSmoke, verifyWorkbench, verifyPlanningReopen, verifyReviewPolicy, verifyReviewWorktree, until, importedFixtureId };
+module.exports = {
+  verifyLauncherSmoke, verifyChatIntakeWorkbench, verifyPackageSmoke, verifyWorkerInputWorkbench,
+  verifyWorkbench, verifyPlanningReopen, verifyReviewPolicy, verifyReviewWorktree, until, importedFixtureId
+};

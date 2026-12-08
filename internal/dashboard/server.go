@@ -63,6 +63,7 @@ func Serve(ctx context.Context, options ServerOptions) error {
 		CodexSocket: filepath.Join(socketDir, "codex.sock"), CodexDaemonSocket: codexDaemonSocket(),
 		Codex: runnerplatform.Executable(CodexAgent, options.Codex), Claude: runnerplatform.Executable(ClaudeAgent, options.Claude)}
 	engine := NewEngine(store, ProviderConfig{DataDir: dataDir, SocketDir: socketDir, Codex: runtime.Codex, Claude: runtime.Claude})
+	engine.executable = options.Executable
 	api := &localAPI{engine: engine, runtime: runtime, executable: options.Executable, stop: cancel}
 	server := &http.Server{Handler: api, ReadHeaderTimeout: 3 * time.Second, IdleTimeout: 12 * time.Second, MaxHeaderBytes: 8192}
 	loopDone := make(chan struct{})
@@ -98,24 +99,27 @@ type localAPI struct {
 }
 
 type apiRequest struct {
-	Action                string   `json:"action"`
-	ProjectID             string   `json:"projectId"`
-	TaskID                string   `json:"taskId"`
-	TaskKey               string   `json:"taskKey"`
-	TargetKey             string   `json:"targetKey"`
-	Path                  string   `json:"path"`
-	Agent                 string   `json:"agent"`
-	Title                 string   `json:"title"`
-	SessionID             string   `json:"sessionId"`
-	Replace               bool     `json:"replace"`
-	Revision              string   `json:"revision"`
-	Branch                string   `json:"branch"`
-	Settings              Settings `json:"settings"`
-	Reply                 Reply    `json:"reply"`
-	RepairID              string   `json:"repairId"`
-	CodexApprovalReviewer string   `json:"codexApprovalReviewer"`
-	RefreshCost           bool     `json:"refreshCost"`
-	Instructions          string   `json:"instructions"`
+	Action                string               `json:"action"`
+	ProjectID             string               `json:"projectId"`
+	TaskID                string               `json:"taskId"`
+	TaskKey               string               `json:"taskKey"`
+	TargetKey             string               `json:"targetKey"`
+	Path                  string               `json:"path"`
+	Agent                 string               `json:"agent"`
+	Title                 string               `json:"title"`
+	SessionID             string               `json:"sessionId"`
+	AssignmentID          string               `json:"assignmentId"`
+	Replace               bool                 `json:"replace"`
+	Revision              string               `json:"revision"`
+	Branch                string               `json:"branch"`
+	Settings              Settings             `json:"settings"`
+	Reply                 Reply                `json:"reply"`
+	RepairID              string               `json:"repairId"`
+	CodexApprovalReviewer string               `json:"codexApprovalReviewer"`
+	RefreshCost           bool                 `json:"refreshCost"`
+	Instructions          string               `json:"instructions"`
+	Capture               *chatTaskRequest     `json:"capture,omitempty"`
+	Review                *projectReviewReport `json:"review,omitempty"`
 	reviewPolicyUpdate
 	acceptance
 }
@@ -181,6 +185,23 @@ func (api *localAPI) invoke(ctx context.Context, in apiRequest) (any, error) {
 			e.Signal()
 		}
 		return task, err
+	case "claimAssignment":
+		return e.claimAssignment(ctx, in.Path, in.SessionID, in.AssignmentID, in.TaskID)
+	case "submitProjectReview":
+		return e.submitProjectReview(ctx, in.Path, in.SessionID, in.AssignmentID, in.TaskID, in.Review)
+	case "chatIntake":
+		if in.Capture == nil {
+			return e.chatStatus(ctx, in.Path, in.SessionID)
+		}
+		installed, err := os.Stat(filepath.Join(e.store.dataDir, "skills", "agent-dashboard-intake", "SKILL.md"))
+		if err != nil || !installed.Mode().IsRegular() {
+			return nil, errors.New("enable Codex Chat Intake in Agent Dashboard before capturing requests")
+		}
+		result, changed, err := e.store.captureChatTask(ctx, in.Path, in.SessionID, *in.Capture)
+		if err == nil && changed {
+			e.Signal()
+		}
+		return result, err
 	case "settings":
 		return nil, e.Settings(ctx, in.Settings)
 	case "reviewPolicy":

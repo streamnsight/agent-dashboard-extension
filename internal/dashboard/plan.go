@@ -38,11 +38,13 @@ type TaskSpec struct {
 	Dependencies []string `json:"dependencies"`
 	Agent        string   `json:"agent,omitempty"`
 	Hold         string   `json:"hold,omitempty"`
+
+	OriginSession string `json:"originSession,omitempty"`
 }
 
 func (s TaskSpec) equal(other TaskSpec) bool {
 	return s.ID == other.ID && s.Title == other.Title && s.Description == other.Description &&
-		s.Agent == other.Agent && s.Hold == other.Hold && slices.Equal(s.Acceptance, other.Acceptance) &&
+		s.Agent == other.Agent && s.Hold == other.Hold && s.OriginSession == other.OriginSession && slices.Equal(s.Acceptance, other.Acceptance) &&
 		slices.Equal(s.Dependencies, other.Dependencies)
 }
 
@@ -56,21 +58,28 @@ type Draft struct {
 	Revision string      `json:"revision"`
 	Tasks    []TaskSpec  `json:"tasks"`
 	Issues   []PlanIssue `json:"issues"`
+
+	tasksLine   int
+	insertAfter int
+	taskLines   map[string]taskLines
 }
 
 var taskHeading = regexp.MustCompile(`^([A-Za-z0-9][A-Za-z0-9_-]{0,79}):?\s+(.+)$`)
 var listItem = regexp.MustCompile(`^(?:[-*+] |[0-9]+[.)] )(.+)$`)
+var codexChatID = regexp.MustCompile(`^[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$`)
+
+type taskLines struct{ first, last int }
 
 type draftTask struct {
 	TaskSpec
-	line        int
+	taskLines
 	description []string
 	metadata    map[string]bool
 	criteria    bool
 }
 
 func ParsePlan(content []byte) Draft {
-	draft := Draft{Revision: revisionOf(content), Tasks: []TaskSpec{}, Issues: []PlanIssue{}}
+	draft := Draft{Revision: revisionOf(content), Tasks: []TaskSpec{}, Issues: []PlanIssue{}, taskLines: map[string]taskLines{}}
 	if !utf8.Valid(content) {
 		draft.Issues = append(draft.Issues, PlanIssue{Line: 1, Reason: "Save the plan as UTF-8."})
 		return draft
@@ -79,7 +88,8 @@ func ParsePlan(content []byte) Draft {
 	var task *draftTask
 	var inTasks, sawTasks, inComment bool
 	var fence string
-	for index, raw := range strings.Split(string(content), "\n") {
+	lines := strings.Split(string(content), "\n")
+	for index, raw := range lines {
 		line, number := strings.TrimSpace(raw), index+1
 		if inComment || strings.HasPrefix(line, "<!--") {
 			inComment = !strings.Contains(line, "-->")
@@ -91,6 +101,7 @@ func ParsePlan(content []byte) Draft {
 			}
 			if inTasks && task != nil && !task.criteria {
 				task.description = append(task.description, strings.TrimRight(raw, "\r"))
+				task.last = number
 			}
 			continue
 		}
@@ -98,13 +109,20 @@ func ParsePlan(content []byte) Draft {
 			fence = line[:3]
 			if inTasks && task != nil && !task.criteria {
 				task.description = append(task.description, line)
+				task.last = number
 			}
 			continue
 		}
 		if strings.HasPrefix(line, "## ") || strings.HasPrefix(line, "# ") {
+			if inTasks && draft.insertAfter == 0 {
+				draft.insertAfter = index
+			}
 			inTasks = strings.EqualFold(line, "## Tasks")
 			if inTasks && sawTasks {
 				draft.issue(number, "", "Use one Tasks section per project.")
+			}
+			if inTasks && !sawTasks {
+				draft.tasksLine = number
 			}
 			sawTasks = sawTasks || inTasks
 			task = nil
@@ -121,7 +139,10 @@ func ParsePlan(content []byte) Draft {
 				continue
 			}
 			title := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(match[2]), "- "))
-			task = &draftTask{TaskSpec: TaskSpec{ID: match[1], Title: title}, line: number, metadata: map[string]bool{}}
+			if draft.insertAfter == 0 {
+				draft.insertAfter = index
+			}
+			task = &draftTask{TaskSpec: TaskSpec{ID: match[1], Title: title}, taskLines: taskLines{number, number}, metadata: map[string]bool{}}
 			items = append(items, task)
 			continue
 		}
@@ -130,20 +151,23 @@ func ParsePlan(content []byte) Draft {
 		}
 		if strings.EqualFold(line, "#### Acceptance criteria") {
 			task.criteria = true
+			task.last = number
 			continue
 		}
 		if item := listItem.FindStringSubmatch(line); item != nil {
 			if task.criteria {
 				task.Acceptance = append(task.Acceptance, strings.TrimSpace(item[1]))
+				task.last = number
 				continue
 			}
 			field, value, _ := strings.Cut(item[1], ":")
 			field, value = strings.ToLower(strings.TrimSpace(field)), strings.TrimSpace(value)
-			if field == "depends on" || field == "agent" || field == "hold" {
+			if field == "depends on" || field == "agent" || field == "hold" || field == "codex chat" {
 				if task.metadata[field] {
 					draft.issue(number, task.ID, "Specify "+field+" once.")
 				}
 				task.metadata[field] = true
+				task.last = number
 				switch {
 				case field == "agent":
 					task.Agent = strings.ToLower(value)
@@ -154,6 +178,11 @@ func ParsePlan(content []byte) Draft {
 					task.Hold = value
 					if value == "" {
 						draft.issue(number, task.ID, "Describe what needs to be resolved in the hold reason.")
+					}
+				case field == "codex chat":
+					task.OriginSession = strings.ToLower(value)
+					if !codexChatID.MatchString(value) {
+						draft.issue(number, task.ID, "Use the originating Codex chat ID.")
 					}
 				case value != "" && !strings.EqualFold(value, "none"):
 					for _, id := range strings.Fields(strings.ReplaceAll(value, ",", " ")) {
@@ -168,28 +197,34 @@ func ParsePlan(content []byte) Draft {
 		}
 		if !task.criteria {
 			task.description = append(task.description, strings.TrimRight(raw, "\r"))
+			if line != "" {
+				task.last = number
+			}
 		}
 	}
 	if !sawTasks {
 		draft.issue(1, "", "Add a ## Tasks section.")
+	} else if draft.insertAfter == 0 {
+		draft.insertAfter = len(lines)
 	}
 	byID := make(map[string]*draftTask, len(items))
 	for _, item := range items {
 		item.Description = strings.TrimSpace(strings.Join(item.description, "\n"))
 		if byID[item.ID] != nil {
-			draft.issue(item.line, item.ID, "This task ID is already used in this plan.")
+			draft.issue(item.first, item.ID, "This task ID is already used in this plan.")
 			continue
 		}
 		byID[item.ID] = item
 		if item.Title == "" || (item.Hold == "" && (item.Description == "" || len(item.Acceptance) == 0)) {
-			draft.issue(item.line, item.ID, "Provide a title, description, and at least one acceptance criterion.")
+			draft.issue(item.first, item.ID, "Provide a title, description, and at least one acceptance criterion.")
 		}
+		draft.taskLines[item.ID] = item.taskLines
 		draft.Tasks = append(draft.Tasks, item.TaskSpec)
 	}
 	for _, item := range items {
 		for _, id := range item.Dependencies {
 			if byID[id] == nil {
-				draft.issue(item.line, item.ID, fmt.Sprintf("Prerequisite %s is missing from this plan.", id))
+				draft.issue(item.first, item.ID, fmt.Sprintf("Prerequisite %s is missing from this plan.", id))
 			}
 		}
 	}
@@ -199,7 +234,7 @@ func ParsePlan(content []byte) Draft {
 		marks[item.ID] = 1
 		for _, id := range item.Dependencies {
 			if marks[id] == 1 {
-				draft.issue(item.line, item.ID, "Dependency cycle through "+id+".")
+				draft.issue(item.first, item.ID, "Dependency cycle through "+id+".")
 			} else if dependency := byID[id]; dependency != nil && marks[id] == 0 {
 				visit(dependency)
 			}

@@ -8,6 +8,10 @@
 - Keep unsettled work visible with `- Hold: reason` above the acceptance criteria. Give the item a stable ID and title. The description and acceptance criteria can be filled in when the missing information is available. Remove the hold and publish the revised task when it is ready to dispatch.
 - For a planning request, save the draft and ask the user to click **Check Plan**. Fix any reported issues in `PLAN.md`. The user reviews the preview and clicks **Publish Plan** when ready to activate the tasks.
 
+## Codex chat intake
+
+Use **Agent Dashboard: Set Up Codex Chat Intake** in VS Code to enable and verify the `$agent-dashboard-intake` user skill. Return to your existing Codex chat in the enrolled project. The skill records actionable feature requests, bugs, and investigations in the registered `PLAN.md` and reports each card ID before work starts. Use that ID for follow-ups. The same setup command lets you disable the skill.
+
 ```markdown
 ## Tasks
 

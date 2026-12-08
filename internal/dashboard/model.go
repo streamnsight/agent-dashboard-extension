@@ -28,16 +28,17 @@ func (s Settings) codexWorkspaceCreditsAllowed() bool {
 }
 
 type Project struct {
-	ID                    string              `json:"id"`
-	Name                  string              `json:"name"`
-	Path                  string              `json:"path"`
-	DefaultAgent          string              `json:"defaultAgent"`
-	IntegrationBranch     string              `json:"integrationBranch,omitempty"`
-	Revision              string              `json:"revision,omitempty"`
-	PlanningAgent         string              `json:"planningAgent,omitempty"`
-	PlanningSession       string              `json:"planningSession,omitempty"`
-	CodexApprovalReviewer string              `json:"codexApprovalReviewer"`
-	ReviewPolicy          projectReviewPolicy `json:"reviewPolicy"`
+	ID                    string               `json:"id"`
+	Name                  string               `json:"name"`
+	Path                  string               `json:"path"`
+	DefaultAgent          string               `json:"defaultAgent"`
+	IntegrationBranch     string               `json:"integrationBranch,omitempty"`
+	Revision              string               `json:"revision,omitempty"`
+	PlanningAgent         string               `json:"planningAgent,omitempty"`
+	PlanningSession       string               `json:"planningSession,omitempty"`
+	CodexApprovalReviewer string               `json:"codexApprovalReviewer"`
+	Coordination          *projectCoordination `json:"coordination,omitempty"`
+	ReviewPolicy          projectReviewPolicy  `json:"reviewPolicy"`
 }
 
 type Task struct {
@@ -85,6 +86,7 @@ type Run struct {
 	Deliverable    string               `json:"deliverable,omitempty"`
 	Handoff        string               `json:"handoff,omitempty"`
 	Prerequisites  []PrerequisiteResult `json:"prerequisites,omitempty"`
+	Assignment     string               `json:"assignment,omitempty"`
 	AcceptedAt     int64                `json:"acceptedAt,omitempty"`
 	TokensUsed     int64                `json:"tokensUsed,omitempty"`
 
@@ -92,6 +94,7 @@ type Run struct {
 	ReviewDraft     *string             `json:"reviewDraft,omitempty"`
 	Completion      *completionEvidence `json:"completion,omitempty"`
 	CompletionIssue string              `json:"completionIssue,omitempty"`
+	ProjectReviews  []projectReview     `json:"projectReviews,omitempty"`
 
 	// This run was linked or resumed with an explicit task association.
 	ExplicitAssociation bool `json:"explicitAssociation,omitempty"`
@@ -115,6 +118,8 @@ type Session struct {
 	PID          int    `json:"pid,omitempty"`
 	FromHook     bool   `json:"fromHook,omitempty"`
 	QuotaLimited bool   `json:"quotaLimited,omitempty"`
+
+	Input *codexInput `json:"input,omitempty"`
 }
 
 const (

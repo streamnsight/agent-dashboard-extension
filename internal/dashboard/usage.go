@@ -4,7 +4,6 @@ import (
 	"cmp"
 	"context"
 	"log/slog"
-	"math"
 	"slices"
 	"time"
 )
@@ -43,6 +42,21 @@ func (c *Codex) recordTokenUsage(threadID, turnID string, totals codexTokenTotal
 	defer cancel()
 	advanced := false
 	err := c.store.Change(ctx, func(state *State) error {
+		for _, project := range state.Projects {
+			turn := project.coordinationTurn()
+			if turn == nil || turn.SessionID != threadID || turn.Phase == coordinationReserved || turnID == "" {
+				continue
+			}
+			if turn.NativeID == turnID {
+				advanced = addCoordinationUsage(state, turn, total)
+			} else if turn.NativeID == "" {
+				if turn.EarlyUsage == nil {
+					turn.EarlyUsage = map[string]int64{}
+				}
+				turn.EarlyUsage[turnID] = max(turn.EarlyUsage[turnID], total)
+			}
+			return nil
+		}
 		for _, run := range state.Runs {
 			if run.Agent != CodexAgent || run.Imported || run.SessionID != threadID {
 				continue
@@ -70,7 +84,7 @@ func (c *Codex) recordTokenUsage(threadID, turnID string, totals codexTokenTotal
 				usage.Reported, usage.TokenBreakdown = true, totals.TokenBreakdown
 			}
 			if total > run.TokensUsed {
-				state.BudgetTokensUsed += min(total-run.TokensUsed, math.MaxInt64-state.BudgetTokensUsed)
+				state.addBudgetTokens(total - run.TokensUsed)
 				run.TokensUsed = total
 				advanced = true
 			}

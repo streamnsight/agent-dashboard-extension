@@ -56,6 +56,12 @@ func (e *Engine) Planning(ctx context.Context, projectID, agent, id, instruction
 			if reason := planningConflicts(*state, projectID)[key]; reason != "" {
 				return errors.New(reason)
 			}
+			if project.PlanningSession != session.ID || project.PlanningAgent != session.Agent {
+				if project.coordinationTurn() != nil {
+					return errors.New("finish the current assignment turn before replacing the pinned Planning Chat")
+				}
+				project.Coordination = nil
+			}
 			if id != "" {
 				if current == nil {
 					return errors.New("the selected local session is unavailable")
@@ -74,6 +80,9 @@ func (e *Engine) Planning(ctx context.Context, projectID, agent, id, instruction
 			state.Sessions[key] = &session
 			return nil
 		})
+		if err == nil {
+			e.Signal()
+		}
 		return session, err
 	}
 	if id != "" {
@@ -170,6 +179,9 @@ func (e *Engine) detailsForRun(ctx context.Context, state State, task *Task, run
 	}
 	if task.Status == Review && task.ReviewKind == "final" {
 		details.HandoffDraft = handoffDraft(details.Activity)
+		if review := run.currentProjectReview(); review != nil && review.Status == projectReviewManual && review.RunUpdated == run.Updated {
+			details.HandoffDraft = firstNonempty(review.Report.Handoff, review.Report.Summary)
+		}
 	}
 	return details, err
 }
@@ -217,7 +229,7 @@ func (e *Engine) replyForRun(ctx context.Context, state State, task *Task, run *
 	if reply.RequestID == "" && task.ReviewKind == "repair" {
 		return errors.New("continue the Git repair in the original session")
 	}
-	if reason := state.tokenBudgetHold(run.Agent); !run.Imported && reason != "" {
+	if reason := state.tokenBudgetHold(run.Agent); reply.RequestID == "" && !run.Imported && reason != "" {
 		return errors.New(reason)
 	}
 	session, err := sessionForRun(state, run)
@@ -235,8 +247,7 @@ func (e *Engine) replyForRun(ctx context.Context, state State, task *Task, run *
 		return err
 	}
 	if reply.RequestID != "" {
-		// A resolved request can leave another one pending on the same turn.
-		// Reconciliation uses the native state to move the card.
+		e.Signal()
 		return nil
 	}
 	err = e.store.Change(ctx, func(state *State) error {
