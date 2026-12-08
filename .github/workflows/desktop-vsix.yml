@@ -1,0 +1,70 @@
+name: Desktop VSIX
+
+on: [push, pull_request, workflow_dispatch]
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.image }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: darwin-arm64
+            image: macos-15
+          - target: darwin-x64
+            image: macos-15-intel
+          - target: win32-x64
+            image: windows-2022
+          - target: linux-x64
+            image: ubuntu-22.04
+    env:
+      VSIX: dist/agent-dashboard-${{ matrix.target }}.vsix
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '24'
+          cache: npm
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.26.x'
+      - name: Install Linux build and desktop test tools
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools xvfb xauth libgtk-3-0 libgbm1 libasound2 libnss3
+      - uses: msys2/setup-msys2@v2
+        if: runner.os == 'Windows'
+        id: msys2
+        with:
+          msystem: UCRT64
+          install: mingw-w64-ucrt-x86_64-gcc
+      - name: Select the Windows C compiler
+        if: runner.os == 'Windows'
+        env:
+          MSYS2_LOCATION: ${{ steps.msys2.outputs.msys2-location }}
+        run: |
+          Join-Path $env:MSYS2_LOCATION 'ucrt64\bin' >> $env:GITHUB_PATH
+          'CC=gcc' >> $env:GITHUB_ENV
+      - run: npm ci
+      - run: npm run package
+      - run: python scripts/verify-vsix.py ${{ matrix.target }} ${{ env.VSIX }}
+      - name: Test installed VSIX on Linux
+        if: runner.os == 'Linux'
+        run: xvfb-run -a npm run test:vscode:package -- "$VSIX"
+      - name: Test installed VSIX on macOS and Windows
+        if: runner.os != 'Linux'
+        run: npm run test:vscode:package -- ${{ env.VSIX }}
+      - uses: actions/upload-artifact@v6
+        with:
+          name: agent-dashboard-${{ matrix.target }}
+          path: ${{ env.VSIX }}
+          if-no-files-found: error
+          compression-level: 0

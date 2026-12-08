@@ -23,6 +23,36 @@ async function verifyLauncherSmoke(plan) {
   }
 }
 
+async function verifyPackageSmoke(runner, directory, version, previousVersion) {
+  assert.equal(await runner.health(), null, 'there is no runner before opening the board');
+  await vscode.commands.executeCommand('agentDashboard.openGlobalBoard');
+  const browser = await connectWorkbench();
+  try {
+    const { frame } = await findBoard(browser);
+    await frame.getByRole('button', { name: 'Start Runner', exact: true }).click();
+    let runtime;
+    await until(async () => (runtime = await runner.health()), 'the installed runner did not start');
+    assert.equal(runtime.version, version);
+    assert.equal(runtime.claude, vscode.workspace.getConfiguration('agentDashboard').get('claudeExecutable'));
+    const project = previousVersion
+      ? await runner.call('resolveProject', { path: directory })
+      : await runner.call('register', { path: directory, agent: 'claude' });
+    assert.ok(project, 'the board has the test project');
+    assert.equal(project.integrationBranch, 'main', 'the runner used Git to register the test project');
+    if (previousVersion) {
+      assert.notEqual(runtime.version, previousVersion, 'the updated VSIX starts its own runner');
+    } else {
+      await fs.writeFile(path.join(directory, 'PLAN.md'), draft);
+      const { revision } = await runner.call('preview', { projectId: project.id });
+      await runner.call('publish', { projectId: project.id, revision });
+    }
+    await until(async () => (await runner.call('board')).providers.claude?.ready, 'the native agent fixture did not respond');
+    await lane(frame, project.name).getByRole('button', { name: 'Sample task', exact: true }).waitFor();
+  } finally {
+    await browser.close();
+  }
+}
+
 async function verifyBoardLaunchers(page, document) {
   const activityBar = page.locator('[id="workbench.parts.activitybar"]');
   const icon = activityBar.getByRole('tab', { name: /^Agent Dashboard\b/ });
@@ -715,4 +745,4 @@ async function until(condition, message = 'the real VS Code webview did not load
   assert.fail(message);
 }
 
-module.exports = { verifyLauncherSmoke, verifyWorkbench, verifyPlanningReopen, until, importedFixtureId };
+module.exports = { verifyLauncherSmoke, verifyPackageSmoke, verifyWorkbench, verifyPlanningReopen, until, importedFixtureId };

@@ -5,7 +5,7 @@ const fs = require('node:fs/promises');
 const path = require('node:path');
 const vscode = require('vscode');
 const { Runner } = require('../extension/runner');
-const { verifyLauncherSmoke, verifyWorkbench, verifyPlanningReopen, until, importedFixtureId } = require('./workbench');
+const { verifyLauncherSmoke, verifyPackageSmoke, verifyWorkbench, verifyPlanningReopen, until, importedFixtureId } = require('./workbench');
 
 async function run() {
   const workspace = vscode.workspace.workspaceFile || vscode.workspace.workspaceFolders?.[0]?.uri;
@@ -26,6 +26,18 @@ async function run() {
     return;
   }
   const runner = dashboard?.runner || new Runner(extension.extensionPath, () => ({}));
+  if (scope === 'packageSmoke') {
+    const originalPath = process.env.PATH;
+    // The installed extension and its runner can find Git, but no build tools.
+    process.env.PATH = process.env.AGENT_DASHBOARD_TEST_RUNTIME_PATH;
+    try {
+      await verifyPackageSmoke(runner, first, extension.packageJSON.version, process.env.AGENT_DASHBOARD_TEST_PREVIOUS_VERSION);
+    } finally {
+      process.env.PATH = originalPath;
+    }
+    console.log('Installed VSIX opened the board with Git and the native agent fixture');
+    return;
+  }
   if (scope === 'peer1' || scope === 'peer2') {
     const barrier = process.env.AGENT_DASHBOARD_TEST_RUNNER_RACE;
     const peer = scope === 'peer1' ? 'peer2' : 'peer1';

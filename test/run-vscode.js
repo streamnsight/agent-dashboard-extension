@@ -1,23 +1,25 @@
 'use strict';
 
 const fs = require('node:fs/promises');
+const os = require('node:os');
 const path = require('node:path');
 const net = require('node:net');
 const { execFileSync } = require('node:child_process');
 const { parseArgs } = require('node:util');
-const { runTests, resolveCliPathFromVSCodeExecutablePath } = require('@vscode/test-electron');
+const { downloadAndUnzipVSCode, runTests, resolveCliPathFromVSCodeExecutablePath } = require('@vscode/test-electron');
 const { Runner } = require('../extension/runner');
 
 async function main() {
-  const { values: { launcher }, positionals } = parseArgs({
-    options: { launcher: { type: 'boolean' } },
+  const { values: { launcher, 'package-smoke': smoke }, positionals } = parseArgs({
+    options: { launcher: { type: 'boolean' }, 'package-smoke': { type: 'boolean' } },
     allowPositionals: true
   });
-  if (positionals.length > (launcher ? 1 : 2)) {
-    throw new Error('Usage: test/run-vscode.js [--launcher] [initial.vsix] [update.vsix for full workflow]');
+  if (positionals.length > (launcher ? 1 : 2) || (smoke && (launcher || !positionals.length))) {
+    throw new Error('Usage: test/run-vscode.js [--launcher | --package-smoke] [initial.vsix] [update.vsix]');
   }
   const [initialPackage, updatePackage] = positionals.map(filename => path.resolve(filename));
-  const root = await fs.mkdtemp('/tmp/agent-dashboard-vscode-');
+  const windows = process.platform === 'win32';
+  const root = await fs.mkdtemp(path.join(windows ? os.tmpdir() : '/tmp', 'agent-dashboard-vscode-'));
   const sourcePath = path.resolve(__dirname, '..');
   const extensionDevelopmentPath = initialPackage ? path.join(root, 'test-driver') : sourcePath;
   const extensionTestsPath = path.join(__dirname, 'vscode.js');
@@ -26,9 +28,9 @@ async function main() {
   const first = path.join(root, 'site');
   const second = path.join(root, 'elsewhere', 'tool');
   const worktree = path.join(root, 'site-worktree');
-  const vscodeExecutablePath = process.env.VSCODE_EXECUTABLE_PATH || '/Applications/Visual Studio Code.app/Contents/MacOS/Code';
   const extensions = path.join(root, 'extensions');
-  const claude = path.join(root, 'claude-fixture');
+  const claude = path.join(root, windows ? 'claude-fixture.exe' : 'claude-fixture');
+  const claudeConfig = path.join(root, 'claude-config');
   const claudeState = path.join(root, 'claude-state.json');
   const prior = process.env.AGENT_DASHBOARD_DATA_DIR;
   const electronAsNode = process.env.ELECTRON_RUN_AS_NODE;
@@ -36,35 +38,47 @@ async function main() {
   process.env.AGENT_DASHBOARD_DATA_DIR = dataDir;
   const runner = new Runner(sourcePath, () => ({}));
   try {
+    const vscodeExecutablePath = process.env.VSCODE_EXECUTABLE_PATH || (smoke
+      ? await downloadDesktop()
+      : '/Applications/Visual Studio Code.app/Contents/MacOS/Code');
     await fs.mkdir(dataDir, { recursive: true, mode: 0o700 });
     await fs.writeFile(master, '{"folders":[]}');
+    const runtimePath = smoke ? await preparePackageSmoke() : undefined;
+    const smokeProfile = path.join(root, 'profile-packageSmoke');
     if (initialPackage) {
       await fs.mkdir(extensionDevelopmentPath);
       await fs.writeFile(path.join(extensionDevelopmentPath, 'package.json'), JSON.stringify({
         name: 'agent-dashboard-test-driver', publisher: 'local-agent-tools', version: '0.0.1', engines: { vscode: '^1.96.0' }, main: 'index.js'
       }));
       await fs.writeFile(path.join(extensionDevelopmentPath, 'index.js'), 'exports.activate = () => {};\n');
-      install(initialPackage);
+      install(initialPackage, smoke ? smokeProfile : undefined);
     }
     if (launcher) {
       await fs.mkdir(first);
       await fs.writeFile(path.join(first, 'PLAN.md'), '# Launcher smoke test\n');
-    } else {
+    } else if (!smoke) {
       await prepareWorkflow();
     }
-    const windows = launcher ? [['launcher', first]] :
+    const scopes = smoke ? [['packageSmoke', first]] : launcher ? [['launcher', first]] :
       [['master', master], ['project', first], ['worktree', worktree], ['masterWithFolder', master]];
     const common = { AGENT_DASHBOARD_DATA_DIR: dataDir, AGENT_DASHBOARD_TEST_FIRST: first, AGENT_DASHBOARD_TEST_SECOND: second,
       AGENT_DASHBOARD_TEST_RUNNER_RACE: root,
-      AGENT_DASHBOARD_TEST_CLAUDE_STATE: claudeState, CLAUDE_CONFIG_DIR: path.join(root, 'claude-config'),
+      AGENT_DASHBOARD_TEST_CLAUDE_STATE: claudeState, CLAUDE_CONFIG_DIR: claudeConfig,
       CODEX_HOME: path.join(root, 'codex-config') };
     if (!launcher && !initialPackage) {
       const peers = await Promise.allSettled([runWindow('peer1', first), runWindow('peer2', second)]);
       for (const peer of peers) if (peer.status === 'rejected') throw peer.reason;
     }
-    for (const [scope, folder] of windows) await runWindow(scope, folder);
+    for (const [scope, folder] of scopes) await runWindow(scope, folder);
+    if (smoke && updatePackage) {
+      const previous = await runner.health();
+      if (!previous) throw new Error('The installed runner did not stay running after VS Code closed.');
+      await stopRunner();
+      install(updatePackage, smokeProfile);
+      await runWindow('packageSmoke', first, previous.version);
+    }
 
-    async function runWindow(scope, folder) {
+    async function runWindow(scope, folder, previousVersion = '') {
       console.log(`Testing VS Code ${scope} window`);
       const userData = path.join(root, `profile-${scope}`);
       await fs.mkdir(path.join(userData, 'User'), { recursive: true });
@@ -87,12 +101,36 @@ async function main() {
       const launchArgs = [folder, '--user-data-dir', userData, '--extensions-dir', extensions, '--skip-welcome', '--disable-workspace-trust'];
       const env = { ...common, AGENT_DASHBOARD_TEST_SCOPE: scope, AGENT_DASHBOARD_TEST_WINDOW: folder,
         AGENT_DASHBOARD_TEST_UPDATED_VERSION: updatedVersion };
-      if (['launcher', 'master', 'project', 'masterWithFolder'].includes(scope)) {
+      if (scope === 'packageSmoke') {
+        env.AGENT_DASHBOARD_TEST_RUNTIME_PATH = runtimePath;
+        env.AGENT_DASHBOARD_TEST_PREVIOUS_VERSION = previousVersion;
+      }
+      if (['packageSmoke', 'launcher', 'master', 'project', 'masterWithFolder'].includes(scope)) {
         const port = await loopbackPort();
         launchArgs.push('--remote-debugging-address=127.0.0.1', `--remote-debugging-port=${port}`);
         env.AGENT_DASHBOARD_TEST_UI_PORT = String(port);
       }
-      await runTests({ vscodeExecutablePath, extensionDevelopmentPath, extensionTestsPath, launchArgs, extensionTestsEnv: env });
+      if (windows) {
+        // Pass paths directly to the executable so cmd.exe never interprets them.
+        execFileSync(vscodeExecutablePath, [...launchArgs, '--disable-updates', '--skip-release-notes',
+          '--extensionDevelopmentPath', extensionDevelopmentPath, '--extensionTestsPath', extensionTestsPath],
+        { stdio: 'inherit', env: { ...process.env, ...env }, timeout: 120000 });
+      } else {
+        await runTests({ vscodeExecutablePath, extensionDevelopmentPath, extensionTestsPath, launchArgs, extensionTestsEnv: env });
+      }
+    }
+
+    function install(filename, userData = path.join(root, 'installer')) {
+      const args = ['--user-data-dir', userData, '--extensions-dir', extensions, '--install-extension', filename, '--no-sandbox', '--force'];
+      if (!windows && !smoke) {
+        execFileSync(resolveCliPathFromVSCodeExecutablePath(vscodeExecutablePath), args, { stdio: 'inherit' });
+        return;
+      }
+      const resources = process.platform === 'darwin' ? '../Resources' : 'resources';
+      const cli = path.join(path.dirname(vscodeExecutablePath), resources, 'app', 'out', 'cli.js');
+      const env = { ...process.env, ELECTRON_RUN_AS_NODE: '1' };
+      if (smoke) env.PATH = runtimePath;
+      execFileSync(vscodeExecutablePath, [cli, ...args], { stdio: 'inherit', env });
     }
   } finally {
     await stopRunner();
@@ -100,6 +138,25 @@ async function main() {
     else process.env.AGENT_DASHBOARD_DATA_DIR = prior;
     if (electronAsNode !== undefined) process.env.ELECTRON_RUN_AS_NODE = electronAsNode;
     await fs.rm(root, { recursive: true, force: true });
+  }
+
+  async function preparePackageSmoke() {
+    await fs.mkdir(claudeConfig);
+    await fs.writeFile(path.join(claudeConfig, 'inventory.json'), '[]');
+    execFileSync('go', ['build', '-o', claude, './test/fixtures/native-agent'], {
+      cwd: sourcePath, env: { ...process.env, CGO_ENABLED: '0', GOARCH: process.arch === 'x64' ? 'amd64' : 'arm64' }
+    });
+    await fs.mkdir(first);
+    git(first, ['init', '-b', 'main']);
+    git(first, ['-c', 'user.name=Dashboard test', '-c', 'user.email=dashboard-test@example.invalid',
+      '-c', 'commit.gpgsign=false', 'commit', '--allow-empty', '-m', 'Initialize project']);
+    const gitBinary = execFileSync(windows ? 'where.exe' : 'which', [windows ? 'git.exe' : 'git'], { encoding: 'utf8' })
+      .trim().split(/\r?\n/)[0];
+    if (windows) return path.dirname(gitBinary);
+    const runtimePath = path.join(root, 'runtime-bin');
+    await fs.mkdir(runtimePath);
+    await fs.symlink(gitBinary, path.join(runtimePath, 'git'));
+    return runtimePath;
   }
 
   async function prepareWorkflow() {
@@ -131,11 +188,6 @@ async function main() {
     git(first, ['worktree', 'add', '-b', 'test/worktree', worktree]);
   }
 
-  function install(filename) {
-    const cli = resolveCliPathFromVSCodeExecutablePath(vscodeExecutablePath);
-    execFileSync(cli, ['--user-data-dir', path.join(root, 'installer'), '--extensions-dir', extensions, '--install-extension', filename, '--force'], { stdio: 'inherit' });
-  }
-
   async function stopRunner() {
     await runner.stop();
   }
@@ -143,6 +195,12 @@ async function main() {
 
 function git(cwd, args) {
   return execFileSync('git', args, { cwd, stdio: 'pipe' });
+}
+
+async function downloadDesktop() {
+  const executable = await downloadAndUnzipVSCode('1.147.0');
+  // test-electron 2.5.2 still returns the previous macOS executable name.
+  return process.platform === 'darwin' ? path.join(path.dirname(executable), 'Code') : executable;
 }
 
 function loopbackPort() {

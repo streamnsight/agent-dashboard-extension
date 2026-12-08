@@ -48,18 +48,15 @@ async function installRunner(extensionPath, directory) {
   const binDir = path.join(directory, 'bin');
   await fs.mkdir(binDir, { recursive: true, mode: 0o700 });
   const bundled = path.join(extensionPath, 'dist', executableName);
-  let target = path.join(binDir, executableName);
+  const contents = await fs.readFile(bundled);
+  const hash = crypto.createHash('sha256').update(contents).digest('hex');
+  // Keep previous binaries available to running processes and saved hooks.
   const windows = process.platform === 'win32';
-  if (windows) {
-    // Windows keeps a running executable open. Publish each build at a
-    // stable path so both windows can use it without replacing that file.
-    const hash = crypto.createHash('sha256').update(await fs.readFile(bundled)).digest('hex');
-    target = path.join(binDir, `agent-dashboard-runner-${hash}.exe`);
-    if (await fs.access(target).then(() => true, () => false)) return target;
-  }
+  const target = path.join(binDir, `agent-dashboard-runner-${hash}${windows ? '.exe' : ''}`);
+  if (await fs.access(target).then(() => true, () => false)) return target;
   const temporary = `${target}.${crypto.randomUUID()}`;
   try {
-    await fs.copyFile(bundled, temporary);
+    await fs.writeFile(temporary, contents, { flag: 'wx', mode: 0o600 });
     if (!windows) await fs.chmod(temporary, 0o700);
     await fs.rename(temporary, target).catch(async error => {
       if (!windows || !await fs.access(target).then(() => true, () => false)) throw error;

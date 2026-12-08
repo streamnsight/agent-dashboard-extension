@@ -4,7 +4,7 @@ Agent Dashboard tracks local Codex and Claude Code work in VS Code. The Global B
 
 ## Install Agent Dashboard
 
-1. In VS Code, run **Extensions: Install from VSIX** and choose the package for your platform. The desktop targets are `darwin-arm64`, `darwin-x64`, `win32-x64`, and `linux-x64`.
+1. In VS Code, run **Extensions: Install from VSIX** and choose the package for your VS Code platform and architecture. The desktop targets are `darwin-arm64`, `darwin-x64`, `win32-x64`, and `linux-x64`. Each includes the runner and SQLite. Go and a C compiler are only needed to build the package.
 2. Install Git and sign in to Codex with ChatGPT or to Claude Code with your Claude subscription. Set the executable path in VS Code Settings if the runner can't find your agent. On Windows, select the native `.exe` and use a Codex CLI version that supports native Windows Unix sockets for the managed App Server. [Codex CLI](https://learn.chatgpt.com/docs/cli) · [Claude Code setup](https://code.claude.com/docs/en/setup)
 3. Click the **Agent Dashboard** icon in the left Activity Bar to open the Global Board in the center editor. Click **Start Runner** if prompted. Run **Agent Dashboard: Open Master Workspace** for a separate window with all projects.
 4. Click **New Project Plan**, select a folder or create one, and choose your agent. Pick an existing chat from the project or its Git worktrees if suggested, or start a new chat in the project folder. The project window opens with its `PLAN.md` and planning guide. New chats start with the planning instructions loaded. The master workspace can display any folders you add to its Explorer.
@@ -13,7 +13,7 @@ Agent Dashboard tracks local Codex and Claude Code work in VS Code. The Global B
 
 The runner starts as a separate local process and keeps dispatching while VS Code is closed and the computer is awake. All VS Code windows for the same user reconnect to the runner. Use **Agent Dashboard: Stop Runner** to stop the scheduler. You can view a project board by running **Agent Dashboard: Open Board** in that project's folder or worktree.
 
-After installing an updated VSIX, use **Stop Runner** and **Start Runner** when you're ready to switch to the bundled runner in that version. The new runner reads the same local project and task history.
+After installing an updated VSIX, use **Stop Runner** and **Start Runner** when you're ready to switch to the bundled runner in that version. The runner uses the same local project and task history. Runner filenames include a hash of the executable. Existing copies stay available for saved hook commands.
 
 ## Publish work and review it
 
@@ -73,7 +73,7 @@ Use a directory controlled by your account when setting `AGENT_DASHBOARD_DATA_DI
 
 ## Build and test
 
-Use Go 1.23 or newer, Node.js 22 or newer, and a native C compiler for SQLite. Use the Apple command-line developer tools on macOS, GCC on Linux, or x64 MinGW-w64 GCC on Windows. Install dependencies with `npm ci`, then choose tests based on the change.
+Use Go 1.23 or newer, Node.js 22 or newer, and a native C compiler for SQLite. Use the Apple command-line developer tools on macOS, GCC on Linux, or x64 MinGW-w64 GCC on Windows. CI uses Go 1.26 and Node.js 24, with the UCRT64 MinGW-w64 toolchain on Windows. Linux packaging uses `musl-gcc` from `musl-tools` to build a static runner. Install dependencies with `npm ci`, then choose tests based on the change.
 
 | Change | Command | Coverage |
 | --- | --- | --- |
@@ -81,10 +81,13 @@ Use Go 1.23 or newer, Node.js 22 or newer, and a native C compiler for SQLite. U
 | Extension utilities | `npm run test:extension` | Node unit tests without VS Code or a runner. |
 | Local runner portability | `npm run test:local-runner` | Independent extension clients, private endpoint access, Git and agent paths with spaces, and SQLite history after restart. Run on each target OS. |
 | Board launcher | `npm run test:vscode:launcher` | One VS Code window checks opening and refocusing the Global Board from the Activity Bar. |
+| Installed desktop package | `npm run test:vscode:package -- dist/agent-dashboard-<platform>.vsix` | A clean VS Code profile installs the VSIX and opens the board with the packaged runner, Git, and a native Claude fixture. The runner has only Git on its search path. |
 | Board workflow or extension-to-runner integration | `npm run build`, then `npm run test:vscode` | The macOS pilot's two-window startup and publish, review, and reconnect workflow across master, project, and worktree windows. |
 
 Use `npm run test:runner -- -run 'TestPlanValidation|TestPublishRequiresExactValidRevision'` to run only the plan and publish tests. `npm test` runs the Go and Node suites together.
 
-Run `npm run package` on the target OS to write `dist/agent-dashboard-<platform>.vsix`. For the macOS pilot, pass its path to `npm run test:vscode --` to exercise the installed extension through the full workflow. Pass two VSIX paths in release order to verify that the upgrade retains existing state. The launcher command also accepts one VSIX path.
+Run `npm run package` with Node.js and the toolchain for the target architecture to write `dist/agent-dashboard-<platform>.vsix`. The **Desktop VSIX** GitHub Actions workflow builds and uploads one archive per target under the same extension ID and version. It checks the target metadata, executable architecture and version, and system library dependencies, then runs the installed desktop test. To run the archive check locally, use `python3 scripts/verify-vsix.py <platform> <vsix>` on the build host.
 
-The VS Code tests use isolated profiles. The full workflow uses disposable repositories and a simulated worker. Set `VSCODE_EXECUTABLE_PATH` to use a different VS Code installation. The source repository's development plan tracks signed-in agent validation.
+Pass two VSIX paths in release order to the installed desktop test to verify the runner upgrade and retained task history. For the macOS pilot, `npm run test:vscode --` accepts the same paths and runs the full workflow. The launcher command also accepts one VSIX path.
+
+The VS Code tests use isolated profiles. The full workflow uses disposable repositories and a simulated worker. The installed desktop test downloads VS Code unless `VSCODE_EXECUTABLE_PATH` is set to a matching desktop installation. Use `xvfb-run -a` for Linux CI without a desktop session. The source repository's development plan tracks signed-in agent validation.

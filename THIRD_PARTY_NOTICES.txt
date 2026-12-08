@@ -81,6 +81,9 @@ SOFTWARE.
 
 The bundled SQLite source is in the public domain. See https://sqlite.org/copyright.html.
 
+Statically linked C runtime notices are in licenses/musl.txt (Linux) and
+licenses/mingw-w64.txt (Windows).
+
 Microsoft go-winio 0.6.2 (Windows)
 
 The MIT License (MIT)
