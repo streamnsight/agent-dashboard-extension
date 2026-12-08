@@ -66,16 +66,20 @@ test('runner upgrades retain the prior binaries and concurrent installs share a 
   assert.equal((await fs.readdir(path.dirname(legacy))).length, 3);
 });
 
-test('only the matching project window can claim a planning request, once', async t => {
+test('the matching folder claims each board and planning request independently, once', async t => {
   const runner = new Runner('', () => ({}));
   runner.dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'dashboard-planning-'));
   t.after(() => fs.rm(runner.dataDir, { recursive: true, force: true }));
   const request = { projectId: 'one', selection: { agent: 'codex', sessionId: 'chosen-chat' } };
-  await runner.queuePlanningOpen('/projects/one', request);
-  assert.equal(await runner.takePlanningOpen('/projects/two'), null);
-  const claims = await Promise.all([runner.takePlanningOpen('/projects/one'), runner.takePlanningOpen('/projects/one')]);
+  await runner.queueProjectOpen('/projects/one', 'planning', request);
+  await runner.queueProjectOpen('/projects/one', 'board', { projectId: request.projectId });
+  assert.equal(await runner.takeProjectOpen('/projects/two', 'board'), null);
+  assert.equal(await runner.takeProjectOpen('/projects/two', 'planning'), null);
+  const claims = await Promise.all([runner.takeProjectOpen('/projects/one', 'board'), runner.takeProjectOpen('/projects/one', 'board')]);
   const received = claims.filter(Boolean);
   assert.equal(received.length, 1);
   assert.equal(received[0].projectId, request.projectId);
-  assert.deepEqual(received[0].selection, request.selection);
+  const planning = await runner.takeProjectOpen('/projects/one', 'planning');
+  assert.equal(planning.projectId, request.projectId);
+  assert.deepEqual(planning.selection, request.selection);
 });

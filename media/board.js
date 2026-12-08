@@ -180,8 +180,9 @@ function lane(project, tasks, collapsible) {
     toggle.setAttribute('aria-label', `${closed ? 'Expand' : 'Collapse'} ${project.name}`);
     label.append(toggle);
   }
-  const name = node('h2', '', project.id ? undefined : project.name);
-  if (project.id) name.append(button(project.name, () => send('plan', { projectId: project.id }), 'project-name'));
+  const opensProjectBoard = project.id && !projectId;
+  const name = node('h2', '', opensProjectBoard ? undefined : project.name);
+  if (opensProjectBoard) name.append(button(project.name, () => send('projectBoard', { projectId: project.id }), 'project-name'));
   label.append(name);
   const planningSession = project.planningSession && state.sessions[`${project.planningAgent}:${project.planningSession}`];
   if (planningSession?.status === 'active' || planningSession?.status === 'waiting') {
@@ -197,11 +198,11 @@ function lane(project, tasks, collapsible) {
     const actions = node('div', 'actions lane-actions');
     actions.append(button('Planning Chat', () => send('planning', { projectId: project.id })),
       button('Check Plan', () => send('preview', { projectId: project.id })));
-    if (!projectId) actions.append(button('Open Project Window', () => send('projectWindow', { projectId: project.id })));
     const more = node('details', 'more');
     more.append(node('summary', '', 'More'));
     const options = node('div', 'more-options');
-    options.append(button('Pin Planning Chat', () => { more.removeAttribute('open'); send('planning', { projectId: project.id, choose: true }); }),
+    options.append(button('Open Plan', () => { more.removeAttribute('open'); send('plan', { projectId: project.id }); }),
+      button('Pin Planning Chat', () => { more.removeAttribute('open'); send('planning', { projectId: project.id, choose: true }); }),
       button('Planning Instructions', () => { more.removeAttribute('open'); send('planningInstructions', { projectId: project.id }); }),
       button('Project Settings', () => { more.removeAttribute('open'); send('projectSettings', { projectId: project.id }); }));
     if (Object.hasOwn(project, 'codexApprovalReviewer')) {

@@ -43,7 +43,7 @@ function activate(context) {
   });
   const openFromActivityBar = () => controller.guard(async () => {
     await vscode.commands.executeCommand('workbench.view.explorer');
-    return controller.open('');
+    return controller.open();
   });
   context.subscriptions.push(launcher, launcher.onDidChangeVisibility(event => {
     if (event.visible) void openFromActivityBar();
@@ -66,10 +66,7 @@ function activate(context) {
   }));
   context.subscriptions.push(vscode.workspace.onDidSaveTextDocument(document => controller.planSaved(document)));
   context.subscriptions.push(vscode.workspace.onDidChangeWorkspaceFolders(() => controller.guard(() => controller.resumeNewProject())));
-  context.subscriptions.push(vscode.window.onDidChangeWindowState(state => {
-    if (state.focused) void controller.guard(() => controller.resumePlanningOpen());
-  }));
-  void controller.guard(() => controller.watchPlanningOpen());
+  void controller.guard(() => controller.watchProjectOpen());
   if (controller.isMaster()) void controller.guard(async () => {
     await controller.open('');
     await controller.resumeNewProject();
@@ -314,7 +311,7 @@ class Dashboard {
 
   async openEnrolledPlan({ project, agent, adopting }, runtime) {
     if (adopting) return this.preview(await this.open(''), project.id);
-    project = await this.resolvePlanningProject(project.path, project.id);
+    project = await this.resolveRegisteredProject(project.path, project.id);
     const selection = await this.choosePlanning(project, { agent });
     if (selection) await this.openPlanning(project, runtime, selection, { showPlan: true });
   }
@@ -367,7 +364,7 @@ class Dashboard {
   async planning(project, choose) {
     const runtime = await this.runner.health();
     if (!runtime) throw new Error('Start the runner to open the planning chat.');
-    project = await this.resolvePlanningProject(project.path, project.id);
+    project = await this.resolveRegisteredProject(project.path, project.id);
     const selection = await this.choosePlanning(project, { confirm: choose });
     if (selection) await this.openPlanning(project, runtime, selection);
   }
@@ -407,43 +404,67 @@ class Dashboard {
     if (root.scheme === 'file') return fs.realpath(root.fsPath).catch(() => undefined);
   }
 
+  async openProjectBoard(project) {
+    if (!vscode.workspace.workspaceFile && await this.projectWindowRoot() === project.path) {
+      return this.showProjectBoard(await this.resolveRegisteredProject(project.path, project.id));
+    }
+    return this.openProjectFolder(project, 'board');
+  }
+
+  async showProjectBoard(project) {
+    const board = await this.open(project.id);
+    if (project.planningAgent === 'codex' && project.planningSession && vscode.extensions.getExtension('openai.chatgpt')) {
+      await this.sessions.codexSidebar(project.planningSession);
+    }
+    return board;
+  }
+
   async openPlanning(project, runtime, selection, { showPlan, draftRequest } = {}) {
-    const request = { projectId: project.id, selection, showPlan, draftRequest };
+    const request = { selection, showPlan, draftRequest };
     if (await this.projectWindowRoot() === project.path) {
       return this.showPlanning(project, runtime, request);
     }
+    return this.openProjectFolder(project, 'planning', request);
+  }
+
+  async openProjectFolder(project, kind, request) {
     // VS Code focuses an existing folder window or opens it in a new extension host.
-    await this.runner.queuePlanningOpen(project.path, request);
-    await this.openFolder(project.path);
+    await this.runner.queueProjectOpen(project.path, kind, { ...request, projectId: project.id });
+    return this.openFolder(project.path);
   }
 
-  async watchPlanningOpen() {
+  async watchProjectOpen() {
     if (vscode.workspace.workspaceFile) return;
     const root = await this.projectWindowRoot();
     if (!root) return;
-    const request = this.runner.planningRequestPath(root);
-    const watcher = vscode.workspace.createFileSystemWatcher(
-      new vscode.RelativePattern(path.dirname(request), path.basename(request)), false, false, true);
-    const resume = () => void this.guard(() => this.resumePlanningOpen());
-    this.context.subscriptions.push(watcher, watcher.onDidCreate(resume), watcher.onDidChange(resume));
-    await this.resumePlanningOpen();
+    for (const kind of ['planning', 'board']) {
+      const request = this.runner.projectOpenRequestPath(root, kind);
+      const watcher = vscode.workspace.createFileSystemWatcher(
+        new vscode.RelativePattern(path.dirname(request), path.basename(request)), false, false, true);
+      const resume = () => void this.guard(() => this.resumeProjectOpen(root, kind));
+      this.context.subscriptions.push(watcher, watcher.onDidCreate(resume), watcher.onDidChange(resume),
+        vscode.window.onDidChangeWindowState(state => { if (state.focused) resume(); }));
+      resume();
+    }
   }
 
-  async resumePlanningOpen() {
-    if (vscode.workspace.workspaceFile) return;
-    const root = await this.projectWindowRoot();
-    if (!root) return;
-    const request = await this.runner.takePlanningOpen(root);
+  async resumeProjectOpen(root, kind) {
+    if (vscode.workspace.workspaceFile || await this.projectWindowRoot() !== root) return;
+    const request = await this.runner.takeProjectOpen(root, kind);
     if (!request) return;
+    if (kind === 'board') {
+      const project = await this.resolveRegisteredProject(root, request.projectId);
+      return this.showProjectBoard(project);
+    }
     const runtime = await this.runner.health();
     if (!runtime) throw new Error('Start the runner to open the planning chat.');
-    const project = await this.resolvePlanningProject(root, request.projectId);
+    const project = await this.resolveRegisteredProject(root, request.projectId);
     await this.showPlanning(project, runtime, request);
   }
 
-  async resolvePlanningProject(directory, id) {
+  async resolveRegisteredProject(directory, id) {
     const project = await this.runner.call('resolveProject', { path: directory });
-    if (project?.id !== id || project.path !== directory) throw new Error('The planning project folder is unavailable.');
+    if (project?.id !== id || project.path !== directory) throw new Error('The registered project folder is unavailable.');
     return project;
   }
 
@@ -488,7 +509,7 @@ class Dashboard {
     const runtime = await this.runner.health();
     if (!runtime) throw new Error('Start the runner to open the planning chat.');
     this.requireSavedPlan(project);
-    project = await this.resolvePlanningProject(project.path, project.id);
+    project = await this.resolveRegisteredProject(project.path, project.id);
     const selection = project.planningSession ? {} : await this.choosePlanning(project, {
       confirm: true, title: 'Pin a planning chat for the draft'
     });
@@ -750,7 +771,7 @@ class Dashboard {
       case 'adoptProject': await this.adoptProject(); break;
       case 'close': connection.preview = null; connection.detail = null; break;
       case 'plan': if (project) await this.openFile(path.join(project.path, 'PLAN.md')); break;
-      case 'projectWindow': if (project) await this.openFolder(project.path); break;
+      case 'projectBoard': if (project) await this.openProjectBoard(project); break;
       case 'planning': if (project) await this.planning(project, msg.choose === true); break;
       case 'planningInstructions': if (project) await this.showPlanningInstructions(project); break;
       case 'projectSettings': if (project) await this.projectSettings(project); break;
