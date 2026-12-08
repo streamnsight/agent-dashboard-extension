@@ -96,6 +96,9 @@ func (c *Codex) event(client *rpcSocket, message rpcMessage) {
 						entry.status, entry.reason = SessionWaiting, "Waiting for Codex input"
 					}
 				}
+			} else if event.Status.Type == "idle" && entry.status == SessionActive {
+				// Another client can own the turn and receive its completion.
+				entry.status, entry.reason = "", ""
 			}
 		case "serverRequest/resolved":
 			delete(entry.requests, string(event.Request))

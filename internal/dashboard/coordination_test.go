@@ -24,7 +24,15 @@ func TestProjectAgentAssignsAndResumesWithHandoffs(t *testing.T) {
 		t.Fatal("an empty project started an assignment turn")
 	}
 	saveCoordinationPlan(t, engine.store, project, "APP-01", "APP-02", "APP-03")
-	fixture.setStatus(planning.ID, "active")
+	codex := engine.providers[CodexAgent].(*Codex)
+	planningStatus := func(status string) {
+		fixture.setStatus(planning.ID, status)
+		// The App Server broadcasts status for chats opened elsewhere, even
+		// when it only sends turn/completed to the chat's owning connection.
+		codex.event(nil, rpcMessage{Method: "thread/status/changed", Params: json.RawMessage(fmt.Sprintf(
+			`{"threadId":%q,"status":{"type":%q}}`, planning.ID, status))})
+	}
+	planningStatus("active")
 	runCycle(t, engine)
 	board, err := engine.Board(ctx, project.ID)
 	must(t, err)
@@ -32,7 +40,7 @@ func TestProjectAgentAssignsAndResumesWithHandoffs(t *testing.T) {
 		board.Blocked[taskKey("APP-03")] != "Waiting for APP-01" || len(fixture.prompts(planning.ID)) != 0 {
 		t.Fatalf("busy chat or prerequisites were bypassed: %+v", board.Blocked)
 	}
-	fixture.setStatus(planning.ID, "idle")
+	planningStatus("idle")
 	engine.reconcile(ctx)
 
 	var triggers sync.WaitGroup
