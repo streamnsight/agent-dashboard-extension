@@ -114,6 +114,8 @@ type Session struct {
 	PID          int    `json:"pid,omitempty"`
 	FromHook     bool   `json:"fromHook,omitempty"`
 	QuotaLimited bool   `json:"quotaLimited,omitempty"`
+
+	Input *codexInput `json:"input,omitempty"`
 }
 
 const (
