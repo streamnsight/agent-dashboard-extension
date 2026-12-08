@@ -616,6 +616,12 @@ func (c *Codex) readPlanningSession(ctx context.Context, session Session) (*Sess
 		}
 		return nil, fmt.Errorf("read the pinned Codex chat: %w", err)
 	}
+	if thread.Status.Type == "notLoaded" && filepath.IsAbs(thread.Path) {
+		// The thread index can retain metadata after the saved rollout is gone.
+		if _, err := os.Stat(thread.Path); errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+	}
 	observed := c.threadSession(thread, session)
 	return &observed, nil
 }

@@ -97,6 +97,15 @@ ln -s "$ADE45_FIXTURE_BACKEND" "$socket"
 	if run == nil || run.SessionID == "" || run.SessionID == planning.ID || state.Tasks[projectTaskKey(project.ID, "APP-01")].Status != InProgress {
 		t.Fatalf("dispatch did not start a managed worker: %+v", run)
 	}
+
+	// The saved metadata can still refer to a rollout that no longer exists.
+	fixture.setStatus(planning.ID, "notLoaded")
+	must(t, os.Remove(filepath.Join(dir, "rollout-"+planning.ID+".jsonl")))
+	missing, err := engine.codexPlanningSession(ctx, project.ID, planning.ID)
+	must(t, err)
+	if missing != nil || readState(t, store).Projects[project.ID].PlanningSession != planning.ID {
+		t.Fatalf("an unavailable rollout should be reported without changing the pin: %+v", missing)
+	}
 }
 
 func TestCodexLeavesProtectedSocketPathsInPlace(t *testing.T) {
