@@ -179,6 +179,9 @@ func (e *Engine) detailsForRun(ctx context.Context, state State, task *Task, run
 	}
 	if task.Status == Review && task.ReviewKind == "final" {
 		details.HandoffDraft = handoffDraft(details.Activity)
+		if review := run.currentProjectReview(); review != nil && review.Status == projectReviewManual && review.RunUpdated == run.Updated {
+			details.HandoffDraft = firstNonempty(review.Report.Handoff, review.Report.Summary)
+		}
 	}
 	return details, err
 }

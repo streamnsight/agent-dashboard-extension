@@ -119,7 +119,8 @@ type apiRequest struct {
 	RefreshCost           bool     `json:"refreshCost"`
 	Instructions          string   `json:"instructions"`
 
-	Capture *chatTaskRequest `json:"capture,omitempty"`
+	Capture *chatTaskRequest     `json:"capture,omitempty"`
+	Review  *projectReviewReport `json:"review,omitempty"`
 	acceptance
 }
 
@@ -186,6 +187,8 @@ func (api *localAPI) invoke(ctx context.Context, in apiRequest) (any, error) {
 		return task, err
 	case "claimAssignment":
 		return e.claimAssignment(ctx, in.Path, in.SessionID, in.AssignmentID, in.TaskID)
+	case "submitProjectReview":
+		return e.submitProjectReview(ctx, in.Path, in.SessionID, in.AssignmentID, in.TaskID, in.Review)
 	case "chatIntake":
 		if in.Capture == nil {
 			return e.chatStatus(ctx, in.Path, in.SessionID)

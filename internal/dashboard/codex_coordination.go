@@ -81,6 +81,7 @@ func (e *Engine) sendCoordination(ctx context.Context, dispatch coordinationDisp
 		}
 	}
 	handoffs := map[string]string{}
+	reviews := map[string]*projectReview{}
 	for _, task := range dispatch.Handoffs {
 		if run := state.Runs[task.RunID]; run != nil {
 			handoffs[run.ID] = run.Handoff
@@ -90,10 +91,13 @@ func (e *Engine) sendCoordination(ctx context.Context, dispatch coordinationDisp
 					return "", err
 				}
 				handoffs[run.ID] = bounded(details.HandoffDraft, 2000)
+				if hasTaskWorktree(run) {
+					reviews[task.Spec.ID] = e.offerProjectReview(ctx, state, dispatch.Project, run, dispatch.Turn)
+				}
 			}
 		}
 	}
-	reply := Reply{Text: dispatch.prompt(e.executable, e.store.dataDir, state, handoffs)}
+	reply := Reply{Text: dispatch.prompt(e.executable, e.store.dataDir, state, handoffs, reviews)}
 	reply.beforeTurn = func() error {
 		thread, err := c.readCoordinationThread(ctx, client, session)
 		if err != nil {
@@ -122,6 +126,7 @@ func (e *Engine) sendCoordination(ctx context.Context, dispatch coordinationDisp
 				return errors.New("The Planning Chat assignment changed before it could start")
 			}
 			turn.Phase, turn.Started, turn.Watermark = coordinationSending, nowMillis(), baseline
+			turn.Reviews = reviews
 			for key, version := range turn.Events {
 				project.Coordination.Seen[key] = version
 			}
@@ -227,14 +232,24 @@ func (e *Engine) confirmCoordinationTurn(ctx context.Context, c *Codex, project 
 			return nil
 		}
 		current := project.Coordination
+		var reviewBlocker string
 		if native.ID != "" {
 			bindCoordinationTurn(state, turn, native.ID)
 			addCoordinationUsage(state, turn, total)
 			if native.Status == "inProgress" {
 				return nil
 			}
-			if (native.Status == "interrupted" && state.tokenBudgetHold(CodexAgent) != "") ||
-				(observed.Status == SessionWaiting && turnNeedsInput(native)) {
+			needsInput := observed.Status == SessionWaiting || turnNeedsInput(native)
+			if (native.Status == "interrupted" && state.tokenBudgetHold(CodexAgent) != "") || needsInput {
+				forgetCoordinationEvents(current, turn)
+			}
+			switch {
+			case needsInput:
+				reviewBlocker = firstNonempty(observed.Reason, "The pinned Planning Chat needs a decision about this result")
+			case native.Status != "completed":
+				reviewBlocker = "The pinned Planning Chat did not finish reviewing this result"
+			case native.ID != thread.Turns[len(thread.Turns)-1].ID:
+				reviewBlocker = "The pinned Planning Chat moved on before integration"
 				forgetCoordinationEvents(current, turn)
 			}
 		} else {
@@ -242,11 +257,13 @@ func (e *Engine) confirmCoordinationTurn(ctx context.Context, c *Codex, project 
 				return nil
 			}
 			current.Reason = "The last assignment turn could not be confirmed. Open Planning Chat to continue."
+			reviewBlocker = current.Reason
 		}
 		if previous := state.Sessions[key]; previous != nil {
 			observed.Title, observed.Updated = previous.Title, max(observed.Updated, previous.Updated)
 		}
 		state.Sessions[key] = observed
+		finishProjectReviews(state, project, turn, native.ID, reviewBlocker)
 		current.Turn = nil
 		return nil
 	})

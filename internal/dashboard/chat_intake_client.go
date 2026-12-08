@@ -26,29 +26,45 @@ func RunChatIntake(dataDir string, args []string, input io.Reader, output io.Wri
 	}
 	request := apiRequest{Action: "chatIntake", Path: cwd, SessionID: os.Getenv("CODEX_THREAD_ID")}
 	if args[0] == "capture" {
-		decoder := json.NewDecoder(io.LimitReader(input, 1<<20))
-		decoder.DisallowUnknownFields()
-		if err := decoder.Decode(&request.Capture); err != nil {
-			return fmt.Errorf("read task JSON from stdin: %w", err)
-		}
-		var extra json.RawMessage
-		if request.Capture == nil || decoder.Decode(&extra) != io.EOF {
-			return errors.New("pass exactly one task JSON object on stdin")
+		request.Capture, err = readLocalRequest[chatTaskRequest](input)
+		if err != nil {
+			return err
 		}
 	}
 	return callLocalRunner(dataDir, request, output)
 }
 
-func RunProjectAgent(dataDir string, args []string, output io.Writer) error {
-	if len(args) != 3 || args[0] != "claim" {
-		return errors.New("usage: agent-dashboard-runner project-agent --data-dir directory claim assignment-id task-id")
+func RunProjectAgent(dataDir string, args []string, input io.Reader, output io.Writer) error {
+	if len(args) != 3 || (args[0] != "claim" && args[0] != "review") {
+		return errors.New("usage: agent-dashboard-runner project-agent --data-dir directory claim|review turn-id task-id")
 	}
 	cwd, err := os.Getwd()
 	if err != nil {
 		return err
 	}
-	return callLocalRunner(dataDir, apiRequest{Action: "claimAssignment", Path: cwd,
-		SessionID: os.Getenv("CODEX_THREAD_ID"), AssignmentID: args[1], TaskID: args[2]}, output)
+	request := apiRequest{Action: "claimAssignment", Path: cwd,
+		SessionID: os.Getenv("CODEX_THREAD_ID"), AssignmentID: args[1], TaskID: args[2]}
+	if args[0] == "review" {
+		request.Action = "submitProjectReview"
+		request.Review, err = readLocalRequest[projectReviewReport](input)
+		if err != nil {
+			return err
+		}
+	}
+	return callLocalRunner(dataDir, request, output)
+}
+
+func readLocalRequest[T any](input io.Reader) (*T, error) {
+	decoder := json.NewDecoder(io.LimitReader(input, 1<<20))
+	decoder.DisallowUnknownFields()
+	var request *T
+	if err := decoder.Decode(&request); err != nil {
+		return nil, fmt.Errorf("read JSON from stdin: %w", err)
+	}
+	if request == nil || decoder.Decode(new(json.RawMessage)) != io.EOF {
+		return nil, errors.New("pass exactly one JSON object on stdin")
+	}
+	return request, nil
 }
 
 func callLocalRunner(dataDir string, request apiRequest, output io.Writer) error {

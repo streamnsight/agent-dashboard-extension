@@ -114,8 +114,9 @@ func (e *Engine) reconcile(ctx context.Context) {
 		}
 	}
 	e.confirmApprovalRepairs(ctx)
-	e.acceptIntegratedReviews(ctx)
 	e.confirmCoordination(ctx)
+	e.resolveProjectReviews(ctx)
+	e.acceptIntegratedReviews(ctx)
 }
 
 func (e *Engine) dispatch(ctx context.Context) {
@@ -489,14 +490,15 @@ func (e *Engine) Retry(ctx context.Context, key string) error {
 
 type Board struct {
 	State
-	ProjectID     string            `json:"projectId,omitempty"`
-	Blocked       map[string]string `json:"blocked"`
-	Running       int               `json:"running"`
-	Waiting       int               `json:"waiting"`
-	Available     int               `json:"available"`
-	Ready         int               `json:"ready"`
-	DataDir       string            `json:"dataDir"`
-	WorkspacePath string            `json:"workspacePath"`
+	ProjectID        string            `json:"projectId,omitempty"`
+	Blocked          map[string]string `json:"blocked"`
+	ReviewInPlanning map[string]bool   `json:"reviewInPlanning"`
+	Running          int               `json:"running"`
+	Waiting          int               `json:"waiting"`
+	Available        int               `json:"available"`
+	Ready            int               `json:"ready"`
+	DataDir          string            `json:"dataDir"`
+	WorkspacePath    string            `json:"workspacePath"`
 }
 
 func (e *Engine) Board(ctx context.Context, projectID string) (Board, error) {
@@ -505,7 +507,7 @@ func (e *Engine) Board(ctx context.Context, projectID string) (Board, error) {
 		return Board{}, err
 	}
 	board := Board{State: state, ProjectID: projectID, Blocked: map[string]string{}, DataDir: e.store.dataDir,
-		WorkspacePath: filepath.Join(e.store.dataDir, workspaceName)}
+		ReviewInPlanning: map[string]bool{}, WorkspacePath: filepath.Join(e.store.dataDir, workspaceName)}
 	var occupied int
 	board.Running, board.Waiting, occupied = activeCounts(state)
 	board.Available = max(0, state.Settings.MaxConcurrent-occupied)
@@ -515,6 +517,9 @@ func (e *Engine) Board(ctx context.Context, projectID string) (Board, error) {
 			continue
 		}
 		run := state.Runs[task.RunID]
+		if reason, openPlanning := projectReviewHold(state, task, run, state.Projects[task.ProjectID]); reason != "" {
+			board.Blocked[key], board.ReviewInPlanning[key] = reason, openPlanning
+		}
 		if repair := run.currentRepair(); repair != nil && repair.State != repairFinished &&
 			task.Status != Done && task.ReviewKind != "input" {
 			board.Blocked[key] = repair.outcome(state, task, run).Reason
@@ -566,6 +571,8 @@ type acceptance struct {
 	Commit           string `json:"commit"`
 	Deliverable      string `json:"deliverable"`
 	Handoff          string `json:"handoff"`
+	projectReviewID  string
+	projectReviewer  string
 }
 
 func readyForApproval(task *Task) bool {
@@ -607,6 +614,10 @@ func (e *Engine) accept(ctx context.Context, key string, review acceptance) erro
 		return errors.New("there is no recorded run for this handoff")
 	}
 	project := state.Projects[task.ProjectID]
+	proof, err := e.approvalProjectReview(ctx, state, task, run, project, review)
+	if err != nil {
+		return err
+	}
 	deliverable := strings.TrimSpace(review.Deliverable)
 	var accepted string
 	if review.Approve {
@@ -624,6 +635,9 @@ func (e *Engine) accept(ctx context.Context, key string, review acceptance) erro
 				return errors.New("the project's integration branch is unavailable")
 			}
 			accepted, err = reviewedCommit(ctx, *project, run)
+			if proof != nil && (err != nil || accepted != proof.Commit) {
+				return changedProjectResult("The worker checkout changed before integration. Review the current result.")
+			}
 			if err == nil && accepted != "" {
 				err = integrateReview(ctx, *project, accepted, "")
 				if err == nil {
@@ -637,6 +651,9 @@ func (e *Engine) accept(ctx context.Context, key string, review acceptance) erro
 			}
 			var failure *approvalGitFailure
 			if errors.As(err, &failure) {
+				if proof != nil {
+					failure.ProjectReviewID = proof.ID
+				}
 				return e.queueApprovalRepair(ctx, *project, task, run, review.Handoff, failure)
 			}
 		default:
@@ -648,6 +665,12 @@ func (e *Engine) accept(ctx context.Context, key string, review acceptance) erro
 	}
 	if err != nil {
 		return err
+	}
+	if proof != nil {
+		if err := checkProjectReviewCommit(ctx, *project, run, proof); err != nil {
+			_ = e.updateProjectReview(ctx, run.ID, proof.ID, projectReviewStale, err.Error())
+			return err
+		}
 	}
 	err = e.store.Change(ctx, func(state *State) error {
 		current := state.Tasks[key]
@@ -665,6 +688,18 @@ func (e *Engine) accept(ctx context.Context, key string, review acceptance) erro
 			stored := state.Runs[run.ID]
 			if stored == nil || stored.Phase != run.Phase || stored.Updated != run.Updated {
 				return errors.New("the session changed while you were reviewing it")
+			}
+			if proof != nil {
+				currentProof := stored.currentProjectReview()
+				if currentProof == nil || currentProof.ID != proof.ID || currentProof.Status != proof.Status ||
+					state.Projects[current.ProjectID].PlanningSession != proof.SessionID {
+					return errors.New("the project-agent review changed during approval")
+				}
+				session := state.Sessions[sessionKey(run.Agent, run.SessionID)]
+				if session == nil || (session.Status != SessionDone && session.Status != SessionIdle) {
+					return errors.New("finish the worker turn and answer its pending requests before accepting")
+				}
+				currentProof.Status, currentProof.Reason = projectReviewAccepted, ""
 			}
 			stored.Phase = phaseDone
 			stored.AcceptedAt, stored.Integration, stored.Deliverable = nowMillis(), accepted, deliverable

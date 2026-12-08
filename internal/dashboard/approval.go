@@ -20,14 +20,15 @@ func containsCommit(ctx context.Context, repo, head, commit string) bool {
 }
 
 type approvalGitFailure struct {
-	Operation    string   `json:"operation"`
-	Message      string   `json:"message"`
-	Output       string   `json:"output,omitempty"`
-	Conflicts    []string `json:"conflicts,omitempty"`
-	SourceCommit string   `json:"sourceCommit"`
-	TargetBranch string   `json:"targetBranch"`
-	TargetCommit string   `json:"targetCommit"`
-	snapshot     string
+	Operation       string   `json:"operation"`
+	Message         string   `json:"message"`
+	Output          string   `json:"output,omitempty"`
+	Conflicts       []string `json:"conflicts,omitempty"`
+	SourceCommit    string   `json:"sourceCommit"`
+	TargetBranch    string   `json:"targetBranch"`
+	TargetCommit    string   `json:"targetCommit"`
+	ProjectReviewID string   `json:"projectReviewId,omitempty"`
+	snapshot        string
 }
 
 func (f *approvalGitFailure) Error() string { return f.Message }
@@ -201,7 +202,8 @@ func (e *Engine) acceptIntegratedReviews(ctx context.Context) {
 		run := state.Runs[task.RunID]
 		project := state.Projects[task.ProjectID]
 		if task.Status != Review || task.ReviewKind != "final" || !hasTaskWorktree(run) ||
-			project == nil || run.Base == "" || len(run.ApprovalRepairs) != 0 {
+			project == nil || project.coordinates() || run.currentProjectReview() != nil ||
+			run.Base == "" || len(run.ApprovalRepairs) != 0 {
 			continue
 		}
 		session := state.Sessions[sessionKey(run.Agent, run.SessionID)]

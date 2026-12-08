@@ -261,6 +261,9 @@ function card(task, project) {
   const footer = node('div', 'card-meta card-footer');
   const agent = run?.agent || task.spec.agent || project.defaultAgent;
   if (agent) footer.append(node('span', '', agentName(agent)));
+  if (state.reviewInPlanning?.[task.key]) {
+    footer.append(button('Open Planning Chat', () => send('planning', { projectId: task.projectId }), 'text-button'));
+  }
   footer.append(button(task.status === 'review' ? 'Review' : 'Details', () => send('details', { taskKey: task.key }), 'text-button'));
   result.append(footer);
   return result;
@@ -430,11 +433,29 @@ function appendAcceptedResult(body, result, run) {
   }
 }
 
+function appendProjectReviews(body, reviews = []) {
+  for (const review of reviews.slice().reverse()) {
+    if (!review.report) continue;
+    const section = node('details', 'result-history project-review');
+    section.open = review === reviews.at(-1);
+    section.append(node('summary', '', 'Project-agent review'));
+    if (review.commit) section.append(node('p', 'preserve', `Reviewed commit ${review.commit}\nIntegration branch ${review.targetBranch}`));
+    section.append(node('p', 'preserve', review.report.summary));
+    if (review.report.tests?.length) {
+      const evidence = node('ul', 'criteria');
+      for (const test of review.report.tests) evidence.append(node('li', 'preserve', test));
+      section.append(node('strong', '', 'Project-agent test evidence'), evidence);
+    }
+    if (review.reason) section.append(node('p', 'preserve', review.reason));
+    body.append(section);
+  }
+}
+
 function appendRepair(body, task, run, repair) {
   const section = node('details', 'result-history approval-repair');
   section.open = repair.state !== 'finished' && task.status !== 'done';
-  section.append(node('summary', '', 'Git approval repair'));
   const failure = repair.failure;
+  section.append(node('summary', '', failure.operation === 'Project agent review' ? 'Requested changes' : 'Git approval repair'));
   section.append(node('p', 'preserve', [failure.operation, failure.message, failure.output].filter(Boolean).join('\n')),
     node('p', 'preserve', `Task branch ${run.branch} at ${failure.sourceCommit}\nIntegration target ${failure.targetBranch} at ${failure.targetCommit}`));
   if (failure.conflicts?.length) {
@@ -453,8 +474,9 @@ function renderDetails(task, run, details) {
     .filter(attempt => attempt.taskKey === task.key && attempt.acceptedAt && attempt.id !== run?.id)
     .sort((a, b) => b.acceptedAt - a.acceptedAt || a.id.localeCompare(b.id));
   const repair = run?.approvalRepairs?.at(-1);
-  const repairStatus = repair && state?.blocked?.[task.key];
-  const raw = JSON.stringify([task, run, details, attempts, previous, repairStatus]);
+  const boardReason = state?.blocked?.[task.key];
+  const openPlanning = state?.reviewInPlanning?.[task.key];
+  const raw = JSON.stringify([task, run, details, attempts, previous, boardReason, openPlanning]);
   if (overlay === 'details' && raw === lastDetails) return;
   const draft = new Map(Array.from(drawer.querySelectorAll('[data-draft]'))
     .filter(input => !input.hasAttribute('data-handoff') || input.value !== input.defaultValue)
@@ -462,22 +484,24 @@ function renderDetails(task, run, details) {
   const focused = document.activeElement;
   const selection = focused instanceof HTMLTextAreaElement ? [focused.selectionStart, focused.selectionEnd] : null;
   const scroll = drawer.querySelector('.drawer-body')?.scrollTop || 0;
-  const historyOpen = drawer.querySelector('.result-history:not(.approval-repair)')?.open || false;
+  const historyOpen = drawer.querySelector('.previous-results')?.open || false;
   lastDetails = raw;
   const body = showDrawer(task.spec.title, 'details', `${task.spec.id} · ${statusName(task.status)}`);
-  const reason = repairStatus || (task.status === 'todo' && task.spec.hold) || task.reason;
+  const reason = boardReason || (task.status === 'todo' && task.spec.hold) || task.reason;
   if (reason) body.append(node('p', 'review-reason', reason));
   if (repair) appendRepair(body, task, run, repair);
+  appendProjectReviews(body, run?.projectReviews);
   if (run?.revision && task.revision !== run.revision) body.append(node('p', 'subtle', 'This run uses the task definition from the earlier published revision.'));
   if (task.status === 'done') appendAcceptedResult(body, task, run);
   if (previous.length) {
-    const history = node('details', 'result-history');
+    const history = node('details', 'result-history previous-results');
     history.open = historyOpen;
     history.append(node('summary', '', 'Previous accepted results'));
     for (const attempt of previous) {
       const entry = node('article', 'activity');
       entry.append(node('strong', '', attempt.spec.title));
       appendAcceptedResult(entry, attempt, attempt);
+      appendProjectReviews(entry, attempt.projectReviews);
       history.append(entry);
     }
     body.append(history);
@@ -494,6 +518,7 @@ function renderDetails(task, run, details) {
   const session = details?.session;
   const live = ['active', 'waiting'].includes(session?.status);
   const managedCodex = run?.agent === 'codex' && !run.imported;
+  if (openPlanning) actions.append(button('Open Planning Chat', () => send('planning', { projectId: task.projectId })));
   if ((run?.sessionId && (!managedCodex || details?.codexSidebar)) || task.reviewKind === 'trust') actions.append(button(task.reviewKind === 'trust' ? 'Open Claude Code to Trust Worktree' : 'Open Session', () => send('session', { taskKey: task.key }), 'primary'));
   if ((managedCodex && run.sessionId) || (session?.launcher === 'codex-vscode' && !live)) {
     actions.append(button('Open in Terminal', () => send('session', { taskKey: task.key, terminal: true })));
@@ -519,7 +544,14 @@ function renderDetails(task, run, details) {
     if (task.status !== 'done') actions.append(button('Link to Plan Task', () => send('link', { taskKey: task.key })));
   }
   if (actions.children.length) body.append(actions);
-  if (task.status === 'review' && ['final', 'interrupted'].includes(task.reviewKind) && !live && !details?.requests?.length) {
+  const projectReview = run?.projectReviews?.at(-1);
+  const project = state?.projects?.[task.projectId];
+  const planning = state?.sessions?.[`codex:${project?.planningSession}`];
+  const reviewPending = (openPlanning && planning?.status === 'waiting') ||
+    !!project?.coordination?.turn?.reviews?.[task.spec.id]?.report ||
+    (projectReview?.runUpdated === run?.updated && ['pending', 'blocked', 'worker'].includes(projectReview?.status)) ||
+    projectReview?.status === 'stale';
+  if (task.status === 'review' && ['final', 'interrupted'].includes(task.reviewKind) && !live && !details?.requests?.length && !reviewPending) {
     appendApproval(body, task, run, details);
   }
   if (details?.requests?.length) {
