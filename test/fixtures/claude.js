@@ -59,18 +59,19 @@ if (args[0] === '--version') {
 }
 
 function draftPlan(session, request) {
-  const plan = path.join(session.cwd, 'PLAN.md');
-  const current = fs.readFileSync(plan, 'utf8');
-  if (!request.includes('relevant local planning documents') || !request.includes('Edit only PLAN.md')) {
+  const destination = /^Use (".+") as the project plan\.$/m.exec(request);
+  if (!destination || !request.includes('relevant local planning documents') || !request.includes('Edit only PLAN.md')) {
     throw new Error('The adoption request needs project sources and a draft scope.');
   }
+  const plan = JSON.parse(destination[1]);
+  const current = fs.readFileSync(plan, 'utf8');
   if (session.repair && request.includes('Prerequisite TEST-99 is missing from this plan.')) {
     const [, incorrect] = /^(TEST-\d+) was a typo/.exec(session.repair);
     fs.writeFileSync(plan, current.replace(`- Depends on: ${incorrect}\n\n`, ''));
     return;
   }
   if (session.acceptance && request.includes('Draft the empty task list')) {
-    const roadmap = fs.readFileSync(path.join(session.cwd, 'docs', 'ROADMAP.md'), 'utf8');
+    const roadmap = fs.readFileSync(path.join(path.dirname(plan), 'docs', 'ROADMAP.md'), 'utf8');
     const [heading, description, pending] = roadmap.trim().split('\n');
     if (current.includes(heading)) return;
     const base = current.startsWith('# Project plan\n\nDescribe the product') ? '# Tool plan\n\n## Tasks\n' : current;

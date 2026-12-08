@@ -12,9 +12,10 @@ func TestChoosePlanningChatBeforeEnrollingFolder(t *testing.T) {
 	ctx := context.Background()
 	store, root := testStore(t)
 	folder := filepath.Join(root, "existing")
-	must(t, os.Mkdir(folder, 0o700))
+	subfolder := filepath.Join(folder, "docs")
+	must(t, os.MkdirAll(subfolder, 0o700))
 	engine, codex, _ := simulatedEngine(store)
-	codex.add(Session{ID: "matching", Agent: CodexAgent, CWD: folder, Status: SessionIdle})
+	codex.add(Session{ID: "matching", Agent: CodexAgent, CWD: subfolder, Status: SessionIdle})
 	codex.add(Session{ID: "other-folder", Agent: CodexAgent, CWD: root, Status: SessionIdle})
 	codex.add(Session{ID: "worker", Agent: CodexAgent, CWD: folder, Status: SessionIdle})
 	must(t, store.Change(ctx, func(state *State) error {
@@ -38,6 +39,9 @@ func TestChoosePlanningChatBeforeEnrollingFolder(t *testing.T) {
 	}
 	session, err := engine.Planning(ctx, project.ID, choices[0].Agent, choices[0].ID, "", false)
 	must(t, err)
+	if session.CWD != subfolder {
+		t.Fatalf("pinning should preserve the selected chat's working directory: %+v", session)
+	}
 	again, err := store.Register(ctx, folder, ClaudeAgent)
 	must(t, err)
 	if again.ID != project.ID || again.PlanningSession != session.ID || again.DefaultAgent != CodexAgent {

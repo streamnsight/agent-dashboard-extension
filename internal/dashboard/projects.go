@@ -285,6 +285,26 @@ func resetTask(task *Task) {
 }
 
 func resolveProject(ctx context.Context, state State, directory string) *Project {
+	return projectMatcher(ctx, state)(directory)
+}
+
+func projectMatcher(ctx context.Context, state State) func(string) *Project {
+	type checkout struct{ common, prefix string }
+	locations := map[string]checkout{}
+	locate := func(directory string) (string, string) {
+		if location, ok := locations[directory]; ok {
+			return location.common, location.prefix
+		}
+		common, prefix := gitLocation(ctx, directory)
+		locations[directory] = checkout{common, prefix}
+		return common, prefix
+	}
+	return func(directory string) *Project {
+		return projectForDirectory(state, directory, locate)
+	}
+}
+
+func projectForDirectory(state State, directory string, locate func(string) (string, string)) *Project {
 	dir, err := canonicalDirectory(directory)
 	if err != nil {
 		return nil
@@ -298,26 +318,59 @@ func resolveProject(ctx context.Context, state State, directory string) *Project
 			closest = project
 		}
 	}
+	if len(state.Projects) == 0 {
+		return nil
+	}
+	var recorded *Project
 	for _, run := range state.Runs {
+		if run.Imported && closest != nil {
+			continue
+		}
 		if run.Worktree == dir || (!run.Imported && inside(run.Worktree, dir)) {
-			if task := state.Tasks[run.TaskKey]; task != nil && state.Projects[task.ProjectID] != nil {
-				return state.Projects[task.ProjectID]
+			if task := state.Tasks[run.TaskKey]; task != nil {
+				if project := state.Projects[task.ProjectID]; project != nil {
+					if recorded != nil && recorded.ID != project.ID {
+						return nil
+					}
+					recorded = project
+				}
 			}
 		}
 	}
-	if closest != nil || len(state.Projects) == 0 {
+	if recorded != nil {
+		return recorded
+	}
+	common, prefix := locate(dir)
+	if common == "" {
 		return closest
 	}
-	common, prefix := gitLocation(ctx, dir)
-	if common == "" {
+	if closest != nil {
+		parentCommon, parentPrefix := locate(closest.Path)
+		relative, samePrefix := strings.CutPrefix(prefix, parentPrefix)
+		if common == parentCommon && samePrefix && filepath.Join(closest.Path, relative) == dir {
+			return closest
+		}
+	}
+	// A linked checkout can be located inside an unrelated project's folder.
+	var gitProject *Project
+	var bestPrefix string
+	ambiguous := false
+	for _, project := range state.Projects {
+		projectCommon, projectPrefix := locate(project.Path)
+		if common != projectCommon || !strings.HasPrefix(prefix, projectPrefix) {
+			continue
+		}
+		if gitProject == nil || len(projectPrefix) > len(bestPrefix) {
+			gitProject, bestPrefix, ambiguous = project, projectPrefix, false
+		} else if len(projectPrefix) == len(bestPrefix) {
+			ambiguous = true
+		}
+	}
+	if ambiguous {
 		return nil
 	}
-	var bestPrefix string
-	for _, project := range state.Projects {
-		projectCommon, projectPrefix := gitLocation(ctx, project.Path)
-		if common == projectCommon && strings.HasPrefix(prefix, projectPrefix) && (closest == nil || len(projectPrefix) > len(bestPrefix)) {
-			closest, bestPrefix = project, projectPrefix
-		}
+	if gitProject != nil {
+		return gitProject
 	}
 	return closest
 }

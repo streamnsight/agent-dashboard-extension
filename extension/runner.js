@@ -1,5 +1,6 @@
 'use strict';
 
+const crypto = require('node:crypto');
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const http = require('node:http');
@@ -57,6 +58,41 @@ class Runner {
       if (error.code !== 'EEXIST') throw error;
     });
     return file;
+  }
+
+  planningRequestPath(directory) {
+    const key = crypto.createHash('sha256').update(directory).digest('hex');
+    return path.join(this.dataDir, 'planning-open', `${key}.json`);
+  }
+
+  async queuePlanningOpen(directory, request) {
+    const filename = this.planningRequestPath(directory);
+    const temporary = `${filename}.${crypto.randomUUID()}`;
+    await fs.mkdir(path.dirname(filename), { recursive: true, mode: 0o700 });
+    try {
+      await fs.writeFile(temporary, JSON.stringify({ ...request, expires: Date.now() + 120000 }), { flag: 'wx', mode: 0o600 });
+      await fs.rename(temporary, filename);
+    } finally {
+      await fs.rm(temporary, { force: true });
+    }
+  }
+
+  async takePlanningOpen(directory) {
+    const filename = this.planningRequestPath(directory);
+    const claimed = `${filename}.${crypto.randomUUID()}`;
+    // Claim the request before reading so only one extension host can launch it.
+    try {
+      await fs.rename(filename, claimed);
+    } catch (error) {
+      if (error.code === 'ENOENT') return null;
+      throw error;
+    }
+    try {
+      const request = JSON.parse(await fs.readFile(claimed, 'utf8'));
+      return request.expires > Date.now() ? request : null;
+    } finally {
+      await fs.rm(claimed, { force: true });
+    }
   }
 
   async start() {

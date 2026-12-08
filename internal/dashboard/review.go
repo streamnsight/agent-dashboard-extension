@@ -1,9 +1,13 @@
 package dashboard
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
+	"maps"
+	"path/filepath"
+	"slices"
 	"strings"
 )
 
@@ -20,6 +24,16 @@ func (e *Engine) Planning(ctx context.Context, projectID, agent, id, instruction
 	}
 	if !replace && id == "" && project.PlanningSession != "" {
 		if session := state.Sessions[sessionKey(project.PlanningAgent, project.PlanningSession)]; session != nil {
+			if session.Launcher == "claude-new" {
+				// The terminal may have started the session since the last inventory poll.
+				observed, _ := e.providers[ClaudeAgent].Inventory(ctx, nil)
+				for _, candidate := range observed {
+					if candidate.ID == session.ID {
+						current, _ := mergeObservation(candidate, session)
+						return current, nil
+					}
+				}
+			}
 			return *session, nil
 		}
 		return Session{Agent: project.PlanningAgent, ID: project.PlanningSession, CWD: project.Path, Title: project.Name + " planning"}, nil
@@ -28,26 +42,31 @@ func (e *Engine) Planning(ctx context.Context, projectID, agent, id, instruction
 	if !validAgent(agent) {
 		return Session{}, errors.New("choose Codex or Claude Code for planning")
 	}
-	save := func(session Session) error {
-		return e.store.Change(ctx, func(state *State) error {
+	pin := func(session Session) (Session, error) {
+		err := e.store.Change(ctx, func(state *State) error {
 			project := state.Projects[projectID]
 			if project == nil {
 				return errors.New("project is unavailable")
 			}
-			for _, candidate := range state.Projects {
-				if candidate.ID != projectID && candidate.PlanningAgent == session.Agent && candidate.PlanningSession == session.ID {
-					return errors.New("this session is already pinned to another project")
-				}
-			}
 			key := sessionKey(session.Agent, session.ID)
-			if existing := state.Sessions[key]; existing != nil && existing.Managed {
+			current := state.Sessions[key]
+			if current != nil && current.Managed {
 				return errors.New("the selected chat belongs to a runner-managed task")
+			}
+			if reason := planningConflicts(*state, projectID)[key]; reason != "" {
+				return errors.New(reason)
+			}
+			if id != "" {
+				if current == nil {
+					return errors.New("the selected local session is unavailable")
+				}
+				if !filepath.IsAbs(current.CWD) || !matchesProject(ctx, *state, current.CWD, projectID) {
+					return errors.New("choose a chat in this project or one of its Git worktrees")
+				}
+				session = *current
 			}
 			for _, task := range state.Tasks {
 				if run := state.Runs[task.RunID]; run != nil && run.Agent == session.Agent && run.SessionID == session.ID {
-					if task.Source == "plan" {
-						return errors.New("this session is attached to a published task")
-					}
 					delete(state.Tasks, task.Key)
 				}
 			}
@@ -55,17 +74,10 @@ func (e *Engine) Planning(ctx context.Context, projectID, agent, id, instruction
 			state.Sessions[key] = &session
 			return nil
 		})
+		return session, err
 	}
 	if id != "" {
-		session := state.Sessions[sessionKey(agent, id)]
-		if session == nil {
-			return Session{}, errors.New("the selected local session is unavailable")
-		}
-		owner := resolveProject(ctx, state, session.CWD)
-		if owner == nil || owner.ID != projectID || !sameDirectory(project.Path, session.CWD) {
-			return Session{}, errors.New("choose a chat from the registered project folder")
-		}
-		return *session, save(*session)
+		return pin(Session{ID: id, Agent: agent})
 	}
 	if agent == ClaudeAgent {
 		id, err := newID()
@@ -73,14 +85,20 @@ func (e *Engine) Planning(ctx context.Context, projectID, agent, id, instruction
 			return Session{}, err
 		}
 		session := Session{ID: id, Agent: agent, Title: project.Name + " planning", CWD: project.Path, Status: SessionUnknown, Launcher: "claude-new"}
-		return session, save(session)
+		return pin(session)
 	}
 	var session Session
 	err = e.providers[agent].Start(ctx, Launch{Title: project.Name + " planning", Directory: project.Path, Instructions: instructions, project: project}, func(started Session) error {
-		session = started
-		return save(session)
+		var err error
+		session, err = pin(started)
+		return err
 	})
 	return session, err
+}
+
+func matchesProject(ctx context.Context, state State, directory, id string) bool {
+	owner := resolveProject(ctx, state, directory)
+	return owner != nil && owner.ID == id
 }
 
 func sameDirectory(path, other string) bool {
@@ -349,35 +367,53 @@ func (e *Engine) SessionsForPlanning(ctx context.Context, projectID, directory s
 	if err != nil {
 		return nil, err
 	}
-	var results []Session
-	seen := map[string]bool{}
-	add := func(session Session) {
-		key := sessionKey(session.Agent, session.ID)
-		if session.ID == "" || seen[key] {
-			return
-		}
-		seen[key] = true
-		if !session.Managed && sameDirectory(root, session.CWD) {
-			results = append(results, session)
+	if projectID == "" {
+		projectID = revisionOf([]byte(root))[:20]
+		// Adoption uses the eventual project's identity without enrolling the folder.
+		if state.Projects[projectID] == nil {
+			state.Projects[projectID] = &Project{ID: projectID, Path: root}
 		}
 	}
-	// The store records whether a session is managed, even when the native inventory omits it.
-	for _, session := range state.Sessions {
-		add(*session)
-	}
-	// Codex can return valid daemon sessions alongside an App Server error.
+	before := state.Sessions
+	sessions := maps.Clone(before)
+	// Include saved chats and valid daemon sessions returned alongside an App Server error.
 	for _, provider := range e.providers {
-		sessions, _ := provider.Inventory(ctx, nil)
-		for _, session := range sessions {
-			add(session)
+		observed, _ := provider.Inventory(ctx, nil)
+		for _, session := range observed {
+			if session.ID != "" {
+				key := sessionKey(session.Agent, session.ID)
+				current, _ := mergeObservation(session, sessions[key])
+				sessions[key] = &current
+			}
 		}
 	}
+	conflicts := planningConflicts(state, projectID)
+	match := projectMatcher(ctx, state)
+	owners := map[string]*Project{}
+	var results []Session
+	for key, session := range sessions {
+		if session.ID == "" || !validAgent(session.Agent) || session.Managed || conflicts[key] != "" || !filepath.IsAbs(session.CWD) {
+			continue
+		}
+		if _, checked := owners[session.CWD]; !checked {
+			owners[session.CWD] = match(session.CWD)
+		}
+		if owner := owners[session.CWD]; owner != nil && owner.ID == projectID {
+			results = append(results, *session)
+		}
+	}
+	slices.SortFunc(results, func(a, b Session) int {
+		if recent := cmp.Compare(b.Updated, a.Updated); recent != 0 {
+			return recent
+		}
+		return strings.Compare(sessionKey(a.Agent, a.ID), sessionKey(b.Agent, b.ID))
+	})
 	if err := e.store.Change(ctx, func(state *State) error {
 		for _, session := range results {
 			key := sessionKey(session.Agent, session.ID)
-			if state.Sessions[key] == nil {
-				copy := session
-				state.Sessions[key] = &copy
+			previous, current := before[key], state.Sessions[key]
+			if (previous == nil && current == nil) || (previous != nil && current != nil && *previous == *current) {
+				state.Sessions[key] = &session
 			}
 		}
 		return nil
@@ -385,6 +421,21 @@ func (e *Engine) SessionsForPlanning(ctx context.Context, projectID, directory s
 		return nil, err
 	}
 	return results, nil
+}
+
+func planningConflicts(state State, projectID string) map[string]string {
+	conflicts := map[string]string{}
+	for _, project := range state.Projects {
+		if project.ID != projectID && project.PlanningSession != "" {
+			conflicts[sessionKey(project.PlanningAgent, project.PlanningSession)] = "this session is already pinned to another project"
+		}
+	}
+	for _, task := range state.Tasks {
+		if run := state.Runs[task.RunID]; task.Source == "plan" && run != nil && run.SessionID != "" {
+			conflicts[sessionKey(run.Agent, run.SessionID)] = "this session is attached to a plan task"
+		}
+	}
+	return conflicts
 }
 
 func (e *Engine) Changes(ctx context.Context, key string) ([]ChangedFile, error) {

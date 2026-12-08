@@ -8,6 +8,13 @@ const { Runner } = require('../extension/runner');
 const { verifyLauncherSmoke, verifyWorkbench, verifyPlanningReopen, until, importedFixtureId } = require('./workbench');
 
 async function run() {
+  const workspace = vscode.workspace.workspaceFile || vscode.workspace.workspaceFolders?.[0]?.uri;
+  const initial = process.env.AGENT_DASHBOARD_TEST_WINDOW;
+  if (workspace && initial && await fs.realpath(workspace.fsPath) !== await fs.realpath(initial)) {
+    // VS Code inherits the test entrypoint in new folder windows. The original host owns test completion.
+    await new Promise(() => {});
+    return;
+  }
   const extension = vscode.extensions.getExtension('local-agent-tools.agent-dashboard');
   assert.ok(extension, 'the Dashboard extension is available');
   const dashboard = await extension.activate();
@@ -62,7 +69,10 @@ async function run() {
     assert.equal(connection.projectId, '');
     assert.equal(Object.keys(connection.state.tasks).length, totalCards);
     assert.equal(connection.state.tasks['external:claude:outside-fixture'].projectId, '');
-    if (scope === 'masterWithFolder') assert.equal(vscode.workspace.workspaceFolders.length, 1);
+    if (scope === 'masterWithFolder') {
+      assert.equal(vscode.workspace.workspaceFolders.length, 1);
+      if (extension.packageJSON.version === require('../package.json').version) await verifyPlanningReopen(runner, first);
+    }
   } else {
     assert.equal(connection.panel.title, 'site Board');
     assert.equal(Object.keys(connection.state.tasks).length, 1);

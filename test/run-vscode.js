@@ -56,7 +56,8 @@ async function main() {
       [['master', master], ['project', first], ['worktree', worktree], ['masterWithFolder', master]];
     const common = { AGENT_DASHBOARD_DATA_DIR: dataDir, AGENT_DASHBOARD_TEST_FIRST: first, AGENT_DASHBOARD_TEST_SECOND: second,
       AGENT_DASHBOARD_TEST_RUNNER_RACE: root,
-      AGENT_DASHBOARD_TEST_CLAUDE_STATE: claudeState, CLAUDE_CONFIG_DIR: path.join(root, 'claude-config') };
+      AGENT_DASHBOARD_TEST_CLAUDE_STATE: claudeState, CLAUDE_CONFIG_DIR: path.join(root, 'claude-config'),
+      CODEX_HOME: path.join(root, 'codex-config') };
     if (!launcher && !initialPackage) {
       const peers = await Promise.allSettled([runWindow('peer1', first), runWindow('peer2', second)]);
       for (const peer of peers) if (peer.status === 'rejected') throw peer.reason;
@@ -70,7 +71,7 @@ async function main() {
       await fs.writeFile(path.join(userData, 'User', 'settings.json'), JSON.stringify({
         'agentDashboard.codexExecutable': path.join(root, 'no-codex'),
         'agentDashboard.claudeExecutable': claude,
-        'workbench.startupEditor': 'none', 'telemetry.telemetryLevel': 'off', 'window.restoreWindows': 'none',
+        'workbench.startupEditor': 'none', 'telemetry.telemetryLevel': 'off', 'window.restoreWindows': 'none', 'window.title': '${rootPath}',
         'files.simpleDialog.enable': true,
         'git.openRepositoryInParentFolders': 'never'
       }));
@@ -84,8 +85,9 @@ async function main() {
         }
       }
       const launchArgs = [folder, '--user-data-dir', userData, '--extensions-dir', extensions, '--skip-welcome', '--disable-workspace-trust'];
-      const env = { ...common, AGENT_DASHBOARD_TEST_SCOPE: scope, AGENT_DASHBOARD_TEST_UPDATED_VERSION: updatedVersion };
-      if (scope === 'launcher' || scope === 'master' || scope === 'project') {
+      const env = { ...common, AGENT_DASHBOARD_TEST_SCOPE: scope, AGENT_DASHBOARD_TEST_WINDOW: folder,
+        AGENT_DASHBOARD_TEST_UPDATED_VERSION: updatedVersion };
+      if (['launcher', 'master', 'project', 'masterWithFolder'].includes(scope)) {
         const port = await loopbackPort();
         launchArgs.push('--remote-debugging-address=127.0.0.1', `--remote-debugging-port=${port}`);
         env.AGENT_DASHBOARD_TEST_UI_PORT = String(port);
@@ -104,12 +106,13 @@ async function main() {
     await fs.copyFile(path.join(__dirname, 'fixtures', 'claude.js'), claude);
     await fs.chmod(claude, 0o700);
     const unassigned = path.join(root, 'unassigned');
+    const subfolder = path.join(first, 'docs');
     await fs.mkdir(unassigned);
     await fs.writeFile(claudeState, JSON.stringify([{
       id: 'outside', sessionId: 'outside-fixture', name: 'Outside test session', cwd: unassigned,
       kind: 'background', state: 'working', startedAt: Date.now()
     }, {
-      sessionId: '36a3e04c-795e-4b7f-908b-0a8c7a864e42', name: 'Existing planning chat', cwd: first,
+      sessionId: '36a3e04c-795e-4b7f-908b-0a8c7a864e42', name: 'Existing planning chat', cwd: subfolder,
       kind: 'interactive', status: 'idle', startedAt: Date.now(), repair: 'TEST-99 was a typo. TEST-01 has no prerequisite.'
     }, {
       sessionId: '6d7a1ef8-f05a-481a-aa30-7f81180bf57a', name: 'Tool planning chat', cwd: second,
@@ -124,6 +127,7 @@ async function main() {
       git(directory, ['config', 'user.email', 'dashboard-test@example.invalid']);
       git(directory, ['-c', 'commit.gpgsign=false', 'commit', '--allow-empty', '-m', 'Initialize project']);
     }
+    await fs.mkdir(subfolder);
     git(first, ['worktree', 'add', '-b', 'test/worktree', worktree]);
   }
 

@@ -1,9 +1,11 @@
 'use strict';
 
 const assert = require('node:assert/strict');
-const test = require('node:test');
+const fs = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
+const test = require('node:test');
+const { Runner } = require('../../extension/runner');
 const { dataDirectory, socketPath } = require('../../extension/runner-platform');
 
 test('regular private data directories use a socket inside the directory', { skip: process.platform === 'win32' }, () => {
@@ -39,4 +41,18 @@ test('the default data directory is per-user and preserves the macOS pilot path'
     process.env.XDG_DATA_HOME = '/home/example/custom data';
     assert.equal(dataDirectory(), '/home/example/custom data/agent-dashboard');
   }
+});
+
+test('only the matching project window can claim a planning request, once', async t => {
+  const runner = new Runner('', () => ({}));
+  runner.dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'dashboard-planning-'));
+  t.after(() => fs.rm(runner.dataDir, { recursive: true, force: true }));
+  const request = { projectId: 'one', selection: { agent: 'codex', sessionId: 'chosen-chat' } };
+  await runner.queuePlanningOpen('/projects/one', request);
+  assert.equal(await runner.takePlanningOpen('/projects/two'), null);
+  const claims = await Promise.all([runner.takePlanningOpen('/projects/one'), runner.takePlanningOpen('/projects/one')]);
+  const received = claims.filter(Boolean);
+  assert.equal(received.length, 1);
+  assert.equal(received[0].projectId, request.projectId);
+  assert.deepEqual(received[0].selection, request.selection);
 });
