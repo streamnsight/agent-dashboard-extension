@@ -341,16 +341,20 @@ func TestApprovalRepairRechecksDispatchBeforeTurn(t *testing.T) {
 	engine, agent, _, project, run, _ := approvalRepairFixture(t)
 	_, _, review := conflictFixture(t, agent, engine, project, run)
 	repairID := requestRepair(t, engine, run, review).RepairID
-	agent.beforeSend = func() {
-		_ = engine.Settings(ctx, Settings{MaxConcurrent: 1, DispatchEnabled: false})
-	}
-	runCycle(t, engine)
-	state := readState(t, engine.store)
-	if repair := state.Runs[run.ID].currentRepair(); agent.textTurns != 0 || repair.State != repairQueued || repair.ID != repairID {
-		t.Fatalf("dispatch was paused before the native request: %+v", repair)
+	for _, pause := range []func(){
+		func() { _ = engine.Settings(ctx, Settings{MaxConcurrent: 1, DispatchEnabled: false}) },
+		func() { _ = engine.SetProjectPaused(ctx, project.ID, true) },
+	} {
+		agent.beforeSend = pause
+		runCycle(t, engine)
+		state := readState(t, engine.store)
+		if repair := state.Runs[run.ID].currentRepair(); agent.textTurns != 0 || repair.State != repairQueued || repair.ID != repairID {
+			t.Fatalf("dispatch was paused before the native request: %+v", repair)
+		}
+		must(t, engine.Settings(ctx, Settings{MaxConcurrent: 1, DispatchEnabled: true}))
+		must(t, engine.SetProjectPaused(ctx, project.ID, false))
 	}
 	agent.beforeSend = nil
-	must(t, engine.Settings(ctx, Settings{MaxConcurrent: 1, DispatchEnabled: true}))
 	must(t, engine.Retry(ctx, run.TaskKey))
 	runCycle(t, engine)
 	if agent.textTurns != 1 || agent.replied != run.SessionID {

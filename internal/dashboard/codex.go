@@ -37,6 +37,8 @@ type codexEvents struct {
 	client         *rpcSocket
 	budgetStopTurn string
 	costTurn       string
+
+	projectStopTurn string
 }
 
 type Codex struct {
@@ -358,6 +360,7 @@ func (c *Codex) threadSession(thread codexThread, known Session) Session {
 			}
 		}
 		if result.Managed && result.Owned {
+			result.TurnID, result.TurnInterrupted = last.ID, last.Status == "interrupted"
 			result.Input = replayCodexInput(known.Input, last)
 		} else if result.Status == SessionDone {
 			for _, raw := range last.Items {
@@ -407,6 +410,11 @@ func (c *Codex) Inventory(ctx context.Context, tracked []Session) ([]Session, er
 		}
 	}
 	for index, session := range result {
+		if session.Owned && session.Managed && (session.TurnInterrupted || session.Status == SessionUnknown) {
+			if details, err := c.readThread(ctx, client, session, true); err == nil {
+				session, result[index] = details.Session, details.Session
+			}
+		}
 		if session.Owned && (session.taskStatus() == SessionActive || session.taskStatus() == SessionWaiting ||
 			(session.Managed && session.Status == SessionIdle)) {
 			c.connectMu.Lock()
@@ -466,13 +474,14 @@ func (c *Codex) Start(ctx context.Context, launch Launch, bind func(Session) err
 	if launch.Prompt == "" {
 		return nil
 	}
-	if _, err := c.startTurn(ctx, client, session, Reply{Text: launch.Prompt}, approvals); err != nil {
+	turnID, err := c.startTurn(ctx, client, session, Reply{Text: launch.Prompt, beforeTurn: launch.beforeTurn}, approvals)
+	if err != nil {
 		if quotaMessage(err.Error()) {
 			return &HoldError{Kind: "quota", Reason: "Codex subscription usage limit reached"}
 		}
 		return err
 	}
-	session.Status = SessionActive
+	session.Status, session.TurnID = SessionActive, turnID
 	return bind(session)
 }
 

@@ -36,7 +36,8 @@ if (args[0] === '--version') {
   fs.writeFileSync(path.join(cwd, 'verified.txt'), 'completed by the Claude fixture\n');
   execFileSync('git', ['add', 'verified.txt'], { cwd });
   execFileSync('git', ['commit', '-m', 'Complete fixture task'], { cwd });
-  sessions.push({ id, sessionId, name, cwd, kind: 'background', state: 'done', startedAt: Date.now() });
+  const state = process.env.AGENT_DASHBOARD_TEST_SCOPE === 'projectRun' ? 'working' : 'done';
+  sessions.push({ id, sessionId, name, cwd, kind: 'background', state, startedAt: Date.now() });
   saveInventory(sessions);
   console.log(`backgrounded · ${id} · ${name}\n  claude attach ${id}    open in this terminal`);
 } else if (args[0] === '--session-id') {

@@ -27,6 +27,7 @@ type Launch struct {
 	Prompt       string
 	Instructions string
 	project      *Project
+	beforeTurn   func() error
 }
 
 type Reply struct {
