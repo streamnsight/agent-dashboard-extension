@@ -28,19 +28,20 @@ func (s Settings) codexWorkspaceCreditsAllowed() bool {
 }
 
 type Project struct {
-	ID                    string               `json:"id"`
-	Name                  string               `json:"name"`
-	Path                  string               `json:"path"`
-	DefaultAgent          string               `json:"defaultAgent"`
-	Paused                bool                 `json:"paused"`
-	HoldNewStarts         bool                 `json:"holdNewStarts,omitempty"`
-	IntegrationBranch     string               `json:"integrationBranch,omitempty"`
-	Revision              string               `json:"revision,omitempty"`
-	PlanningAgent         string               `json:"planningAgent,omitempty"`
-	PlanningSession       string               `json:"planningSession,omitempty"`
-	CodexApprovalReviewer string               `json:"codexApprovalReviewer"`
-	Coordination          *projectCoordination `json:"coordination,omitempty"`
-	ReviewPolicy          projectReviewPolicy  `json:"reviewPolicy"`
+	ID                    string                  `json:"id"`
+	Name                  string                  `json:"name"`
+	Path                  string                  `json:"path"`
+	DefaultAgent          string                  `json:"defaultAgent"`
+	Paused                bool                    `json:"paused"`
+	HoldNewStarts         bool                    `json:"holdNewStarts,omitempty"`
+	IntegrationBranch     string                  `json:"integrationBranch,omitempty"`
+	Revision              string                  `json:"revision,omitempty"`
+	PlanningAgent         string                  `json:"planningAgent,omitempty"`
+	PlanningSession       string                  `json:"planningSession,omitempty"`
+	CodexApprovalReviewer string                  `json:"codexApprovalReviewer"`
+	Coordination          *projectCoordination    `json:"coordination,omitempty"`
+	ReviewPolicy          projectPreference[bool] `json:"reviewPolicy"`
+	AgentLimit            projectPreference[int]  `json:"agentLimit"`
 }
 
 type Task struct {
@@ -146,14 +147,15 @@ type ProviderHealth struct {
 }
 
 type State struct {
-	Settings         Settings                  `json:"settings"`
-	Projects         map[string]*Project       `json:"projects"`
-	Tasks            map[string]*Task          `json:"tasks"`
-	Runs             map[string]*Run           `json:"runs"`
-	Sessions         map[string]*Session       `json:"sessions"`
-	Providers        map[string]ProviderHealth `json:"providers"`
-	BudgetTokensUsed int64                     `json:"budgetTokensUsed"`
-	ReviewDefault    *bool                     `json:"reviewDefault,omitempty"`
+	Settings                 Settings                  `json:"settings"`
+	Projects                 map[string]*Project       `json:"projects"`
+	Tasks                    map[string]*Task          `json:"tasks"`
+	Runs                     map[string]*Run           `json:"runs"`
+	Sessions                 map[string]*Session       `json:"sessions"`
+	Providers                map[string]ProviderHealth `json:"providers"`
+	BudgetTokensUsed         int64                     `json:"budgetTokensUsed"`
+	ReviewDefault            *bool                     `json:"reviewDefault,omitempty"`
+	ProjectAgentLimitDefault int                       `json:"projectAgentLimitDefault"`
 }
 
 func initialState() State {

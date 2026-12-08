@@ -1,7 +1,11 @@
+// Copyright (c) 2020-2022 Oracle and/or its affiliates. All rights reserved.
+// Licensed under the Universal Permissive License v 1.0 as shown at http://oss.oracle.com/licenses/upl.
+
 package dashboard
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,6 +15,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"agentdashboard/internal/runnerplatform"
@@ -86,14 +91,15 @@ func (c *Codex) connected(ctx context.Context) (*rpcSocket, error) {
 	}
 	client, err := dialRPC(ctx, c.socket, c.event)
 	if err != nil {
-		if probe, probeErr := net.DialTimeout("unix", c.socket, 500*time.Millisecond); probeErr == nil {
+		probe, probeErr := net.DialTimeout("unix", c.socket, 500*time.Millisecond)
+		if probeErr == nil {
 			_ = probe.Close()
 			return nil, fmt.Errorf("connect to the Codex App Server: %w", err)
 		}
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		if err := runnerplatform.RemoveSocket(c.socket); err != nil {
+		if err := prepareCodexSocket(c.socket, probeErr); err != nil {
 			return nil, err
 		}
 		if err := c.startServer(); err != nil {
@@ -120,6 +126,50 @@ func (c *Codex) connected(ctx context.Context) (*rpcSocket, error) {
 	c.client = client
 	c.subscribed = make(map[string]bool)
 	return client, nil
+}
+
+func prepareCodexSocket(socket string, probeErr error) error {
+	info, err := os.Lstat(socket)
+	if err == nil && info.Mode()&os.ModeSocket != 0 && os.Geteuid() >= 0 &&
+		(!errors.Is(probeErr, syscall.ECONNREFUSED) || !runnerplatform.OwnedSocket(socket, info)) {
+		return fmt.Errorf("the Codex socket path %s is occupied", socket)
+	}
+	if err != nil || info.Mode()&os.ModeSymlink == 0 || os.Geteuid() < 0 {
+		return runnerplatform.RemoveSocket(socket)
+	}
+	// Codex hashes the canonical advertised path to bind a short per-user
+	// socket. A crashed server can leave that exact alias behind.
+	parent, err := filepath.EvalSymlinks(filepath.Dir(socket))
+	if err != nil {
+		return err
+	}
+	tmp, err := filepath.EvalSymlinks("/tmp")
+	if err != nil {
+		return err
+	}
+	digest := sha256.Sum256([]byte(filepath.Join(parent, filepath.Base(socket))))
+	expected := filepath.Join(tmp, fmt.Sprintf("codex-daemon-%d", os.Geteuid()), fmt.Sprintf("%x", digest))
+	target, err := os.Readlink(socket)
+	if err != nil {
+		return err
+	}
+	if target == expected {
+		// Recheck the alias before changing it. Codex owns the short socket
+		// and its startup lock.
+		current, err := os.Lstat(socket)
+		if err == nil && os.SameFile(info, current) {
+			short, err := os.Lstat(target)
+			if errors.Is(err, os.ErrNotExist) {
+				return os.Remove(socket)
+			}
+			if err == nil && errors.Is(probeErr, syscall.ECONNREFUSED) && runnerplatform.OwnedSocket(target, short) {
+				// Let native startup validate and recover the refused endpoint
+				// under its own lock.
+				return nil
+			}
+		}
+	}
+	return fmt.Errorf("the Codex socket path %s is occupied", socket)
 }
 
 func (c *Codex) recordSubscription(client *rpcSocket, id string) {
@@ -531,6 +581,52 @@ func readCodexThread(ctx context.Context, client *rpcSocket, threadID string, tu
 		return codexThread{}, errors.New("Codex returned a different thread")
 	}
 	return read.Thread, nil
+}
+
+func (c *Codex) readPlanningSession(ctx context.Context, session Session) (*Session, error) {
+	if !session.Owned && session.Launcher == codexDaemonLauncher {
+		if client, err := c.connectDaemon(ctx); err == nil {
+			defer client.conn.Close()
+			thread, err := readCodexThread(ctx, client, session.ID, false)
+			if err == nil && thread.Status.Type != "notLoaded" {
+				observed := c.threadSession(thread, session)
+				observed.Launcher = codexDaemonLauncher
+				return &observed, nil
+			}
+		}
+	}
+	client, err := c.connected(ctx)
+	if err != nil {
+		return nil, err
+	}
+	thread, err := readCodexThread(ctx, client, session.ID, false)
+	if err != nil {
+		var rpc *rpcError
+		if errors.As(err, &rpc) {
+			message := strings.ToLower(rpc.Message)
+			if strings.Contains(message, strings.ToLower(session.ID)) &&
+				(strings.Contains(message, "no rollout found for thread id ") ||
+					strings.HasPrefix(message, "thread not loaded: ") ||
+					strings.HasPrefix(message, "thread not found: ")) {
+				// A live native editor or desktop chat can be absent from saved
+				// history until its first turn. Keep its original client route.
+				if !session.Owned && session.FromHook && fresh(session.Updated) &&
+					(session.Launcher == "codex-vscode" || session.Launcher == "codex-desktop") {
+					return &session, nil
+				}
+				return nil, nil
+			}
+		}
+		return nil, fmt.Errorf("read the pinned Codex chat: %w", err)
+	}
+	if thread.Status.Type == "notLoaded" && filepath.IsAbs(thread.Path) {
+		// The thread index can retain metadata after the saved rollout is gone.
+		if _, err := os.Stat(thread.Path); errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+	}
+	observed := c.threadSession(thread, session)
+	return &observed, nil
 }
 
 func (c *Codex) readThread(ctx context.Context, client *rpcSocket, session Session, turns bool) (SessionDetails, error) {

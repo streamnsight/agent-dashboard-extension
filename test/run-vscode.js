@@ -1,5 +1,9 @@
+// Copyright (c) 2020-2022 Oracle and/or its affiliates. All rights reserved.
+// Licensed under the Universal Permissive License v 1.0 as shown at http://oss.oracle.com/licenses/upl.
+
 'use strict';
 
+const assert = require('node:assert/strict');
 const fs = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
@@ -11,19 +15,23 @@ const { downloadAndUnzipVSCode, runTests, resolveCliPathFromVSCodeExecutablePath
 const { Runner } = require('../extension/runner');
 
 async function main() {
-  const flags = ['launcher', 'chat-intake', 'package-smoke', 'review-policy', 'worker-input', 'project-run', 'plan-review'];
-  const { values: { launcher, 'chat-intake': chatIntake, 'package-smoke': smoke,
-    'review-policy': reviewPolicy, 'worker-input': workerInput, 'project-run': projectRun, 'plan-review': planReview }, positionals } = parseArgs({
+  const flags = ['launcher', 'chat-intake', 'package-smoke', 'review-policy', 'worker-input', 'project-run',
+    'project-agent-limit', 'planning-chat', 'plan-review'];
+  const { values, positionals } = parseArgs({
     options: Object.fromEntries(flags.map(flag => [flag, { type: 'boolean' }])),
     allowPositionals: true
   });
-  if ([launcher, chatIntake, smoke, reviewPolicy, workerInput, projectRun, planReview].filter(Boolean).length > 1 ||
+  const { launcher, 'chat-intake': chatIntake, 'package-smoke': smoke, 'review-policy': reviewPolicy,
+    'worker-input': workerInput, 'project-run': projectRun, 'project-agent-limit': projectAgentLimit,
+    'planning-chat': planningChat, 'plan-review': planReview } = values;
+  const selectedModes = Object.values(values).filter(Boolean).length;
+  if (selectedModes > 1 ||
       positionals.length > (launcher || chatIntake ? 1 : 2) ||
       (smoke && !positionals.length) || (planReview && positionals.length !== 1) ||
-      ((reviewPolicy || workerInput || projectRun) && positionals.length)) {
-    throw new Error('Usage: test/run-vscode.js [--launcher | --chat-intake | --package-smoke | --review-policy | --worker-input | --project-run | --plan-review] [initial.vsix] [update.vsix]');
+      ((reviewPolicy || workerInput || projectRun || projectAgentLimit || planningChat) && positionals.length)) {
+    throw new Error(`Usage: test/run-vscode.js [--${flags.join(' | --')}] [initial.vsix] [update.vsix]`);
   }
-  const useCodexFixture = launcher || workerInput;
+  const useCodexFixture = launcher || workerInput || planningChat;
   const [initialPackage, updatePackage] = positionals.map(filename => path.resolve(filename));
   const windows = process.platform === 'win32';
   const root = await fs.mkdtemp(path.join(windows ? os.tmpdir() : '/tmp', 'agent-dashboard-vscode-'));
@@ -77,7 +85,7 @@ async function main() {
       await fs.writeFile(master, JSON.stringify({ folders: [{ path: first }] }));
       await fs.cp(path.join(__dirname, 'fixtures', 'codex-sidebar'), sidebarFixture, { recursive: true });
       await fs.copyFile(path.join(sourcePath, 'media', 'activity-bar.svg'), path.join(sidebarFixture, 'icon.svg'));
-    } else if (workerInput) {
+    } else if (workerInput || planningChat) {
       await fs.mkdir(first);
       git(first, ['init', '-b', 'main']);
       git(first, ['-c', 'user.name=Dashboard test', '-c', 'user.email=dashboard-test@example.invalid',
@@ -96,15 +104,18 @@ async function main() {
         fixtureExited.then(([code]) => { throw new Error(`The Codex fixture exited with ${code}`); })
       ]);
     }
-    if (reviewPolicy) {
+    if (reviewPolicy || projectAgentLimit) {
       await fs.writeFile(master, JSON.stringify({ folders: [{ path: first }, { path: second }] }));
+    }
+    if (reviewPolicy) {
       await fs.mkdir(path.join(worktree, '.vscode'));
       await fs.writeFile(path.join(worktree, '.vscode', 'settings.json'), '{"agentDashboard.requireReviewOfFinishedWork":true}');
     }
-    const scopes = smoke ? [['packageSmoke', first]] : launcher ? [['launcher', master]] :
+    const scopes = smoke ? [['packageSmoke', first]] : launcher ? [['launcher', master]] : planningChat ? [['planningChat', master]] :
       chatIntake ? [['chatIntake', master]] : workerInput ? [['workerInput', first]] :
       projectRun ? [['projectRun', first], ['projectRunReopen', first]] :
       planReview ? [['planReview', master]] :
+      projectAgentLimit ? [['projectAgentLimit', master]] :
       reviewPolicy ? [['reviewMaster', master], ['reviewWorktree', worktree]] :
       [['master', master], ['project', first], ['worktree', worktree], ['masterWithFolder', master]];
     const common = { AGENT_DASHBOARD_DATA_DIR: dataDir, AGENT_DASHBOARD_TEST_FIRST: first, AGENT_DASHBOARD_TEST_SECOND: second,
@@ -112,7 +123,7 @@ async function main() {
       AGENT_DASHBOARD_TEST_RUNNER_RACE: root,
       AGENT_DASHBOARD_TEST_CLAUDE_STATE: claudeState, CLAUDE_CONFIG_DIR: claudeConfig,
       CODEX_HOME: path.join(root, 'codex-config') };
-    if (!launcher && !chatIntake && !workerInput && !projectRun && !initialPackage && !reviewPolicy) {
+    if (!selectedModes && !initialPackage) {
       const peers = await Promise.allSettled([runWindow('peer1', first), runWindow('peer2', second)]);
       for (const peer of peers) if (peer.status === 'rejected') throw peer.reason;
     }
@@ -129,6 +140,22 @@ async function main() {
         }
       }
       await runWindow(scope, folder);
+    }
+    if (projectAgentLimit) {
+      const limits = async () => {
+        const board = await runner.call('board');
+        const projects = Object.fromEntries(Object.values(board.projects).map(project => [project.name, project.agentLimit]));
+        return { user: board.projectAgentLimitDefault, site: projects.site, tool: projects.tool };
+      };
+      const retained = { user: 3, site: { folder: 1 }, tool: {} };
+      const previous = await runner.health();
+      assert.ok(previous, 'the runner remains available after VS Code closes');
+      assert.deepEqual(await limits(), retained);
+      await stopRunner();
+      const restarted = await runner.start();
+      assert.notEqual(restarted.pid, previous.pid);
+      assert.deepEqual(await limits(), retained, 'the runner preserved the project limits with VS Code closed');
+      console.log('Project limits persisted after the editor closed and the runner restarted');
     }
     if (smoke && updatePackage) {
       const previous = await runner.health();
@@ -150,8 +177,10 @@ async function main() {
           'files.simpleDialog.enable': true,
           'git.openRepositoryInParentFolders': 'never',
           ...(launcher && { 'chat.disableAIFeatures': true, 'extensions.autoUpdate': false, 'extensions.autoCheckUpdates': false,
+            'chatgpt.cliExecutable': path.join(await fs.realpath(dataDir), 'bin', 'codex-sidebar'),
             'extensions.confirmedUriHandlerExtensionIds': ['openai.chatgpt'] }),
-          ...(chatIntake && { 'extensions.confirmedUriHandlerExtensionIds': ['local-agent-tools.agent-dashboard'] })
+          ...(chatIntake && { 'extensions.confirmedUriHandlerExtensionIds': ['local-agent-tools.agent-dashboard'] }),
+          ...(planningChat && { 'window.dialogStyle': 'custom' })
         }));
       }
       let updatedVersion = '';
@@ -168,12 +197,14 @@ async function main() {
       const env = { ...common, AGENT_DASHBOARD_TEST_SCOPE: scope, AGENT_DASHBOARD_TEST_WINDOW: folder,
         AGENT_DASHBOARD_TEST_UPDATED_VERSION: updatedVersion };
       if (scope === 'chatIntake') env.AGENT_DASHBOARD_TEST_PROFILE = userData;
+      if (scope === 'planningChat') env.AGENT_DASHBOARD_TEST_PLANNING_RESUME = path.join(root, 'planning-resume.jsonl');
       if (scope === 'packageSmoke') {
         env.AGENT_DASHBOARD_TEST_RUNTIME_PATH = runtimePath;
         env.AGENT_DASHBOARD_TEST_PREVIOUS_VERSION = previousVersion;
         env.AGENT_DASHBOARD_TEST_UPGRADE_STATE = updatePackage ? upgradeState : '';
       }
-      if (['launcher', 'chatIntake', 'workerInput', 'projectRun', 'projectRunReopen', 'planReview', 'master', 'project', 'masterWithFolder', 'reviewMaster', 'reviewWorktree'].includes(scope)) {
+      if (['launcher', 'chatIntake', 'workerInput', 'planningChat', 'projectRun', 'projectRunReopen', 'projectAgentLimit',
+        'planReview', 'master', 'project', 'masterWithFolder', 'reviewMaster', 'reviewWorktree'].includes(scope)) {
         const port = await loopbackPort();
         launchArgs.push('--remote-debugging-address=127.0.0.1', `--remote-debugging-port=${port}`);
         env.AGENT_DASHBOARD_TEST_UI_PORT = String(port);

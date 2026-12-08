@@ -1,3 +1,6 @@
+// Copyright (c) 2020-2022 Oracle and/or its affiliates. All rights reserved.
+// Licensed under the Universal Permissive License v 1.0 as shown at http://oss.oracle.com/licenses/upl.
+
 'use strict';
 
 const assert = require('node:assert/strict');
@@ -7,7 +10,8 @@ const vscode = require('vscode');
 const { Runner } = require('../extension/runner');
 const {
   verifyBoardRouting, verifyChatIntakeWorkbench, verifyPackageSmoke, verifyWorkerInputWorkbench,
-  verifyProjectRunWorkbench, verifyPlanReviewWorkbench, verifyWorkbench, verifyPlanningReopen, verifyReviewPolicy, verifyReviewWorktree, until, importedFixtureId
+  verifyProjectRunWorkbench, verifyProjectAgentLimit, verifyPlanReviewWorkbench, verifyWorkbench, verifyPlanningReopen,
+  verifyPlanningChatFailure, verifyReviewPolicy, verifyReviewWorktree, until, importedFixtureId
 } = require('./workbench');
 
 async function run() {
@@ -33,6 +37,12 @@ async function run() {
   if (scope === 'workerInput') {
     const runtime = await vscode.commands.executeCommand('agentDashboard.startRunner');
     await verifyWorkerInputWorkbench(runner, first, runtime.codexSocket);
+    return;
+  }
+  if (scope === 'planningChat') {
+    const runtime = await vscode.commands.executeCommand('agentDashboard.startRunner');
+    await verifyPlanningChatFailure(runner, first, runtime);
+    console.log('Both boards reopened the pinned Codex Planning Chat after a terminal launch failure');
     return;
   }
   if (scope === 'packageSmoke') {
@@ -61,6 +71,10 @@ async function run() {
     await until(() => fs.access(pid(peer)).then(() => true, () => false), 'the second VS Code window did not connect to the runner');
     assert.equal(Number(await fs.readFile(pid(peer), 'utf8')), runtime.pid);
     console.log(`Agent Dashboard ${scope} shared the runner`);
+    return;
+  }
+  if (scope === 'projectAgentLimit') {
+    await verifyProjectAgentLimit(runner, first, second);
     return;
   }
   if (scope === 'projectRun' || scope === 'projectRunReopen') {

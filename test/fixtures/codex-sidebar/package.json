@@ -7,6 +7,9 @@
   "main": "./index.js",
   "activationEvents": ["onUri"],
   "contributes": {
+    "configuration": {
+      "properties": { "chatgpt.cliExecutable": { "type": "string", "default": "" } }
+    },
     "commands": [{ "command": "chatgpt.openSidebar", "title": "Open Codex Fixture Sidebar" }],
     "viewsContainers": {
       "secondarySidebar": [{ "id": "codexFixture", "title": "Codex Fixture", "icon": "icon.svg" }]

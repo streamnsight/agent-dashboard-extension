@@ -1,3 +1,6 @@
+// Copyright (c) 2020-2022 Oracle and/or its affiliates. All rights reserved.
+// Licensed under the Universal Permissive License v 1.0 as shown at http://oss.oracle.com/licenses/upl.
+
 package dashboard
 
 import (
@@ -103,6 +106,28 @@ func (e *Engine) Planning(ctx context.Context, projectID, agent, id, instruction
 		return err
 	})
 	return session, err
+}
+
+// codexPlanningSession checks the exact pin without resuming it or changing it.
+// A nil session means Codex confirmed that the requested history is unavailable.
+func (e *Engine) codexPlanningSession(ctx context.Context, projectID, id string) (*Session, error) {
+	state, err := e.store.Read(ctx)
+	if err != nil {
+		return nil, err
+	}
+	project := state.Projects[projectID]
+	if project == nil || id == "" || project.PlanningAgent != CodexAgent || project.PlanningSession != id {
+		return nil, errors.New("the Planning Chat pin changed; reopen Planning Chat from the board")
+	}
+	c, ok := e.providers[CodexAgent].(*Codex)
+	if !ok {
+		return nil, errors.New("the Codex App Server is unavailable")
+	}
+	session := Session{ID: id, Agent: CodexAgent, CWD: project.Path, Title: project.Name + " planning"}
+	if known := state.Sessions[sessionKey(CodexAgent, id)]; known != nil {
+		session = *known
+	}
+	return c.readPlanningSession(ctx, session)
 }
 
 func matchesProject(ctx context.Context, state State, directory, id string) bool {

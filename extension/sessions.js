@@ -1,6 +1,10 @@
+// Copyright (c) 2020-2022 Oracle and/or its affiliates. All rights reserved.
+// Licensed under the Universal Permissive License v 1.0 as shown at http://oss.oracle.com/licenses/upl.
+
 'use strict';
 
 const vscode = require('vscode');
+const { constants } = require('node:fs');
 const fs = require('node:fs/promises');
 const path = require('node:path');
 
@@ -22,9 +26,20 @@ function supportsClaudeWorktreeLinks(version) {
 class Sessions {
   constructor(context) {
     this.terminals = new Map();
+    this.planningLaunches = new WeakMap();
     context.subscriptions.push(vscode.window.onDidCloseTerminal(terminal => {
       for (const [key, value] of this.terminals) {
         if (value === terminal) this.terminals.delete(key);
+      }
+      const launch = this.planningLaunches.get(terminal);
+      this.planningLaunches.delete(terminal);
+      if (!launch) return;
+      const { code, reason } = terminal.exitStatus || {};
+      const starting = Date.now() - launch.started < 5000;
+      if ((reason === vscode.TerminalExitReason.Process && (starting || code !== 0)) ||
+          (reason === vscode.TerminalExitReason.Unknown && starting)) {
+        const status = code === undefined ? '' : ` (exit code ${code})`;
+        launch.failed(`The Codex terminal exited${starting ? ' during startup' : ''}${status}.`);
       }
     }));
   }
@@ -58,16 +73,22 @@ class Sessions {
           }
           if (options.card) return false;
         }
-        return this.terminal(session, runtime.codex, ['resume', '--remote', `unix://${runtime.codexSocket}`, session.id]);
+        return this.codexTerminal(session, runtime.codex, options, runtime.codexSocket);
       }
-      if (!options.terminal && session.launcher === 'codex-vscode' && vscode.extensions?.getExtension('openai.chatgpt')) {
-        return this.codexSidebar(session.id);
-      }
-      if (session.launcher === 'codex-daemon' && runtime.codexDaemonSocket) {
-        const endpoint = await fs.realpath(runtime.codexDaemonSocket).catch(() => null);
-        if (endpoint && await fs.stat(endpoint).then(info => info.isSocket(), () => false)) {
-          return this.terminal(session, runtime.codex, ['resume', '--remote', `unix://${endpoint}`, session.id]);
+      if (!options.terminal && vscode.extensions?.getExtension('openai.chatgpt') &&
+          (session.launcher === 'codex-vscode' || (options.planning && !live && !session.fromHook && session.launcher !== 'codex-daemon'))) {
+        try {
+          return await this.codexSidebar(session.id);
+        } catch (error) {
+          if (!options.planning || live) throw error;
         }
+      }
+      if (session.launcher === 'codex-daemon') {
+        const endpoint = runtime.codexDaemonSocket && await fs.realpath(runtime.codexDaemonSocket).catch(() => null);
+        if (endpoint && await fs.stat(endpoint).then(info => info.isSocket(), () => false)) {
+          return this.codexTerminal(session, runtime.codex, options, endpoint);
+        }
+        if (options.planning) throw new Error('The Codex daemon connection is unavailable.');
       }
       if (!options.terminal && session.launcher === 'codex-desktop') {
         const uri = vscode.Uri.parse(`codex://threads/${encodeURIComponent(session.id)}`);
@@ -76,7 +97,7 @@ class Sessions {
       // Commencing a second client for an outside live Codex CLI thread can contend with the original.
       if (live) return false;
       if (options.terminal || ['done', 'failed', 'idle'].includes(session.status) || (options.planning && !session.fromHook)) {
-        return this.terminal(session, runtime.codex, ['resume', session.id]);
+        return this.codexTerminal(session, runtime.codex, options);
       }
       return false;
     }
@@ -128,11 +149,48 @@ class Sessions {
     }
   }
 
-  async codexSidebar(id) {
-    const uri = vscode.Uri.parse(`${vscode.env.uriScheme}://openai.chatgpt/local/${encodeURIComponent(id)}`);
+  async openManagedPlanningSidebar(id, runtime) {
+    if (await this.sharedCodex(runtime)) return this.codexSidebar(id);
+    if (!this.configuredCodexSidebar(runtime)) return false;
+    // In a newly opened project window, revealing the sidebar can start the configured bridge.
     await vscode.commands.executeCommand('chatgpt.openSidebar');
+    for (let attempt = 0; attempt < 15; attempt++) {
+      if (await this.sharedCodex(runtime)) return this.codexSidebar(id, false);
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+    return false;
+  }
+
+  configuredCodexSidebar(runtime) {
+    return runtime.dataDir &&
+      vscode.workspace.getConfiguration('chatgpt').get('cliExecutable') === path.join(runtime.dataDir, 'bin', 'codex-sidebar');
+  }
+
+  async codexSidebar(id, reveal = true) {
+    const uri = vscode.Uri.parse(`${vscode.env.uriScheme}://openai.chatgpt/local/${encodeURIComponent(id)}`);
+    if (reveal) await vscode.commands.executeCommand('chatgpt.openSidebar');
     await vscode.commands.executeCommand('vscode.open', await vscode.env.asExternalUri(uri));
     return true;
+  }
+
+  async codexTerminal(session, executable, options, endpoint) {
+    const remote = session.owned || endpoint !== undefined;
+    if (options.planning) {
+      if (!session.cwd || !path.isAbsolute(session.cwd) ||
+          !await fs.stat(session.cwd).then(info => info.isDirectory(), () => false) ||
+          !await fs.access(session.cwd, constants.X_OK).then(() => true, () => false)) {
+        throw new Error(`The planning chat working directory is unavailable${session.cwd ? ` (${session.cwd})` : ''}.`);
+      }
+      if (!executable || !await fs.stat(executable).then(info => info.isFile(), () => false) ||
+          !await fs.access(executable, constants.X_OK).then(() => true, () => false)) {
+        throw new Error(`The configured Codex executable is unavailable${executable ? ` (${executable})` : ''}. Check Agent Dashboard settings.`);
+      }
+      if (remote && (!endpoint || !await fs.stat(endpoint).then(info => info.isSocket(), () => false))) {
+        throw new Error('The Codex App Server socket is unavailable.');
+      }
+    }
+    const args = remote ? ['resume', '--remote', `unix://${endpoint}`, session.id] : ['resume', session.id];
+    return this.terminal(session, executable, args, options.onLaunchFailure);
   }
 
   trust(run, runtime) {
@@ -140,7 +198,7 @@ class Sessions {
       runtime.claude, ['--permission-mode', 'manual']);
   }
 
-  terminal(session, shellPath, shellArgs) {
+  terminal(session, shellPath, shellArgs, onLaunchFailure) {
     const key = `${session.agent}:${session.id}`;
     let terminal = this.terminals.get(key);
     if (!terminal || terminal.exitStatus) {
@@ -159,6 +217,7 @@ class Sessions {
         name: session.title || (session.agent === 'codex' ? 'Codex' : 'Claude Code'), shellPath, shellArgs,
         cwd: session.cwd || undefined, env, location: { viewColumn: vscode.ViewColumn.Beside, preserveFocus: false }
       });
+      if (onLaunchFailure) this.planningLaunches.set(terminal, { started: Date.now(), failed: onLaunchFailure });
     }
     this.terminals.set(key, terminal);
     terminal.show();
