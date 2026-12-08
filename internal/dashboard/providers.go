@@ -61,13 +61,14 @@ type Request struct {
 }
 
 type SessionDetails struct {
-	Session        Session         `json:"session"`
-	Activity       []Activity      `json:"activity"`
-	Requests       []Request       `json:"requests"`
-	Tests          []string        `json:"tests"`
-	HandoffDraft   string          `json:"handoffDraft,omitempty"`
-	ImportedReview *importedReview `json:"importedReview,omitempty"`
-	logOnly        bool
+	Session            Session         `json:"session"`
+	Activity           []Activity      `json:"activity"`
+	Requests           []Request       `json:"requests"`
+	Tests              []string        `json:"tests"`
+	HandoffDraft       string          `json:"handoffDraft,omitempty"`
+	ImportedReview     *importedReview `json:"importedReview,omitempty"`
+	logOnly            bool
+	completionResponse string
 }
 
 type HoldError struct {
@@ -110,7 +111,7 @@ func command(ctx context.Context, timeout time.Duration, binary, directory strin
 	return out, nil
 }
 
-func workerPrompt(task *Task, project Project) string {
+func workerPrompt(run Run, project Project) string {
 	return fmt.Sprintf(`Work on task %s in the Git worktree already prepared for this task.
 
 %s
@@ -125,8 +126,8 @@ Review instructions:
 - Run the relevant tests and record their command and result in your final response under "Tests".
 - In your normal completion response, include a short "## Handoff" section summarizing decisions, changed files or deliverables, test results, and any open caveats.
 - If human input is needed and a native question or approval is unavailable, end your response with [[dashboard:needs-input]] and state the question.
-- Leave integration with %s to the reviewer.`, task.Spec.ID, task.Spec.Title, task.Spec.Description,
-		strings.Join(task.Spec.Acceptance, "\n- "), firstNonempty(project.IntegrationBranch, "the integration branch"))
+- Leave integration with %s to the reviewer.`, run.Spec.ID, run.Spec.Title, run.Spec.Description,
+		strings.Join(run.Spec.Acceptance, "\n- "), firstNonempty(project.IntegrationBranch, "the integration branch")) + verificationInstructions(run)
 }
 
 func firstNonempty(values ...string) string {

@@ -112,7 +112,7 @@ func (e *Engine) reconcile(ctx context.Context) {
 		}
 	}
 	e.confirmApprovalRepairs(ctx)
-	e.acceptIntegratedReviews(ctx)
+	e.acceptFinishedWork(ctx)
 }
 
 func (e *Engine) dispatch(ctx context.Context) {
@@ -286,7 +286,7 @@ func (e *Engine) launch(ctx context.Context, run Run) {
 		return
 	}
 	launch := Launch{RunID: run.ID, Token: run.Token, Title: run.Spec.ID + " " + run.Spec.Title,
-		Directory: run.Worktree, Prompt: workerPrompt(&Task{Spec: run.Spec}, project) + prerequisitePrompt(run.Prerequisites), project: &project}
+		Directory: run.Worktree, Prompt: workerPrompt(run, project) + prerequisitePrompt(run.Prerequisites), project: &project}
 	startAuthorized := false
 	bind := func(session Session) error {
 		err := e.store.Change(ctx, func(state *State) error {
@@ -525,6 +525,7 @@ type acceptance struct {
 	Commit           string `json:"commit"`
 	Deliverable      string `json:"deliverable"`
 	Handoff          string `json:"handoff"`
+	automatic        bool
 }
 
 func readyForApproval(task *Task) bool {
@@ -568,6 +569,23 @@ func (e *Engine) accept(ctx context.Context, key string, review acceptance) erro
 	project := state.Projects[task.ProjectID]
 	deliverable := strings.TrimSpace(review.Deliverable)
 	var accepted string
+	var response string
+	var evidence *completionEvidence
+	var applyIntegration func() error
+	var session *Session
+	if review.automatic {
+		if !automaticReviewCandidate(state, task, run) {
+			return errCompletionChanged
+		}
+		if !currentPrerequisites(state, task, run) {
+			return errors.New("The task is held or its accepted prerequisites changed. Review this run against the current plan.")
+		}
+		session = state.Sessions[sessionKey(run.Agent, run.SessionID)]
+		response, err = e.workerCompletion(ctx, run, *session)
+		if err != nil {
+			return err
+		}
+	}
 	if review.Approve {
 		if run != nil {
 			session := state.Sessions[sessionKey(run.Agent, run.SessionID)]
@@ -583,20 +601,41 @@ func (e *Engine) accept(ctx context.Context, key string, review acceptance) erro
 				return errors.New("the project's integration branch is unavailable")
 			}
 			accepted, err = reviewedCommit(ctx, *project, run)
-			if err == nil && accepted != "" {
-				err = integrateReview(ctx, *project, accepted, "")
-				if err == nil {
-					accepted, err = integratedCommit(ctx, *project, accepted)
+			if err == nil && review.automatic {
+				report, problem := readCompletion(response)
+				if problem == nil && strings.TrimSpace(report.HumanReview) != "" {
+					return fmt.Errorf("Human sign-off required: %s", report.HumanReview)
 				}
-			} else if err == nil {
-				if run.currentRepair() != nil {
-					return errors.New("the repaired task needs a commit before it can be approved")
+				if !run.Spec.equal(task.Spec) {
+					problem = errors.New("the published task definition changed after the worker started")
 				}
-				deliverable = firstNonempty(strings.TrimSpace(review.Handoff), "Approved session result")
+				if problem == nil {
+					problem = report.validate(run, accepted)
+				}
+				review.Handoff = handoffDraft([]Activity{{Kind: "assistant", Text: response}})
+				if problem == nil && review.Handoff == "" {
+					problem = errors.New("include a Handoff with the verified result")
+				}
+				if problem != nil {
+					return e.queueVerificationRepair(ctx, *project, task, run, accepted, problem)
+				}
+				evidence = &report
 			}
-			var failure *approvalGitFailure
-			if errors.As(err, &failure) {
-				return e.queueApprovalRepair(ctx, *project, task, run, review.Handoff, failure)
+			if err == nil {
+				switch {
+				case accepted != "":
+					var requiredParent string
+					if review.automatic {
+						requiredParent = run.Base
+					}
+					applyIntegration, err = prepareReviewIntegration(ctx, *project, accepted, requiredParent)
+				case evidence != nil:
+					deliverable = strings.TrimSpace(evidence.Deliverable)
+				case run.currentRepair() != nil && run.currentRepair().Failure.Kind != "verification":
+					return errors.New("the repaired task needs a commit before it can be approved")
+				default:
+					deliverable = firstNonempty(strings.TrimSpace(review.Handoff), "Approved session result")
+				}
 			}
 		default:
 			deliverable = firstNonempty(strings.TrimSpace(review.Handoff), "Approved session result")
@@ -606,7 +645,20 @@ func (e *Engine) accept(ctx context.Context, key string, review acceptance) erro
 		accepted, err = verifyIntegration(ctx, project, run, strings.TrimSpace(review.Commit), deliverable)
 	}
 	if err != nil {
+		var failure *approvalFailure
+		if errors.As(err, &failure) {
+			return e.acceptanceRepair(ctx, *project, task, run, review, failure)
+		}
 		return err
+	}
+	if review.automatic {
+		latestResponse, err := e.workerCompletion(ctx, run, *session)
+		if err != nil {
+			return err
+		}
+		if latestResponse != response {
+			return errCompletionChanged
+		}
 	}
 	err = e.store.Change(ctx, func(state *State) error {
 		current := state.Tasks[key]
@@ -614,7 +666,7 @@ func (e *Engine) accept(ctx context.Context, key string, review acceptance) erro
 			current.ReviewKind != task.ReviewKind || current.ProjectID != task.ProjectID {
 			return errors.New("the task changed while you were reviewing it")
 		}
-		if accepted != "" {
+		if accepted != "" || review.automatic {
 			currentProject := state.Projects[current.ProjectID]
 			if currentProject == nil || currentProject.IntegrationBranch != project.IntegrationBranch {
 				return errors.New("the integration branch changed while you were reviewing the task")
@@ -625,9 +677,43 @@ func (e *Engine) accept(ctx context.Context, key string, review acceptance) erro
 			if stored == nil || stored.Phase != run.Phase || stored.Updated != run.Updated {
 				return errors.New("the session changed while you were reviewing it")
 			}
+			latest := state.Sessions[sessionKey(stored.Agent, stored.SessionID)]
+			if review.Approve && latest != nil && (latest.Status == SessionActive || latest.Status == SessionWaiting) {
+				return errors.New("finish the active turn and answer any pending requests before approving")
+			}
+			if review.automatic {
+				if !automaticReviewCandidate(*state, current, stored) || !currentTaskDefinition(*state, current, stored) ||
+					stored.SessionID != run.SessionID || latest.Updated != session.Updated {
+					return errCompletionChanged
+				}
+				commit, err := reviewedCommit(ctx, *project, stored)
+				if err != nil {
+					return err
+				}
+				if commit != accepted {
+					return errCompletionChanged
+				}
+				if accepted == "" {
+					if _, err := integratedCommit(ctx, *project, run.Base); err != nil {
+						return fmt.Errorf("the verified starting commit is no longer on the integration branch: %w", err)
+					}
+				}
+				if stored.ReviewDraft != nil && strings.TrimSpace(*stored.ReviewDraft) != "" {
+					review.Handoff = *stored.ReviewDraft
+				}
+				if codex, ok := e.providers[CodexAgent].(*Codex); run.Agent == CodexAgent && ok && codex.completionPending(run.SessionID) {
+					return errCompletionChanged
+				}
+			}
+			if applyIntegration != nil {
+				if err := applyIntegration(); err != nil {
+					return err
+				}
+			}
 			stored.Phase = phaseDone
 			stored.AcceptedAt, stored.Integration, stored.Deliverable = nowMillis(), accepted, deliverable
 			stored.Handoff = review.Handoff
+			stored.Completion, stored.CompletionIssue = evidence, ""
 		}
 		if run != nil && current.Published && current.Source == "plan" && !current.Spec.equal(run.Spec) {
 			resetTask(current)
@@ -638,8 +724,20 @@ func (e *Engine) accept(ctx context.Context, key string, review acceptance) erro
 		}
 		return nil
 	})
+	var failure *approvalFailure
+	if errors.As(err, &failure) {
+		return e.acceptanceRepair(ctx, *project, task, run, review, failure)
+	}
 	e.Signal()
 	return err
+}
+
+func (e *Engine) acceptanceRepair(ctx context.Context, project Project, task *Task, run *Run, review acceptance, failure *approvalFailure) error {
+	var draft *string
+	if !review.automatic {
+		draft = &review.Handoff
+	}
+	return e.queueApprovalRepair(ctx, project, task, run, draft, failure, review.automatic)
 }
 
 func runForTask(state State, key string) (*Task, *Run, error) {

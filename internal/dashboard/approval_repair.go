@@ -19,14 +19,14 @@ const (
 )
 
 type approvalRepair struct {
-	ID             string             `json:"id"`
-	State          string             `json:"state"`
-	Failure        approvalGitFailure `json:"failure"`
-	SourceSnapshot string             `json:"sourceSnapshot,omitempty"`
-	Reason         string             `json:"reason,omitempty"`
-	ReviewDraft    string             `json:"reviewDraft,omitempty"`
-	ReviewUpdated  int64              `json:"reviewUpdated"`
-	SessionUpdated int64              `json:"sessionUpdated"`
+	ID             string          `json:"id"`
+	State          string          `json:"state"`
+	Failure        approvalFailure `json:"failure"`
+	SourceSnapshot string          `json:"sourceSnapshot,omitempty"`
+	Reason         string          `json:"reason,omitempty"`
+	ReviewDraft    string          `json:"reviewDraft,omitempty"`
+	ReviewUpdated  int64           `json:"reviewUpdated"`
+	SessionUpdated int64           `json:"sessionUpdated"`
 }
 
 func (r *Run) currentRepair() *approvalRepair {
@@ -45,7 +45,7 @@ type approvalRepairRequested struct {
 
 func (r *approvalRepairRequested) Error() string { return r.Reason }
 
-func (e *Engine) queueApprovalRepair(ctx context.Context, project Project, task *Task, run *Run, draft string, failure *approvalGitFailure) error {
+func (e *Engine) queueApprovalRepair(ctx context.Context, project Project, task *Task, run *Run, draft *string, failure *approvalFailure, automatic bool) error {
 	if run.SessionID == "" {
 		return failure
 	}
@@ -59,7 +59,11 @@ func (e *Engine) queueApprovalRepair(ctx context.Context, project Project, task 
 		}
 		failure.TargetCommit = head
 	}
-	id := revisionOf([]byte(strings.Join([]string{run.ID, run.Branch, failure.SourceCommit, failure.snapshot,
+	identity := failure.snapshot
+	if failure.Kind == "verification" {
+		identity = failure.Kind + "\x00" + taskDefinition(task.Spec) + "\x00" + failure.Message
+	}
+	id := revisionOf([]byte(strings.Join([]string{run.ID, run.Branch, failure.SourceCommit, identity,
 		failure.TargetBranch, failure.TargetCommit}, "\x00")))
 	var outcome *approvalRepairRequested
 	err := e.store.Change(ctx, func(state *State) error {
@@ -71,6 +75,10 @@ func (e *Engine) queueApprovalRepair(ctx context.Context, project Project, task 
 			registered == nil || registered.IntegrationBranch != project.IntegrationBranch {
 			return errors.New("the task, session or integration target changed during approval")
 		}
+		if automatic && (!automaticReviewCandidate(*state, current, stored) || !currentPrerequisites(*state, current, stored) ||
+			!current.Spec.equal(task.Spec)) {
+			return errCompletionChanged
+		}
 		for _, previous := range stored.ApprovalRepairs {
 			if previous.ID == id {
 				return fmt.Errorf("%s. A repair already exists for this result and target. Continue in the original session", failure.Message)
@@ -80,12 +88,22 @@ func (e *Engine) queueApprovalRepair(ctx context.Context, project Project, task 
 		if session == nil || session.Status == SessionActive || session.Status == SessionWaiting {
 			return failure
 		}
+		if draft != nil {
+			stored.ReviewDraft = draft
+		}
 		repair := approvalRepair{ID: id, State: repairQueued, Failure: *failure, SourceSnapshot: failure.snapshot,
-			ReviewDraft: draft, ReviewUpdated: run.Updated, SessionUpdated: session.Updated}
+			ReviewUpdated: run.Updated, SessionUpdated: session.Updated}
+		if stored.ReviewDraft != nil {
+			repair.ReviewDraft = *stored.ReviewDraft
+		}
+		if failure.Kind == "verification" && !stored.Spec.equal(current.Spec) {
+			stored.Spec, stored.Revision = current.Spec, current.Revision
+		}
 		if !session.Owned || run.Agent != CodexAgent {
 			repair.State, repair.Reason = repairManual, "Send the repair in the original "+agentLabel(run.Agent)+" session"
 		}
 		stored.ApprovalRepairs = append(stored.ApprovalRepairs, repair)
+		stored.CompletionIssue = ""
 		stored.Phase, stored.Updated = phaseReview, max(nowMillis(), stored.Updated+1)
 		current.ReviewKind, current.Reason, current.RetryAt = "repair", failure.Message, 0
 		outcome = repair.outcome(*state, current, stored)
@@ -154,6 +172,25 @@ func (r *approvalRepair) prompt(run *Run) string {
 	}
 	failure := r.Failure
 	diagnostic := strings.Join(nonempty(failure.Message, failure.Output), "\n")
+	if failure.Kind == "verification" {
+		return fmt.Sprintf(`%s
+
+Verification of %s could not complete.
+%s
+
+Continue in the existing task worktree %q on branch %q. Use this task definition for verification.
+
+%s
+
+%s
+
+Acceptance criteria:
+- %s
+
+Fix failed checks or refresh stale evidence, then rerun the relevant checks and provide a fresh Handoff and verification report. Ask for human input if a decision is still needed.`,
+			r.marker(), run.Spec.ID, diagnostic, run.Worktree, run.Branch, run.Spec.Title, run.Spec.Description,
+			strings.Join(run.Spec.Acceptance, "\n- ")) + verificationInstructions(*run)
+	}
 	return fmt.Sprintf(`%s
 
 Approval of %s stopped at this Git operation.
@@ -166,7 +203,7 @@ Integration target %q at %s when approval failed%s
 
 Repair the result only in the task worktree, on its recorded branch. Check the worktree and target branch before editing and account for changes since the failed approval. Preserve unrelated changes and ask for human input if ownership or the intended resolution is unclear. Leave the shared checkout, drafts, staging area, and integration branch intact. Commit the corrected task result, run the relevant tests again, and report the commit and test results in your handoff for fresh review.`,
 		r.marker(), run.Spec.ID, failure.Operation, diagnostic,
-		run.Worktree, run.Branch, failure.SourceCommit, failure.TargetBranch, failure.TargetCommit, conflicts)
+		run.Worktree, run.Branch, failure.SourceCommit, failure.TargetBranch, failure.TargetCommit, conflicts) + verificationInstructions(*run)
 }
 
 func queuedApprovalRepair(state State, task *Task) bool {
@@ -199,12 +236,16 @@ func (e *Engine) resumeApprovalRepair(ctx context.Context, claim Run) error {
 		return errRepairResultChanged
 	}
 	target, err := integrationHead(ctx, *project)
-	if err != nil || (repair.SourceSnapshot == "" && containsCommit(ctx, project.Path, target, repair.Failure.SourceCommit)) {
+	if err != nil || (repair.Failure.Kind != "verification" && repair.SourceSnapshot == "" && containsCommit(ctx, project.Path, target, repair.Failure.SourceCommit)) {
 		return errRepairResultChanged
 	}
 	commit, problem := reviewedCommit(ctx, *project, run)
-	if repair.SourceSnapshot != "" {
-		var incomplete *approvalGitFailure
+	if repair.Failure.Kind == "verification" {
+		if !currentTaskDefinition(state, task, run) || problem != nil || firstNonempty(commit, run.Base) != repair.Failure.SourceCommit {
+			return errRepairResultChanged
+		}
+	} else if repair.SourceSnapshot != "" {
+		var incomplete *approvalFailure
 		if !errors.As(problem, &incomplete) || incomplete.SourceCommit != repair.Failure.SourceCommit ||
 			incomplete.snapshot != repair.SourceSnapshot {
 			return errRepairResultChanged

@@ -28,15 +28,16 @@ func (s Settings) codexWorkspaceCreditsAllowed() bool {
 }
 
 type Project struct {
-	ID                    string `json:"id"`
-	Name                  string `json:"name"`
-	Path                  string `json:"path"`
-	DefaultAgent          string `json:"defaultAgent"`
-	IntegrationBranch     string `json:"integrationBranch,omitempty"`
-	Revision              string `json:"revision,omitempty"`
-	PlanningAgent         string `json:"planningAgent,omitempty"`
-	PlanningSession       string `json:"planningSession,omitempty"`
-	CodexApprovalReviewer string `json:"codexApprovalReviewer"`
+	ID                    string              `json:"id"`
+	Name                  string              `json:"name"`
+	Path                  string              `json:"path"`
+	DefaultAgent          string              `json:"defaultAgent"`
+	IntegrationBranch     string              `json:"integrationBranch,omitempty"`
+	Revision              string              `json:"revision,omitempty"`
+	PlanningAgent         string              `json:"planningAgent,omitempty"`
+	PlanningSession       string              `json:"planningSession,omitempty"`
+	CodexApprovalReviewer string              `json:"codexApprovalReviewer"`
+	ReviewPolicy          projectReviewPolicy `json:"reviewPolicy"`
 }
 
 type Task struct {
@@ -87,7 +88,10 @@ type Run struct {
 	AcceptedAt     int64                `json:"acceptedAt,omitempty"`
 	TokensUsed     int64                `json:"tokensUsed,omitempty"`
 
-	ApprovalRepairs []approvalRepair `json:"approvalRepairs,omitempty"`
+	ApprovalRepairs []approvalRepair    `json:"approvalRepairs,omitempty"`
+	ReviewDraft     *string             `json:"reviewDraft,omitempty"`
+	Completion      *completionEvidence `json:"completion,omitempty"`
+	CompletionIssue string              `json:"completionIssue,omitempty"`
 
 	// This run was linked or resumed with an explicit task association.
 	ExplicitAssociation bool `json:"explicitAssociation,omitempty"`
@@ -137,6 +141,7 @@ type State struct {
 	Sessions         map[string]*Session       `json:"sessions"`
 	Providers        map[string]ProviderHealth `json:"providers"`
 	BudgetTokensUsed int64                     `json:"budgetTokensUsed"`
+	ReviewDefault    *bool                     `json:"reviewDefault,omitempty"`
 }
 
 func initialState() State {

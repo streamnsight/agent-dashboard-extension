@@ -60,13 +60,13 @@ class Runner {
     return file;
   }
 
-  planningRequestPath(directory) {
+  windowRequestPath(kind, directory) {
     const key = crypto.createHash('sha256').update(directory).digest('hex');
-    return path.join(this.dataDir, 'planning-open', `${key}.json`);
+    return path.join(this.dataDir, `${kind}-open`, `${key}.json`);
   }
 
-  async queuePlanningOpen(directory, request) {
-    const filename = this.planningRequestPath(directory);
+  async queueWindowOpen(kind, directory, request) {
+    const filename = this.windowRequestPath(kind, directory);
     const temporary = `${filename}.${crypto.randomUUID()}`;
     await fs.mkdir(path.dirname(filename), { recursive: true, mode: 0o700 });
     try {
@@ -77,10 +77,10 @@ class Runner {
     }
   }
 
-  async takePlanningOpen(directory) {
-    const filename = this.planningRequestPath(directory);
+  async takeWindowOpen(kind, directory) {
+    const filename = this.windowRequestPath(kind, directory);
     const claimed = `${filename}.${crypto.randomUUID()}`;
-    // Claim the request before reading so only one extension host can launch it.
+    // Claim the request before reading so only one extension host can handle it.
     try {
       await fs.rename(filename, claimed);
     } catch (error) {

@@ -6,6 +6,7 @@ const drawer = document.getElementById('drawer');
 const notice = document.getElementById('notice');
 const columns = [['todo', 'TODO'], ['in_progress', 'In Progress'], ['review', 'Review'], ['done', 'Done']];
 const dispatchSetting = 'Enable automatic dispatch';
+const reviewSetting = 'Require Review of Finished Work';
 const projectId = document.body.dataset.projectId;
 const saved = vscode.getState() || {};
 const collapsed = new Set(saved.collapsed || []);
@@ -93,7 +94,7 @@ function renderOffline() {
   header.append(node('h1', '', projectId ? 'Project Board' : 'Global Board'));
   const empty = node('section', 'empty');
   empty.append(node('h2', '', 'The local runner is stopped'), node('p', '', 'Start the runner to view projects, plans, and active sessions.'),
-    button('Start Runner', () => send('start'), 'primary'));
+    button('Start Runner', () => send('start'), 'primary'), button(reviewSetting, () => send('reviewSettings')));
   root.replaceChildren(header, empty);
 }
 
@@ -207,6 +208,7 @@ function lane(project, tasks, collapsible) {
     if (Object.hasOwn(project, 'codexApprovalReviewer')) {
       options.append(button('Codex Approvals', () => { more.removeAttribute('open'); send('projectCodexApprovals', { projectId: project.id }); }));
     }
+    if (!projectId) options.append(button(reviewSetting, () => { more.removeAttribute('open'); send('reviewSettings', { projectId: project.id }); }));
     more.append(options);
     actions.append(more);
     heading.append(actions);
@@ -332,7 +334,7 @@ function renderSettings() {
     send('settings', { settings });
     closeDrawer();
   });
-  body.append(form);
+  body.append(form, button(reviewSetting, () => send('reviewSettings', { projectId })));
 }
 
 function renderPreview(project, plan, title) {
@@ -424,6 +426,19 @@ function appendAcceptedResult(body, result, run) {
   if (result.integration) body.append(node('p', 'subtle', `Integrated at ${result.integration}`));
   if (result.deliverable && result.deliverable !== run?.handoff?.trim()) body.append(node('p', 'preserve', result.deliverable));
   if (run?.handoff) body.append(node('h3', '', 'Accepted handoff'), node('p', 'preserve', run.handoff));
+  if (run?.completion) {
+    const report = run.completion;
+    const verification = node('details', 'result-history');
+    verification.append(node('summary', '', 'Accepted verification'), node('p', 'preserve', `Verified commit ${report.commit}`));
+    if (report.noTests) verification.append(node('p', 'preserve', report.noTests));
+    const checks = node('ul', 'criteria');
+    for (const test of report.tests || []) checks.append(node('li', 'preserve', `${test.command}\n${test.detail}`));
+    for (const [index, criterion] of report.criteria.entries()) {
+      checks.append(node('li', 'preserve', `${run.spec.acceptance[index]}\n${criterion.detail}`));
+    }
+    verification.append(checks);
+    body.append(verification);
+  }
   if (run?.acceptedAt) {
     const revision = run.revision ? ` · Plan revision ${run.revision.slice(0, 12)}` : '';
     body.append(node('p', 'subtle', `Source run ${run.id}${revision}`));
@@ -433,8 +448,8 @@ function appendAcceptedResult(body, result, run) {
 function appendRepair(body, task, run, repair) {
   const section = node('details', 'result-history approval-repair');
   section.open = repair.state !== 'finished' && task.status !== 'done';
-  section.append(node('summary', '', 'Git approval repair'));
   const failure = repair.failure;
+  section.append(node('summary', '', failure.kind === 'verification' ? 'Verification repair' : 'Git approval repair'));
   section.append(node('p', 'preserve', [failure.operation, failure.message, failure.output].filter(Boolean).join('\n')),
     node('p', 'preserve', `Task branch ${run.branch} at ${failure.sourceCommit}\nIntegration target ${failure.targetBranch} at ${failure.targetCommit}`));
   if (failure.conflicts?.length) {
@@ -465,7 +480,7 @@ function renderDetails(task, run, details) {
   const historyOpen = drawer.querySelector('.result-history:not(.approval-repair)')?.open || false;
   lastDetails = raw;
   const body = showDrawer(task.spec.title, 'details', `${task.spec.id} · ${statusName(task.status)}`);
-  const reason = repairStatus || (task.status === 'todo' && task.spec.hold) || task.reason;
+  const reason = repairStatus || (task.reviewKind === 'final' && run?.completionIssue) || (task.status === 'todo' && task.spec.hold) || task.reason;
   if (reason) body.append(node('p', 'review-reason', reason));
   if (repair) appendRepair(body, task, run, repair);
   if (run?.revision && task.revision !== run.revision) body.append(node('p', 'subtle', 'This run uses the task definition from the earlier published revision.'));
@@ -582,10 +597,11 @@ function appendApproval(body, task, run, details) {
   const input = node('textarea');
   input.rows = 6;
   input.placeholder = result?.canVerify ? 'What you verified and what passed' : 'Decisions, changed files or deliverables, test results, and open caveats';
-  input.defaultValue = details?.handoffDraft || '';
-  const draftKey = `${task.key}/${run?.id}/${run?.updated}/${result?.id || ''}`;
+  input.defaultValue = run?.reviewDraft ?? (details?.handoffDraft || '');
+  const draftKey = `${task.key}/${run?.id}`;
   input.dataset.draft = `${draftKey}/handoff`;
   input.dataset.handoff = '';
+  if (run) input.addEventListener('input', () => send('reviewDraft', { taskKey: task.key, runId: run.id, handoff: input.value }));
   label.append(input);
   form.append(label);
   const verificationOnly = result?.canVerify === true;

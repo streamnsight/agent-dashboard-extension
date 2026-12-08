@@ -11,6 +11,7 @@ const { Sessions } = require('./sessions');
 const panelType = 'agentDashboard.board';
 const planningGuideScheme = 'agent-dashboard-planning';
 const reviewedPatchScheme = 'agent-dashboard-review';
+const reviewSetting = 'agentDashboard.requireReviewOfFinishedWork';
 const agents = [{ label: 'Codex', id: 'codex' }, { label: 'Claude Code', id: 'claude' }];
 
 function activate(context) {
@@ -62,9 +63,10 @@ function activate(context) {
   context.subscriptions.push(vscode.workspace.onDidSaveTextDocument(document => controller.planSaved(document)));
   context.subscriptions.push(vscode.workspace.onDidChangeWorkspaceFolders(() => controller.guard(() => controller.resumeNewProject())));
   context.subscriptions.push(vscode.window.onDidChangeWindowState(state => {
-    if (state.focused) void controller.guard(() => controller.resumePlanningOpen());
+    if (state.focused) void controller.guard(() => controller.resumeWindowOpens());
   }));
-  void controller.guard(() => controller.watchPlanningOpen());
+  controller.watchReviewPolicy();
+  void controller.guard(() => controller.watchWindowOpens());
   if (controller.isMaster()) void controller.guard(async () => {
     await controller.open('');
     await controller.resumeNewProject();
@@ -195,6 +197,7 @@ class Dashboard {
 
   async start() {
     const runtime = await vscode.window.withProgress({ location: vscode.ProgressLocation.Window, title: 'Starting Agent Dashboard runner' }, () => this.runner.start());
+    await this.syncReviewPolicy();
     this.refreshAll();
     return runtime;
   }
@@ -263,6 +266,8 @@ class Dashboard {
 
   async showEnrolledProject(pending, runtime) {
     const { project } = pending;
+    this.syncedReviewPolicy = undefined;
+    await this.syncReviewPolicy();
     const connection = await this.open('');
     await this.refresh(connection);
     if (this.isMaster() && !vscode.workspace.workspaceFolders?.some(folder => folder.uri.fsPath === project.path)) {
@@ -390,32 +395,86 @@ class Dashboard {
       return this.showPlanning(project, runtime, request);
     }
     // VS Code focuses an existing folder window or opens it in a new extension host.
-    await this.runner.queuePlanningOpen(project.path, request);
+    await this.runner.queueWindowOpen('planning', project.path, request);
     await this.openFolder(project.path);
   }
 
-  async watchPlanningOpen() {
+  async watchWindowOpens() {
     if (vscode.workspace.workspaceFile) return;
     const root = await this.projectWindowRoot();
     if (!root) return;
-    const request = this.runner.planningRequestPath(root);
-    const watcher = vscode.workspace.createFileSystemWatcher(
-      new vscode.RelativePattern(path.dirname(request), path.basename(request)), false, false, true);
-    const resume = () => void this.guard(() => this.resumePlanningOpen());
-    this.context.subscriptions.push(watcher, watcher.onDidCreate(resume), watcher.onDidChange(resume));
-    await this.resumePlanningOpen();
+    for (const kind of ['planning', 'review-settings']) {
+      const request = this.runner.windowRequestPath(kind, root);
+      const watcher = vscode.workspace.createFileSystemWatcher(
+        new vscode.RelativePattern(path.dirname(request), path.basename(request)), false, false, true);
+      const resume = () => void this.guard(() => this.resumeWindowOpens());
+      this.context.subscriptions.push(watcher, watcher.onDidCreate(resume), watcher.onDidChange(resume));
+    }
+    await this.resumeWindowOpens();
   }
 
-  async resumePlanningOpen() {
+  async resumeWindowOpens() {
     if (vscode.workspace.workspaceFile) return;
     const root = await this.projectWindowRoot();
     if (!root) return;
-    const request = await this.runner.takePlanningOpen(root);
+    if (await this.runner.takeWindowOpen('review-settings', root)) {
+      await vscode.commands.executeCommand('workbench.action.openWorkspaceSettings', { query: `@id:${reviewSetting}` });
+    }
+    const request = await this.runner.takeWindowOpen('planning', root);
     if (!request) return;
     const runtime = await this.runner.health();
     if (!runtime) throw new Error('Start the runner to open the planning chat.');
     const project = await this.resolvePlanningProject(root, request.projectId);
     await this.showPlanning(project, runtime, request);
+  }
+
+  watchReviewPolicy() {
+    const sync = () => void this.syncReviewPolicy();
+    const reconnect = setInterval(sync, 4000);
+    this.context.subscriptions.push({ dispose: () => clearInterval(reconnect) },
+      vscode.workspace.onDidChangeConfiguration(event => { if (event.affectsConfiguration(reviewSetting)) sync(); }),
+      vscode.workspace.onDidChangeWorkspaceFolders(sync));
+    sync();
+  }
+
+  async syncReviewPolicy() {
+    if (this.reviewSync) return this.reviewSync;
+    this.reviewSync = (async () => {
+      const runtime = await this.runner.health();
+      if (!runtime) {
+        this.syncedReviewPolicy = undefined;
+        return;
+      }
+      const config = vscode.workspace.getConfiguration().inspect(reviewSetting);
+      const reviewWorkspace = vscode.workspace.workspaceFile?.toString() || '';
+      const reviewFolders = await Promise.all((vscode.workspace.workspaceFolders || []).filter(folder => folder.uri.scheme === 'file').map(async folder => {
+        const directory = await fs.realpath(folder.uri.fsPath).catch(() => folder.uri.fsPath);
+        const scoped = vscode.workspace.getConfiguration(undefined, folder.uri).inspect(reviewSetting);
+        return { path: directory, folder: (reviewWorkspace ? scoped.workspaceFolderValue : scoped.workspaceValue) ?? null,
+          workspace: reviewWorkspace ? scoped.workspaceValue ?? null : null };
+      }));
+      const policy = { reviewDefault: config.globalValue ?? config.defaultValue, reviewWorkspace, reviewFolders };
+      const signature = JSON.stringify([runtime.pid, runtime.version, policy]);
+      if (signature !== this.syncedReviewPolicy) {
+        await this.runner.call('reviewPolicy', policy, 4000);
+        this.syncedReviewPolicy = signature;
+      }
+    })().catch(() => { this.syncedReviewPolicy = undefined; });
+    try { await this.reviewSync; } finally { this.reviewSync = undefined; }
+  }
+
+  async openReviewSettings(project) {
+    const options = { query: `@id:${reviewSetting}` };
+    if (!project) return vscode.commands.executeCommand('workbench.action.openSettings2', options);
+    for (const folder of vscode.workspace.workspaceFolders || []) {
+      if (folder.uri.scheme !== 'file' || await fs.realpath(folder.uri.fsPath).catch(() => folder.uri.fsPath) !== project.path) continue;
+      if (!vscode.workspace.workspaceFile) return vscode.commands.executeCommand('workbench.action.openWorkspaceSettings', options);
+      // The native folder command selects a resource and keeps the Settings search in the same editor.
+      await vscode.commands.executeCommand('workbench.action.openSettings2', options);
+      return vscode.commands.executeCommand('_workbench.action.openFolderSettings', folder.uri);
+    }
+    await this.runner.queueWindowOpen('review-settings', project.path, { projectId: project.id });
+    await this.openFolder(project.path);
   }
 
   async resolvePlanningProject(directory, id) {
@@ -626,9 +685,18 @@ class Dashboard {
   }
 
   async accept(connection, task, { runId, runUpdated, handoff, resultId, verificationOnly, drawerId }) {
+    await this.savingReviewDraft;
     const result = await this.runner.call('accept', { taskKey: task.key, runId, runUpdated, handoff, resultId, verificationOnly, approve: true });
     if (result?.repairId) await this.post(connection, { type: 'notice', message: result.reason });
     else await this.post(connection, { type: 'approved', taskKey: task.key, drawerId });
+  }
+
+  async saveReviewDraft(task, { runId, handoff }) {
+    if (task.runId !== runId || typeof handoff !== 'string') return;
+    const saved = (this.savingReviewDraft || Promise.resolve()).catch(() => {}).then(() =>
+      this.runner.call('reviewDraft', { taskKey: task.key, runId, handoff }));
+    this.savingReviewDraft = saved;
+    try { await saved; } finally { if (this.savingReviewDraft === saved) this.savingReviewDraft = undefined; }
   }
 
   async showReviewedPatch(task, resultId) {
@@ -694,6 +762,9 @@ class Dashboard {
       case 'planning': if (project) await this.planning(project, msg.choose === true); break;
       case 'planningInstructions': if (project) await this.showPlanningInstructions(project); break;
       case 'projectSettings': if (project) await this.projectSettings(project); break;
+      case 'reviewSettings':
+        if (!msg.projectId || project) await this.openReviewSettings(project);
+        return;
       case 'projectCodexApprovals': if (project) await this.projectCodexApprovals(project); break;
       case 'preview': if (project) await this.preview(connection, project.id); break;
       case 'draftAdoption': if (project && connection.preview === project.id) await this.draftAdoption(connection, project, msg.revision); break;
@@ -709,6 +780,7 @@ class Dashboard {
       case 'worktree': if (task && connection.state.runs[task.runId]?.worktree) await this.openFolder(connection.state.runs[task.runId].worktree); break;
       case 'changes': if (task) await this.showChanges(connection, task); break;
       case 'reply': if (task) await this.runner.call('reply', { taskKey: task.key, reply: msg.reply }); break;
+      case 'reviewDraft': if (task) await this.saveReviewDraft(task, msg); return;
       case 'accept': if (task) await this.accept(connection, task, msg); break;
       case 'reviewedPatch': if (task) await this.showReviewedPatch(task, msg.resultId); break;
       case 'prepareResult': if (task) await this.prepareResult(connection, task, msg.runId); break;

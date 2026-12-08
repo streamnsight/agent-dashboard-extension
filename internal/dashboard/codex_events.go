@@ -12,6 +12,13 @@ import (
 
 var codexApprovalDecisions = []string{"accept", "decline", "cancel"}
 
+func (c *Codex) completionPending(threadID string) bool {
+	c.eventsMu.Lock()
+	defer c.eventsMu.Unlock()
+	entry := c.events[threadID]
+	return entry != nil && (entry.status == SessionActive || entry.status == SessionWaiting || entry.status == SessionFailed)
+}
+
 func (c *Codex) event(client *rpcSocket, message rpcMessage) {
 	var event struct {
 		ThreadID   string          `json:"threadId"`

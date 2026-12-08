@@ -498,19 +498,24 @@ func (c *Codex) checkTurn(ctx context.Context, directory string) error {
 	return nil
 }
 
-func (c *Codex) readThread(ctx context.Context, client *rpcSocket, session Session, turns bool) (SessionDetails, error) {
+func (c *Codex) readThread(ctx context.Context, client *rpcSocket, session Session, includeTurns bool) (SessionDetails, error) {
 	var read struct {
 		Thread codexThread `json:"thread"`
 	}
-	if err := client.call(ctx, "thread/read", map[string]any{"threadId": session.ID, "includeTurns": turns}, &read); err != nil {
+	if err := client.call(ctx, "thread/read", map[string]any{"threadId": session.ID, "includeTurns": includeTurns}, &read); err != nil {
 		return SessionDetails{}, err
 	}
 	result := SessionDetails{Session: c.threadSession(read.Thread, session)}
-	for _, turn := range read.Thread.Turns[max(0, len(read.Thread.Turns)-5):] {
+	turns := read.Thread.Turns[max(0, len(read.Thread.Turns)-5):]
+	for i, turn := range turns {
+		start := len(result.Activity)
 		for _, raw := range turn.Items[max(0, len(turn.Items)-80):] {
 			if activity, _ := codexItem(raw); activity.Text != "" {
 				result.Activity = append(result.Activity, activity)
 			}
+		}
+		if i == len(turns)-1 && turn.Status == "completed" {
+			result.completionResponse = latestWorkerResponse(result.Activity[start:])
 		}
 	}
 	return result, nil

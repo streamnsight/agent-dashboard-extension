@@ -71,9 +71,9 @@ test('only the matching project window can claim a planning request, once', asyn
   runner.dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'dashboard-planning-'));
   t.after(() => fs.rm(runner.dataDir, { recursive: true, force: true }));
   const request = { projectId: 'one', selection: { agent: 'codex', sessionId: 'chosen-chat' } };
-  await runner.queuePlanningOpen('/projects/one', request);
-  assert.equal(await runner.takePlanningOpen('/projects/two'), null);
-  const claims = await Promise.all([runner.takePlanningOpen('/projects/one'), runner.takePlanningOpen('/projects/one')]);
+  await runner.queueWindowOpen('planning', '/projects/one', request);
+  assert.equal(await runner.takeWindowOpen('planning', '/projects/two'), null);
+  const claims = await Promise.all([runner.takeWindowOpen('planning', '/projects/one'), runner.takeWindowOpen('planning', '/projects/one')]);
   const received = claims.filter(Boolean);
   assert.equal(received.length, 1);
   assert.equal(received[0].projectId, request.projectId);

@@ -116,6 +116,7 @@ type apiRequest struct {
 	CodexApprovalReviewer string   `json:"codexApprovalReviewer"`
 	RefreshCost           bool     `json:"refreshCost"`
 	Instructions          string   `json:"instructions"`
+	reviewPolicyUpdate
 	acceptance
 }
 
@@ -182,6 +183,8 @@ func (api *localAPI) invoke(ctx context.Context, in apiRequest) (any, error) {
 		return task, err
 	case "settings":
 		return nil, e.Settings(ctx, in.Settings)
+	case "reviewPolicy":
+		return nil, e.syncReviewPolicy(ctx, in.reviewPolicyUpdate)
 	case "resetBudget":
 		return nil, e.resetTokenBudget(ctx)
 	case "planning":
@@ -194,6 +197,8 @@ func (api *localAPI) invoke(ctx context.Context, in apiRequest) (any, error) {
 		return nil, e.watchCodex(ctx, in.TaskKey)
 	case "reply":
 		return nil, e.Reply(ctx, in.TaskKey, in.Reply)
+	case "reviewDraft":
+		return nil, e.saveReviewDraft(ctx, in.TaskKey, in.RunID, in.Handoff)
 	case "accept":
 		err := e.accept(ctx, in.TaskKey, in.acceptance)
 		var repair *approvalRepairRequested

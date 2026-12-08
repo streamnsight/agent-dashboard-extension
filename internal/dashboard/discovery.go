@@ -360,6 +360,9 @@ func updateRunFromSession(state *State, task *Task, run *Run, session Session) {
 		}
 	}
 	if run.Phase != phase || task.Status != status || task.ReviewKind != kind || task.Reason != reason {
+		if phase == phaseActive || phase == phaseWaiting {
+			run.CompletionIssue = ""
+		}
 		run.Updated, run.Phase = max(nowMillis(), run.Updated+1), phase
 		task.Status, task.ReviewKind, task.Reason = status, kind, reason
 	}

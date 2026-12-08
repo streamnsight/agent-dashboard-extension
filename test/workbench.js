@@ -9,6 +9,188 @@ const vscode = require('vscode');
 
 const draft = '# Test project\n\n## Tasks\n\n### TEST-01 Sample task\n\nDraft text.\n\n#### Acceptance criteria\n\n- The test passes.\n';
 const importedFixtureId = '2b31aad7-18c5-41aa-a7f8-6b64c8a61c24';
+const reviewSetting = 'agentDashboard.requireReviewOfFinishedWork';
+const reviewShortcut = 'Require Review of Finished Work';
+
+function reviewSettingControl(page) {
+  return page.locator(`.settings-editor [data-key="${reviewSetting}"]`).getByRole('checkbox');
+}
+
+async function verifyReviewPolicy(runner, first, second) {
+  const browser = await connectWorkbench();
+  try {
+    const runtime = await vscode.commands.executeCommand('agentDashboard.startRunner');
+    const site = await runner.call('register', { path: first, agent: 'claude' });
+    const tool = await runner.call('register', { path: second, agent: 'claude' });
+    const config = () => vscode.workspace.getConfiguration(undefined, vscode.Uri.file(site.path));
+    const policy = async (user, folder, workspace) => {
+      const board = await runner.call('board');
+      return board.reviewDefault === user && board.projects[site.id].reviewPolicy.folder === folder &&
+        board.projects[site.id].reviewPolicy.workspace === workspace && board.projects[tool.id].reviewPolicy.workspace === workspace;
+    };
+    assert.equal(config().inspect(reviewSetting).defaultValue, true);
+    await vscode.commands.executeCommand('agentDashboard.openGlobalBoard');
+    const { page, frame } = await findBoard(browser);
+    await frame.getByRole('button', { name: 'Settings', exact: true }).click();
+    await frame.getByRole('button', { name: reviewShortcut }).click();
+    const toggle = reviewSettingControl(page);
+    await toggle.waitFor();
+    assert.equal(await toggle.getAttribute('aria-checked'), 'true');
+    await toggle.click();
+    await until(() => policy(false, undefined, undefined), 'the native User setting did not synchronize');
+
+    await vscode.commands.executeCommand('agentDashboard.openGlobalBoard');
+    const siteLane = lane((await findBoard(browser, page)).frame, site.name);
+    await siteLane.getByText('More', { exact: true }).click();
+    await siteLane.getByRole('button', { name: reviewShortcut }).click();
+    await toggle.waitFor();
+    // VS Code shows scope defaults when there is no explicit folder setting.
+    if (await toggle.getAttribute('aria-checked') === 'true') {
+      await toggle.click();
+      await until(() => policy(false, false, undefined), 'the Global Board shortcut did not target the project folder');
+    }
+    await toggle.click();
+    await until(() => policy(false, true, undefined), 'the project override did not take precedence over User settings');
+    assert.equal(config().inspect(reviewSetting).workspaceFolderValue, true);
+
+    await config().update(reviewSetting, false, vscode.ConfigurationTarget.Workspace);
+    await until(() => policy(false, true, false), 'the Workspace setting did not apply to both folders');
+    assert.equal(config().get(reviewSetting), true, 'the project folder takes precedence over Workspace settings');
+    await config().update(reviewSetting, undefined, vscode.ConfigurationTarget.WorkspaceFolder);
+    await config().update(reviewSetting, undefined, vscode.ConfigurationTarget.Workspace);
+    await until(() => policy(false, undefined, undefined), 'clearing project overrides did not restore the User default');
+
+    await runner.stop();
+    await config().update(reviewSetting, true, vscode.ConfigurationTarget.Global);
+    await config().update(reviewSetting, false, vscode.ConfigurationTarget.WorkspaceFolder);
+    const restarted = await runner.start();
+    assert.notEqual(restarted.pid, runtime.pid);
+    await until(() => policy(true, false, undefined), 'the extension did not synchronize changes on runner reconnect');
+    await vscode.commands.executeCommand('agentDashboard.openGlobalBoard');
+    await verifyReviewCompletion((await findBoard(browser, page)).frame, runner, site, tool);
+  } finally {
+    await browser.close();
+  }
+}
+
+async function verifyReviewCompletion(frame, runner, site, tool) {
+  const gitHead = repo => execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repo, encoding: 'utf8' }).trim();
+  const autoBase = gitHead(site.path);
+  const manualBase = gitHead(tool.path);
+  const key = `${site.id}:AUTO-01`;
+  const successor = `${site.id}:AUTO-02`;
+  const manual = `${tool.id}:MAN-01`;
+  const task = (id, title, depends = 'none') => `\n### ${id} ${title}\n\n- Depends on: ${depends}\n\nVerify the fixture.\n\n#### Acceptance criteria\n- The expected contents of verified.txt were checked.\n`;
+  await fs.writeFile(path.join(site.path, 'PLAN.md'), '## Tasks\n' + task('AUTO-01', 'Automatic fixture') + task('AUTO-02', 'Verify the prerequisite', 'AUTO-01'));
+  await publishPlan(frame, site.name);
+  await runner.call('settings', { settings: { maxConcurrent: 1, dispatchEnabled: true } });
+  const card = (project, column, title) => lane(frame, project.name).locator(`.column.${column} article.card`)
+    .filter({ has: frame.getByRole('button', { name: title, exact: true }) });
+  const autoCard = card(site, 'review', 'Automatic fixture');
+  await autoCard.getByRole('button', { name: 'Review', exact: true }).click();
+  const review = frame.getByRole('dialog', { name: 'Automatic fixture' });
+  await review.getByText('Which fixture result should be integrated?', { exact: true }).waitFor();
+  assert.equal(await review.getByRole('button', { name: 'Approve', exact: true }).count(), 0);
+  let board = await runner.call('board');
+  assert.equal(board.tasks[key].reviewKind, 'input');
+  assert.equal(board.tasks[successor].runId, undefined);
+  assert.equal(gitHead(site.path), autoBase);
+  const run = board.runs[board.tasks[key].runId];
+
+  await fs.writeFile(path.join(tool.path, 'PLAN.md'), '## Tasks\n' + task('MAN-01', 'Manual fixture'));
+  await review.getByRole('button', { name: 'Close details' }).click();
+  await publishPlan(frame, tool.name);
+  await card(tool, 'review', 'Manual fixture').getByRole('button', { name: 'Review', exact: true }).click();
+  const manualReview = frame.getByRole('dialog', { name: 'Manual fixture' });
+  const approve = manualReview.getByRole('button', { name: 'Approve', exact: true });
+  await approve.waitFor();
+  assert.equal(gitHead(tool.path), manualBase);
+  await approve.click();
+  await card(tool, 'done', 'Manual fixture').waitFor();
+
+  const inventoryFile = process.env.AGENT_DASHBOARD_TEST_CLAUDE_STATE;
+  const updateWorker = async (state, response) => {
+    const inventory = JSON.parse(await fs.readFile(inventoryFile, 'utf8'));
+    const session = inventory.find(item => item.sessionId === run.sessionId);
+    assert.ok(session);
+    if (response) {
+      const transcript = path.join(process.env.CLAUDE_CONFIG_DIR, 'projects', run.worktree.replace(/[^A-Za-z0-9]/g, '-'), `${run.sessionId}.jsonl`);
+      const entries = response(session.completion).map(([type, content]) => JSON.stringify({ type, sessionId: run.sessionId, message: { content } }));
+      await fs.appendFile(transcript, entries.join('\n') + '\n');
+    }
+    Object.assign(session, { state, updatedAt: Date.now() });
+    const temporary = `${inventoryFile}.review-policy`;
+    await fs.writeFile(temporary, JSON.stringify(inventory));
+    await fs.rename(temporary, inventoryFile);
+  };
+  const final = evidence => `## Handoff\nVerified the fixture file.\n\nDashboard verification: ${JSON.stringify(evidence)}`;
+  await updateWorker('done', evidence => [['user', 'Integrate the fixture file.'], ['assistant', final({ ...evidence, commit: autoBase })]]);
+  await autoCard.getByRole('button', { name: 'Review', exact: true }).click();
+  await review.getByText('Verification repair', { exact: true }).waitFor();
+  await review.getByText(/but the task worktree is at/).waitFor();
+  assert.equal(gitHead(site.path), autoBase);
+
+  const clipboard = await vscode.env.clipboard.readText();
+  let prompt;
+  try {
+    await review.getByRole('button', { name: 'Open Original Session with Repair' }).click();
+    await until(async () => JSON.parse(await fs.readFile(`${inventoryFile}.attached`, 'utf8').catch(() => '{}')).id === run.sessionId.slice(0, 8),
+      'the verification repair did not open the original worker');
+    prompt = await vscode.env.clipboard.readText();
+    assert.match(prompt, /but the task worktree is at/);
+  } finally {
+    await vscode.env.clipboard.writeText(clipboard);
+  }
+  await updateWorker('working', () => [['user', prompt]]);
+  await card(site, 'in_progress', 'Automatic fixture').waitFor();
+  await updateWorker('done', evidence => [['assistant', final(evidence)]]);
+  const autoDone = card(site, 'done', 'Automatic fixture');
+  await autoDone.waitFor();
+  await card(site, 'done', 'Verify the prerequisite').waitFor();
+  board = await runner.call('board');
+  const accepted = board.runs[run.id];
+  const next = board.runs[board.tasks[successor].runId];
+  assert.equal(board.tasks[manual].status, 'done');
+  assert.equal(accepted.integration, gitHead(site.path));
+  assert.equal(accepted.completion.commit, accepted.integration);
+  assert.equal(accepted.handoff, 'Verified the fixture file.');
+  assert.equal(next.prerequisites[0].handoff, accepted.handoff);
+  assert.equal(next.completion.deliverable, 'Verified the prerequisite file in the successor checkout.');
+  assert.equal(next.integration, undefined);
+  await autoDone.getByRole('button', { name: 'Details', exact: true }).click();
+  await review.getByText('Accepted verification', { exact: true }).click();
+  await review.getByText(`Verified commit ${accepted.integration}`, { exact: true }).waitFor();
+}
+
+async function verifyReviewWorktree(runner, projectPath) {
+  const browser = await connectWorkbench();
+  try {
+    const project = await runner.call('resolveProject', { path: projectPath });
+    const board = await vscode.commands.executeCommand('agentDashboard.openBoard');
+    assert.equal(board.projectId, project.id, 'the worktree opens the registered Project Board');
+    assert.equal(vscode.workspace.getConfiguration().get(reviewSetting), true, 'the test worktree carries a different local setting');
+    const { frame } = await findBoard(browser);
+    await frame.getByRole('button', { name: 'Settings', exact: true }).click();
+    await frame.getByRole('button', { name: reviewShortcut }).click();
+    let projectPage;
+    await until(async () => {
+      for (const page of browser.contexts().flatMap(context => context.pages())) {
+        if (await reviewSettingControl(page).isVisible()) {
+          projectPage = page;
+          return true;
+        }
+      }
+      return false;
+    }, 'the Project Board did not open the registered project’s native settings');
+    assert.match(await projectPage.title(), /\/site$/);
+    assert.equal(await reviewSettingControl(projectPage).getAttribute('aria-checked'), 'false');
+    const state = await runner.call('board');
+    assert.equal(state.projects[project.id].reviewPolicy.folder, false);
+    assert.equal(state.tasks[`${project.id}:AUTO-01`].status, 'done');
+  } finally {
+    await browser.close();
+  }
+}
 
 async function verifyLauncherSmoke(plan) {
   const browser = await connectWorkbench();
@@ -808,4 +990,4 @@ async function until(condition, message = 'the real VS Code webview did not load
   assert.fail(message);
 }
 
-module.exports = { verifyLauncherSmoke, verifyPackageSmoke, verifyWorkbench, verifyPlanningReopen, until, importedFixtureId };
+module.exports = { verifyLauncherSmoke, verifyPackageSmoke, verifyWorkbench, verifyPlanningReopen, verifyReviewPolicy, verifyReviewWorktree, until, importedFixtureId };

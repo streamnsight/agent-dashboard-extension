@@ -10,12 +10,13 @@ const { downloadAndUnzipVSCode, runTests, resolveCliPathFromVSCodeExecutablePath
 const { Runner } = require('../extension/runner');
 
 async function main() {
-  const { values: { launcher, 'package-smoke': smoke }, positionals } = parseArgs({
-    options: { launcher: { type: 'boolean' }, 'package-smoke': { type: 'boolean' } },
+  const { values: { launcher, 'package-smoke': smoke, 'review-policy': reviewPolicy }, positionals } = parseArgs({
+    options: { launcher: { type: 'boolean' }, 'package-smoke': { type: 'boolean' }, 'review-policy': { type: 'boolean' } },
     allowPositionals: true
   });
-  if (positionals.length > (launcher ? 1 : 2) || (smoke && (launcher || !positionals.length))) {
-    throw new Error('Usage: test/run-vscode.js [--launcher | --package-smoke] [initial.vsix] [update.vsix]');
+  if (positionals.length > (launcher ? 1 : 2) || (smoke && (launcher || !positionals.length)) ||
+      (reviewPolicy && (launcher || smoke || positionals.length))) {
+    throw new Error('Usage: test/run-vscode.js [--launcher | --package-smoke | --review-policy] [initial.vsix] [update.vsix]');
   }
   const [initialPackage, updatePackage] = positionals.map(filename => path.resolve(filename));
   const windows = process.platform === 'win32';
@@ -36,7 +37,7 @@ async function main() {
   const electronAsNode = process.env.ELECTRON_RUN_AS_NODE;
   delete process.env.ELECTRON_RUN_AS_NODE;
   process.env.AGENT_DASHBOARD_DATA_DIR = dataDir;
-  const runner = new Runner(sourcePath, () => ({}));
+  const runner = new Runner(sourcePath, () => ({ codex: path.join(root, 'no-codex'), claude }));
   try {
     const vscodeExecutablePath = process.env.VSCODE_EXECUTABLE_PATH || (smoke
       ? await downloadDesktop()
@@ -59,17 +60,36 @@ async function main() {
     } else if (!smoke) {
       await prepareWorkflow();
     }
+    if (reviewPolicy) {
+      await fs.writeFile(master, JSON.stringify({ folders: [{ path: first }, { path: second }] }));
+      await fs.mkdir(path.join(worktree, '.vscode'));
+      await fs.writeFile(path.join(worktree, '.vscode', 'settings.json'), '{"agentDashboard.requireReviewOfFinishedWork":true}');
+    }
     const scopes = smoke ? [['packageSmoke', first]] : launcher ? [['launcher', first]] :
-      [['master', master], ['project', first], ['worktree', worktree], ['masterWithFolder', master]];
+      reviewPolicy ? [['reviewMaster', master], ['reviewWorktree', worktree]] :
+        [['master', master], ['project', first], ['worktree', worktree], ['masterWithFolder', master]];
     const common = { AGENT_DASHBOARD_DATA_DIR: dataDir, AGENT_DASHBOARD_TEST_FIRST: first, AGENT_DASHBOARD_TEST_SECOND: second,
       AGENT_DASHBOARD_TEST_RUNNER_RACE: root,
       AGENT_DASHBOARD_TEST_CLAUDE_STATE: claudeState, CLAUDE_CONFIG_DIR: claudeConfig,
       CODEX_HOME: path.join(root, 'codex-config') };
-    if (!launcher && !initialPackage) {
+    if (!launcher && !initialPackage && !reviewPolicy) {
       const peers = await Promise.allSettled([runWindow('peer1', first), runWindow('peer2', second)]);
       for (const peer of peers) if (peer.status === 'rejected') throw peer.reason;
     }
-    for (const [scope, folder] of scopes) await runWindow(scope, folder);
+    for (const [scope, folder] of scopes) {
+      if (scope === 'reviewWorktree') {
+        const previous = await runner.health();
+        await stopRunner();
+        const restarted = await runner.start();
+        const board = await runner.call('board');
+        if (!previous || restarted.pid === previous.pid || board.reviewDefault !== true ||
+            Object.values(board.projects).find(project => project.name === 'site')?.reviewPolicy.folder !== false ||
+            !Object.values(board.runs).some(run => run.completion?.deliverable)) {
+          throw new Error('The runner did not retain the policy and the accepted result with VS Code closed.');
+        }
+      }
+      await runWindow(scope, folder);
+    }
     if (smoke && updatePackage) {
       const previous = await runner.health();
       if (!previous) throw new Error('The installed runner did not stay running after VS Code closed.');
@@ -80,9 +100,9 @@ async function main() {
 
     async function runWindow(scope, folder, previousVersion = '') {
       console.log(`Testing VS Code ${scope} window`);
-      const userData = path.join(root, `profile-${scope}`);
+      const userData = path.join(root, `profile-${reviewPolicy ? 'review' : scope}`);
       await fs.mkdir(path.join(userData, 'User'), { recursive: true });
-      await fs.writeFile(path.join(userData, 'User', 'settings.json'), JSON.stringify({
+      if (scope !== 'reviewWorktree') await fs.writeFile(path.join(userData, 'User', 'settings.json'), JSON.stringify({
         'agentDashboard.codexExecutable': path.join(root, 'no-codex'),
         'agentDashboard.claudeExecutable': claude,
         'workbench.startupEditor': 'none', 'telemetry.telemetryLevel': 'off', 'window.restoreWindows': 'none', 'window.title': '${rootPath}',
@@ -105,7 +125,7 @@ async function main() {
         env.AGENT_DASHBOARD_TEST_RUNTIME_PATH = runtimePath;
         env.AGENT_DASHBOARD_TEST_PREVIOUS_VERSION = previousVersion;
       }
-      if (['launcher', 'master', 'project', 'masterWithFolder'].includes(scope)) {
+      if (['launcher', 'master', 'project', 'masterWithFolder', 'reviewMaster', 'reviewWorktree'].includes(scope)) {
         const port = await loopbackPort();
         launchArgs.push('--remote-debugging-address=127.0.0.1', `--remote-debugging-port=${port}`);
         env.AGENT_DASHBOARD_TEST_UI_PORT = String(port);
