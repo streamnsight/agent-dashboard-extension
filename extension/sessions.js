@@ -31,6 +31,24 @@ class Sessions {
 
   async open(session, runtime, options = {}) {
     if (!session?.id) return false;
+    const live = ['active', 'waiting'].includes(session.status);
+    let cwd = session.cwd;
+    if (options.planning) {
+      const key = `${session.agent}:${session.id}`;
+      const terminal = this.terminals.get(key) || vscode.window.terminals?.find(candidate => {
+        const launch = candidate.creationOptions;
+        return !candidate.exitStatus && session.agent === 'claude' && launch?.shellPath === runtime.claude &&
+          launch.shellArgs?.[0] === '--session-id' && launch.shellArgs[1] === session.id;
+      });
+      if (terminal && !terminal.exitStatus) {
+        terminal.show();
+        return true;
+      }
+      if (cwd && session.launcher?.endsWith('-vscode')) {
+        cwd = await fs.realpath(cwd).catch(() => cwd);
+        if (live && !workspaceContains(cwd)) return false;
+      }
+    }
     if (session.agent === 'codex') {
       if (session.owned) {
         if (!options.terminal) {
@@ -56,8 +74,8 @@ class Sessions {
         if (await vscode.env.openExternal(uri)) return true;
       }
       // Commencing a second client for an outside live Codex CLI thread can contend with the original.
-      if (session.status === 'active' || session.status === 'waiting') return false;
-      if (options.terminal || ['done', 'failed', 'idle'].includes(session.status)) {
+      if (live) return false;
+      if (options.terminal || ['done', 'failed', 'idle'].includes(session.status) || (options.planning && !session.fromHook)) {
         return this.terminal(session, runtime.codex, ['resume', session.id]);
       }
       return false;
@@ -72,7 +90,6 @@ class Sessions {
         const jobId = session.token || session.id;
         return this.terminal({ ...session, id: jobId }, runtime.claude, ['attach', jobId]);
       }
-      const live = ['active', 'waiting'].includes(session.status);
       if (live && session.launcher !== 'claude-vscode') return false;
       const native = !options.terminal && vscode.extensions.getExtension('anthropic.claude-code');
       const saved = ['done', 'idle'].includes(session.status);
@@ -80,7 +97,7 @@ class Sessions {
       if (native && hasNativeId) {
         const inRelatedCheckout = saved && workspaceContains(options.projectPath) &&
           supportsClaudeWorktreeLinks(native.packageJSON.version);
-        if (workspaceContains(session.cwd) || inRelatedCheckout) {
+        if (workspaceContains(cwd) || inRelatedCheckout) {
           if (saved && options.boardColumn && options.boardColumn === vscode.window.tabGroups.activeTabGroup.viewColumn) {
             const beside = options.boardColumn === vscode.ViewColumn.One ?
               'workbench.action.focusSecondEditorGroup' : 'workbench.action.focusFirstEditorGroup';

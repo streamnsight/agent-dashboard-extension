@@ -62,6 +62,23 @@ test('a runner-owned Codex thread reuses its terminal on the original App Server
   assert.equal(reveals, 2);
 });
 
+test('a saved Codex CLI planning chat resumes by ID in its original directory', async () => {
+  const launches = [];
+  const launcher = createLauncher({
+    window: {
+      onDidCloseTerminal: () => ({ dispose() {} }),
+      createTerminal(options) { launches.push(options); return { show() {} }; }
+    },
+    ViewColumn: { Beside: -2 }
+  });
+  const session = { id: 'saved-thread', agent: 'codex', launcher: 'codex-cli', status: 'unknown', cwd: '/project/docs' };
+  const runtime = { codex: '/bin/codex' };
+  const planning = { planning: true };
+  assert.equal(await launcher.open({ ...session, status: 'active' }, runtime, planning), false);
+  assert.equal(await launcher.open(session, runtime, planning), true);
+  assert.deepEqual(launches.map(({ shellArgs, cwd }) => ({ shellArgs, cwd })), [{ shellArgs: ['resume', session.id], cwd: session.cwd }]);
+});
+
 test('a runner-owned Codex review falls back to board details while native IDE chats open in the sidebar', async () => {
   const calls = [];
   const launcher = createLauncher({

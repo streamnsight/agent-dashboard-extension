@@ -59,6 +59,10 @@ function activate(context) {
   }));
   context.subscriptions.push(vscode.workspace.onDidSaveTextDocument(document => controller.planSaved(document)));
   context.subscriptions.push(vscode.workspace.onDidChangeWorkspaceFolders(() => controller.guard(() => controller.resumeNewProject())));
+  context.subscriptions.push(vscode.window.onDidChangeWindowState(state => {
+    if (state.focused) void controller.guard(() => controller.resumePlanningOpen());
+  }));
+  void controller.guard(() => controller.watchPlanningOpen());
   if (controller.isMaster()) void controller.guard(async () => {
     await controller.open('');
     await controller.resumeNewProject();
@@ -266,8 +270,8 @@ class Dashboard {
   }
 
   async openNewProjectPlan(project, agent, runtime) {
-    await this.openFile(path.join(project.path, 'PLAN.md'), { preview: false });
-    await this.openPlanning(project, runtime, { agent });
+    const selection = await this.choosePlanning(project, false, agent);
+    if (selection) await this.openPlanning(project, runtime, selection, true);
   }
 
   async openFile(filename, options) {
@@ -317,32 +321,93 @@ class Dashboard {
   async planning(project, choose) {
     const runtime = await this.runner.health();
     if (!runtime) throw new Error('Start the runner to open the planning chat.');
-    let selection;
-    if (choose) {
-      const options = await this.runner.call('planningChoices', { projectId: project.id });
-      const items = [{ label: 'Start a new planning chat', newChat: true }, ...(options || []).map(session => ({
-        label: session.title || session.id, description: `${session.agent} · ${session.id}`, session
-      }))];
-      const item = await vscode.window.showQuickPick(items, { title: 'Pin a planning chat' });
-      if (!item) return;
-      if (item.newChat) {
-        const agent = await vscode.window.showQuickPick(agents, { title: 'Planning agent' });
-        if (!agent) return;
-        selection = { agent: agent.id, replace: true };
-      } else {
-        selection = { agent: item.session.agent, sessionId: item.session.id };
-      }
-    }
-    await this.openPlanning(project, runtime, selection);
+    project = await this.resolvePlanningProject(project.path, project.id);
+    const selection = await this.choosePlanning(project, choose);
+    if (selection) await this.openPlanning(project, runtime, selection);
   }
 
-  async openPlanning(project, runtime, selection = {}) {
-    const instructions = await this.planningInstructions(project.path);
-    const session = await this.runner.call('planning', { projectId: project.id, ...selection, instructions });
-    if (session.id !== project.planningSession || selection.sessionId) await this.showPlanningInstructions(project);
-    if (!(await this.sessions.open(session, runtime, { planningInstructions: instructions }))) {
-      void vscode.window.showInformationMessage(`Open the saved ${session.agent} planning conversation ${session.title || session.id} in its native session picker.`);
+  async choosePlanning(project, choose, agent) {
+    if (!choose && project.planningSession) return {};
+    const sessions = await this.runner.call('planningChoices', { projectId: project.id }) || [];
+    if (!choose && !sessions.length) return { agent };
+    const items = sessions.map(session => ({
+      label: session.title || session.id,
+      description: agents.find(item => item.id === session.agent).label +
+        (session.id === project.planningSession && session.agent === project.planningAgent ? ' · Pinned' : ''),
+      detail: `${session.cwd} · ${session.id}`, session
+    }));
+    items.push({ label: 'Start a new planning chat' });
+    const item = await vscode.window.showQuickPick(items, {
+      title: `Pin a planning chat for ${project.name}`, matchOnDetail: true
+    });
+    if (!item) return;
+    if (item.session) return { agent: item.session.agent, sessionId: item.session.id };
+    agent ||= (await vscode.window.showQuickPick(agents, { title: 'Planning agent' }))?.id;
+    if (agent) return { agent, replace: Boolean(project.planningSession) };
+  }
+
+  async projectWindowRoot() {
+    if (this.isMaster() || vscode.workspace.workspaceFolders?.length !== 1) return;
+    const root = vscode.workspace.workspaceFolders[0].uri;
+    if (root.scheme === 'file') return fs.realpath(root.fsPath).catch(() => undefined);
+  }
+
+  async openPlanning(project, runtime, selection, showPlan = false) {
+    const request = { projectId: project.id, selection, showPlan };
+    if (await this.projectWindowRoot() === project.path) {
+      return this.showPlanning(project, runtime, request);
     }
+    // VS Code focuses an existing folder window or opens it in a new extension host.
+    await this.runner.queuePlanningOpen(project.path, request);
+    await this.openFolder(project.path);
+  }
+
+  async watchPlanningOpen() {
+    if (vscode.workspace.workspaceFile) return;
+    const root = await this.projectWindowRoot();
+    if (!root) return;
+    const request = this.runner.planningRequestPath(root);
+    const watcher = vscode.workspace.createFileSystemWatcher(
+      new vscode.RelativePattern(path.dirname(request), path.basename(request)), false, false, true);
+    const resume = () => void this.guard(() => this.resumePlanningOpen());
+    this.context.subscriptions.push(watcher, watcher.onDidCreate(resume), watcher.onDidChange(resume));
+    await this.resumePlanningOpen();
+  }
+
+  async resumePlanningOpen() {
+    if (vscode.workspace.workspaceFile) return;
+    const root = await this.projectWindowRoot();
+    if (!root) return;
+    const request = await this.runner.takePlanningOpen(root);
+    if (!request) return;
+    const runtime = await this.runner.health();
+    if (!runtime) throw new Error('Start the runner to open the planning chat.');
+    const project = await this.resolvePlanningProject(root, request.projectId);
+    await this.showPlanning(project, runtime, request);
+  }
+
+  async resolvePlanningProject(directory, id) {
+    const project = await this.runner.call('resolveProject', { path: directory });
+    if (project?.id !== id || project.path !== directory) throw new Error('The planning project folder is unavailable.');
+    return project;
+  }
+
+  async showPlanning(project, runtime, { selection, showPlan }) {
+    const instructions = await this.planningInstructions(project.path);
+    const session = await this.runner.call('planning', { ...selection, projectId: project.id, instructions });
+    if (showPlan) await this.openFile(path.join(project.path, 'PLAN.md'), { preview: false });
+    if (showPlan || session.id !== project.planningSession || selection.sessionId) await this.showPlanningInstructions(project);
+    if (await this.sessions.open(session, runtime, { planning: true, projectPath: project.path, planningInstructions: instructions })) return;
+
+    const agent = agents.find(item => item.id === session.agent).label;
+    const chat = session.title ? `${session.title} (${session.id})` : session.id;
+    const location = session.cwd ? ` Working directory ${session.cwd}.` : '';
+    const live = ['active', 'waiting'].includes(session.status) || (session.fromHook && session.status === 'unknown');
+    const client = session.launcher?.endsWith('-vscode') ? 'its original VS Code window' :
+      session.launcher === 'codex-desktop' ? 'the Codex desktop app' : `its original ${agent} terminal`;
+    void vscode.window.showInformationMessage(live
+      ? `Continue ${chat} in ${client}.${location}`
+      : `Open ${chat} in the ${agent} session picker.${location}`);
   }
 
   async planningInstructions(directory) {

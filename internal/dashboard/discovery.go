@@ -19,13 +19,14 @@ func (e *Engine) applySnapshot(ctx context.Context, snapshot providerSnapshot) e
 		return err
 	}
 	projectIDs := map[string]string{}
+	match := projectMatcher(ctx, state)
 	for _, session := range snapshot.sessions {
 		if session.CWD == "" || (!isCurrent(session) && state.Sessions[sessionKey(session.Agent, session.ID)] == nil) {
 			continue
 		}
 		if _, known := projectIDs[session.CWD]; !known {
 			projectIDs[session.CWD] = ""
-			if project := resolveProject(ctx, state, session.CWD); project != nil {
+			if project := match(session.CWD); project != nil {
 				projectIDs[session.CWD] = project.ID
 			}
 		}
@@ -40,18 +41,9 @@ func (e *Engine) applySnapshot(ctx context.Context, snapshot providerSnapshot) e
 		for _, session := range snapshot.sessions {
 			key := sessionKey(session.Agent, session.ID)
 			seen[key] = true
-			if previous := state.Sessions[key]; previous != nil {
-				session.Title = firstNonempty(session.Title, previous.Title)
-				session.CWD = firstNonempty(session.CWD, previous.CWD)
-				session.Token = firstNonempty(session.Token, previous.Token)
-				session.Launcher = firstNonempty(session.Launcher, previous.Launcher)
-				session.Managed, session.Owned = session.Managed || previous.Managed, session.Owned || previous.Owned
-				if previous.FromHook && !session.FromHook && session.Status == SessionUnknown && fresh(previous.Updated) {
-					session.FromHook, session.Status, session.Reason, session.Updated = true, previous.Status, previous.Reason, previous.Updated
-				}
-				if session.Updated < previous.Updated && (previous.Owned || (session.FromHook && previous.FromHook)) {
-					continue
-				}
+			session, current := mergeObservation(session, state.Sessions[key])
+			if !current {
+				continue
 			}
 			if err := recordObservation(state, session, projectIDs[session.CWD]); err != nil {
 				return err
@@ -125,6 +117,24 @@ func (e *Engine) applySnapshot(ctx context.Context, snapshot providerSnapshot) e
 		}
 		return nil
 	})
+}
+
+func mergeObservation(session Session, previous *Session) (Session, bool) {
+	if previous == nil {
+		return session, true
+	}
+	session.Title = firstNonempty(session.Title, previous.Title)
+	session.CWD = firstNonempty(session.CWD, previous.CWD)
+	session.Token = firstNonempty(session.Token, previous.Token)
+	session.Launcher = firstNonempty(session.Launcher, previous.Launcher)
+	session.Managed, session.Owned = session.Managed || previous.Managed, session.Owned || previous.Owned
+	if previous.FromHook && !session.FromHook && session.Status == SessionUnknown && fresh(previous.Updated) {
+		session.FromHook, session.Status, session.Reason, session.Updated = true, previous.Status, previous.Reason, previous.Updated
+	}
+	if session.Updated < previous.Updated && (previous.Owned || (session.FromHook && previous.FromHook)) {
+		return *previous, false
+	}
+	return session, true
 }
 
 func fresh(updated int64) bool {

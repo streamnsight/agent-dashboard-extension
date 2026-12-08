@@ -53,12 +53,12 @@ async function verifyWorkbench(runner, first, second, currentVersion) {
   for (const filename of ['AGENTS.md', 'CLAUDE.md']) await fs.writeFile(path.join(first, filename), projectInstructions);
   const browser = await connectWorkbench();
   try {
-    let site, guide;
+    let site, guide, projectPage;
     if (currentVersion) {
       const { page } = await findBoard(browser);
       await verifyBoardLaunchers(page, await vscode.workspace.openTextDocument(firstPlan));
       const { frame } = await findBoard(browser);
-      ({ site, guide } = await verifyNewProjectPlanning(runner, page, frame, first));
+      ({ site, guide, projectPage } = await verifyNewProjectPlanning(runner, browser, page, frame, first));
       assert.equal(await fs.readFile(firstPlan, 'utf8'), invalidDraft);
       for (const filename of ['AGENTS.md', 'CLAUDE.md']) {
         assert.equal(await fs.readFile(path.join(first, filename), 'utf8'), projectInstructions);
@@ -197,7 +197,8 @@ async function verifyWorkbench(runner, first, second, currentVersion) {
     assert.equal(attached.cwd, await fs.realpath(path.join(path.dirname(receipt), 'unassigned')));
     if (currentVersion) {
       await verifyImportedApproval(frame, runner, tool);
-      await verifyPinExisting(runner, browser, site, guide);
+      await verifyPinExisting(runner, browser, page, frame, site, guide, projectPage);
+      await verifyForeignPlanningRoute(runner, browser, tool);
     }
     console.log('Workbench actions passed through the VS Code webview');
   } finally {
@@ -337,7 +338,7 @@ async function verifyDispatchWaiting(frame, board, projectId) {
   assert.match(displays[3].dispatch, /Automatic dispatch on\. No eligible TODOs/);
 }
 
-async function verifyNewProjectPlanning(runner, page, frame, folder) {
+async function verifyNewProjectPlanning(runner, browser, page, frame, folder) {
   await frame.getByRole('button', { name: 'New Project Plan' }).click();
   const picker = page.locator('.quick-input-widget');
   await picker.getByText('Use an existing folder', { exact: true }).click();
@@ -346,35 +347,73 @@ async function verifyNewProjectPlanning(runner, page, frame, folder) {
   await input.press('Enter');
   await picker.getByText('Claude Code', { exact: true }).click();
   await picker.getByText('Show on Board', { exact: true }).click();
+  await picker.getByText('Existing planning chat', { exact: true }).waitFor();
+  assert.equal(await picker.getByText('Other project chat', { exact: true }).count(), 0);
+  await picker.getByText('Start a new planning chat', { exact: true }).click();
 
   const planning = await planningReceipt('started');
   const site = await runner.call('resolveProject', { path: folder });
   assert.equal(planning.sessionId, site.planningSession);
   assert.equal(planning.cwd, await fs.realpath(folder));
-  assert.ok(vscode.window.tabGroups.all.some(group => group.tabs.some(tab => tab.input?.uri?.fsPath === path.join(site.path, 'PLAN.md'))));
-  const guide = await visiblePlanningGuide();
-  assert.equal(guide, planning.instructions);
+  const projectPage = await projectWindow(browser, site.path);
+  assert.notEqual(projectPage, page);
+  await projectPage.getByRole('tab', { name: /^PLAN\.md\b/ }).waitFor();
+  await projectPage.getByRole('tab', { name: /^Planning Instructions\.md\b/ }).waitFor();
+  const guide = planning.instructions;
   assert.ok(guide.includes(path.join(site.path, 'PLAN.md')));
   for (const text of ['## Tasks', 'Depends on: TASK-01', '#### Acceptance criteria', 'Check Plan', 'Publish Plan']) {
     assert.ok(guide.includes(text), `the planning guide includes ${text}`);
   }
-  return { site, guide };
+  await page.bringToFront();
+  await verifyPlanningButton(frame, runner, site, folder, 'resumed');
+  assert.equal(await projectWindow(browser, site.path), projectPage);
+  const inventory = JSON.parse(await fs.readFile(process.env.AGENT_DASHBOARD_TEST_CLAUDE_STATE, 'utf8'));
+  assert.equal(inventory.filter(session => session.cwd === site.path && session.name === 'Test planning chat').length, 1);
+  return { site, guide, projectPage };
 }
 
-async function verifyPinExisting(runner, browser, site, guide) {
+async function verifyForeignPlanningRoute(runner, browser, project) {
+  await vscode.commands.executeCommand('agentDashboard.openBoard');
   const { page, frame } = await findBoard(browser);
+  await page.bringToFront();
+  const picker = page.locator('.quick-input-widget');
+  const stateFile = process.env.AGENT_DASHBOARD_TEST_CLAUDE_STATE;
+  const inventory = JSON.parse(await fs.readFile(stateFile, 'utf8'));
+  const other = inventory.find(session => session.name === 'Other project chat');
+  other.status = 'busy';
+  other.updatedAt = Date.now();
+  await fs.writeFile(stateFile, JSON.stringify(inventory));
+  await fs.rm(planningReceiptFile('resumed'), { force: true });
+  await lane(frame, project.name).getByRole('button', { name: 'Planning Chat', exact: true }).click();
+  await picker.getByText(other.name, { exact: true }).waitFor();
+  assert.equal(await picker.getByText('Existing planning chat', { exact: true }).count(), 0);
+  await picker.getByText(other.name, { exact: true }).click();
+  const target = await projectWindow(browser, project.path);
+  await target.locator('.notifications-toasts').getByText(
+    `Continue ${other.name} (${other.sessionId}) in its original Claude Code terminal. Working directory ${other.cwd}.`, { exact: true }).waitFor();
+  assert.equal((await runner.call('board')).projects[project.id].planningSession, other.sessionId);
+  await assert.rejects(fs.access(planningReceiptFile('resumed')), { code: 'ENOENT' });
+}
+
+async function verifyPinExisting(runner, browser, page, frame, site, guide, projectPage) {
+  await page.bringToFront();
+  const picker = page.locator('.quick-input-widget');
   const project = lane(frame, site.name);
   await project.getByText('More', { exact: true }).click();
   await project.getByRole('button', { name: 'Pin Planning Chat', exact: true }).click();
-  const picker = page.locator('.quick-input-widget');
+  await picker.getByText('Existing planning chat', { exact: true }).waitFor();
+  assert.equal(await picker.getByText('Other project chat', { exact: true }).count(), 0);
   await picker.getByText('Existing planning chat', { exact: true }).click();
   const resumed = await planningReceipt('resumed');
   const latest = (await runner.call('board')).projects[site.id];
+  const inventory = JSON.parse(await fs.readFile(process.env.AGENT_DASHBOARD_TEST_CLAUDE_STATE, 'utf8'));
   assert.equal(resumed.sessionId, latest.planningSession);
+  assert.equal(resumed.sessionId, inventory.find(session => session.name === 'Existing planning chat').sessionId);
   assert.notEqual(resumed.sessionId, site.planningSession);
-  assert.equal(resumed.cwd, site.path);
-  assert.equal(await visiblePlanningGuide(), guide);
+  assert.equal(resumed.cwd, path.join(site.path, 'docs'));
+  assert.equal(await projectWindow(browser, site.path), projectPage);
 
+  await page.bringToFront();
   await vscode.commands.executeCommand('agentDashboard.openBoard');
   const reopened = lane((await findBoard(browser)).frame, site.name);
   await reopened.getByText('More', { exact: true }).click();
@@ -390,14 +429,39 @@ async function visiblePlanningGuide() {
 
 async function verifyPlanningReopen(runner, first) {
   const project = await runner.call('resolveProject', { path: first });
+  const { sessions } = await runner.call('board');
   assert.ok(project?.planningSession, 'the master board pinned a planning session');
+  assert.equal(await fs.realpath(vscode.workspace.workspaceFolders[0].uri.fsPath), project.path);
   const browser = await connectWorkbench();
   try {
-    const { frame } = await findBoard(browser);
-    await verifyPlanningButton(frame, runner, project, first, 'resumed');
+    const { page, frame } = await findBoard(browser);
+    const saved = sessions[`${project.planningAgent}:${project.planningSession}`];
+    if (vscode.workspace.workspaceFile) {
+      const windows = browser.contexts().flatMap(context => context.pages()).filter(window => window.url().startsWith('vscode-file:'));
+      assert.equal(windows.length, 1, 'only the master window is open before reopening the project');
+    }
+    await verifyPlanningButton(frame, runner, project, saved?.cwd || first, 'resumed');
+    if (vscode.workspace.workspaceFile) await projectWindow(browser, project.path, page);
   } finally {
     await browser.close();
   }
+}
+
+async function projectWindow(browser, directory, source) {
+  let target;
+  const root = await fs.realpath(directory);
+  await until(async () => {
+    for (const page of browser.contexts().flatMap(context => context.pages())) {
+      if (page === source || !page.url().startsWith('vscode-file:')) continue;
+      const title = await page.title().catch(() => '');
+      if (title.replace(/^\[Extension Development Host\] /, '') === root) {
+        target = page;
+        return true;
+      }
+    }
+  }, `VS Code did not open a folder window rooted at ${root}`);
+  await target.locator('.explorer-folders-view').getByText('PLAN.md', { exact: true }).waitFor();
+  return target;
 }
 
 function connectWorkbench() {
@@ -423,6 +487,7 @@ async function verifyPlanningButton(frame, runner, project, folder, action) {
   const { projects } = await runner.call('board');
   assert.equal(planning.sessionId, projects[project.id].planningSession);
   assert.equal(planning.cwd, await fs.realpath(folder));
+  await fs.rm(planningReceiptFile(action), { force: true });
 }
 
 function lane(frame, project) {
