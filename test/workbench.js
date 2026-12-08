@@ -130,7 +130,7 @@ async function verifyWorkbench(runner, first, second, currentVersion) {
     assert.equal((await vscode.workspace.openTextDocument(diff.original)).getText(), '');
     assert.equal((await vscode.workspace.openTextDocument(diff.modified)).getText(), 'completed by the Claude fixture\n');
 
-    const commit = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: run.worktree, encoding: 'utf8' }).trim();
+    let commit = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: run.worktree, encoding: 'utf8' }).trim();
     if (!currentVersion) execFileSync('git', ['merge', '--ff-only', run.branch], { cwd: first });
     await vscode.commands.executeCommand('agentDashboard.openBoard');
     await until(() => vscode.window.tabGroups.activeTabGroup.activeTab?.label === 'Global Board');
@@ -145,6 +145,8 @@ async function verifyWorkbench(runner, first, second, currentVersion) {
       const editor = review.getByRole('textbox', { name: 'Handoff', exact: true });
       await until(async () => (await editor.inputValue()) === 'Added verified.txt. The repository check passed.', 'the handoff draft was missing');
       await editor.fill(handoff);
+      commit = await verifyApprovalRepair(frame, runner, first, review, run, commit, handoff);
+      await review.getByRole('textbox', { name: 'Handoff', exact: true }).fill(handoff);
     }
     await review.getByRole('button', { name: currentVersion ? 'Approve' : 'Accept & Mark Done', exact: true }).click();
     if (!currentVersion) {
@@ -216,6 +218,66 @@ async function verifyWorkbench(runner, first, second, currentVersion) {
   } finally {
     await browser.close();
   }
+}
+
+async function verifyApprovalRepair(frame, runner, repo, review, run, source, handoff) {
+  const git = (cwd, ...args) => execFileSync('git', args, { cwd, encoding: 'utf8', stdio: 'pipe' }).trim();
+  await fs.writeFile(path.join(repo, 'verified.txt'), 'parallel integration change\n');
+  git(repo, 'add', 'verified.txt');
+  git(repo, 'commit', '-m', 'Conflict with fixture task');
+  const target = git(repo, 'rev-parse', 'HEAD');
+  const savedPlan = await fs.readFile(path.join(repo, 'PLAN.md'), 'utf8');
+  await review.getByRole('button', { name: 'Approve', exact: true }).click();
+  const recovery = review.getByText('Git approval repair', { exact: true }).locator('..');
+  await recovery.getByText('merge conflict in verified.txt', { exact: false }).waitFor();
+  await recovery.getByText(`Task branch ${run.branch} at ${source}`, { exact: false }).waitFor();
+  await recovery.getByText(`Integration target main at ${target}`, { exact: false }).waitFor();
+  await recovery.getByText(handoff, { exact: true }).waitFor();
+  const fixtureState = process.env.AGENT_DASHBOARD_TEST_CLAUDE_STATE;
+  const attached = `${fixtureState}.attached`;
+  const clipboard = await vscode.env.clipboard.readText();
+  try {
+    await review.getByRole('button', { name: 'Open Original Session with Repair' }).click();
+    await until(async () => {
+      const receipt = await fs.readFile(attached, 'utf8').catch(() => '{}');
+      return JSON.parse(receipt).id === run.sessionId.slice(0, 8);
+    }, 'the repair did not open the original Claude fixture session');
+    assert.equal(JSON.parse(await fs.readFile(attached, 'utf8')).cwd, run.worktree);
+    const prompt = await vscode.env.clipboard.readText();
+    for (const text of ['CONFLICT (add/add)', 'verified.txt', run.branch, source, target]) assert.ok(prompt.includes(text), text);
+  } finally {
+    await vscode.env.clipboard.writeText(clipboard);
+    await fs.rm(attached, { force: true });
+  }
+  assert.equal(git(repo, 'rev-parse', 'HEAD'), target);
+  assert.equal(await fs.readFile(path.join(repo, 'PLAN.md'), 'utf8'), savedPlan);
+
+  async function fixtureStatus(state) {
+    const inventory = JSON.parse(await fs.readFile(fixtureState, 'utf8'));
+    const session = inventory.find(entry => entry.sessionId === run.sessionId);
+    assert.ok(session);
+    Object.assign(session, { state, updatedAt: Date.now() });
+    const temporary = `${fixtureState}.repair`;
+    await fs.writeFile(temporary, JSON.stringify(inventory));
+    await fs.rename(temporary, fixtureState);
+  }
+  const taskKey = run.taskKey;
+  await fixtureStatus('working');
+  await until(async () => (await runner.call('board')).tasks[taskKey].status === 'in_progress',
+    'the original fixture card did not return to In Progress');
+  await frame.locator('.column.in_progress').getByText('Sample task', { exact: true }).waitFor();
+  assert.throws(() => git(run.worktree, 'merge', '--no-edit', target));
+  await fs.writeFile(path.join(run.worktree, 'verified.txt'), 'resolved and verified by the fixture\n');
+  git(run.worktree, 'add', 'verified.txt');
+  git(run.worktree, 'diff', '--cached', '--check');
+  git(run.worktree, 'commit', '-m', 'Repair fixture merge');
+  await fixtureStatus('done');
+  await review.getByRole('button', { name: 'Approve', exact: true }).waitFor();
+  const state = await runner.call('board');
+  assert.equal(state.tasks[taskKey].runId, run.id);
+  assert.equal(state.runs[run.id].sessionId, run.sessionId);
+  assert.equal(state.runs[run.id].approvalRepairs.length, 1);
+  return git(run.worktree, 'rev-parse', 'HEAD');
 }
 
 async function verifyImportedApproval(frame, runner, project) {

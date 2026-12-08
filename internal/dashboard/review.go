@@ -196,6 +196,9 @@ func (e *Engine) replyForRun(ctx context.Context, state State, task *Task, run *
 	if run.Phase == phaseDone {
 		return errors.New("this task was accepted")
 	}
+	if reply.RequestID == "" && task.ReviewKind == "repair" {
+		return errors.New("continue the Git repair in the original session")
+	}
 	if reason := state.tokenBudgetHold(run.Agent); !run.Imported && reason != "" {
 		return errors.New(reason)
 	}

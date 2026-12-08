@@ -35,7 +35,9 @@ type Reply struct {
 	RequestID string              `json:"requestId"`
 	Decision  string              `json:"decision"`
 	Answers   map[string][]string `json:"answers"`
-	project   *Project
+
+	project    *Project
+	beforeTurn func() error
 }
 
 type Activity struct {

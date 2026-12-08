@@ -428,13 +428,31 @@ function appendAcceptedResult(body, result, run) {
   }
 }
 
+function appendRepair(body, task, run, repair) {
+  const section = node('details', 'result-history approval-repair');
+  section.open = repair.state !== 'finished' && task.status !== 'done';
+  section.append(node('summary', '', 'Git approval repair'));
+  const failure = repair.failure;
+  section.append(node('p', 'preserve', [failure.operation, failure.message, failure.output].filter(Boolean).join('\n')),
+    node('p', 'preserve', `Task branch ${run.branch} at ${failure.sourceCommit}\nIntegration target ${failure.targetBranch} at ${failure.targetCommit}`));
+  if (failure.conflicts?.length) {
+    const paths = node('ul', 'criteria');
+    for (const path of failure.conflicts) paths.append(node('li', 'preserve', path));
+    section.append(node('strong', '', 'Conflicting paths'), paths);
+  }
+  if (repair.reviewDraft?.trim()) section.append(node('strong', '', 'Previous review draft'), node('p', 'preserve', repair.reviewDraft));
+  body.append(section);
+}
+
 function renderDetails(task, run, details) {
   if (!task) return;
   const attempts = runsByTask.get(task.key) || [];
   const previous = Object.values(state?.runs || {})
     .filter(attempt => attempt.taskKey === task.key && attempt.acceptedAt && attempt.id !== run?.id)
     .sort((a, b) => b.acceptedAt - a.acceptedAt || a.id.localeCompare(b.id));
-  const raw = JSON.stringify([task, run, details, attempts, previous]);
+  const repair = run?.approvalRepairs?.at(-1);
+  const repairStatus = repair && state?.blocked?.[task.key];
+  const raw = JSON.stringify([task, run, details, attempts, previous, repairStatus]);
   if (overlay === 'details' && raw === lastDetails) return;
   const draft = new Map(Array.from(drawer.querySelectorAll('[data-draft]'))
     .filter(input => !input.hasAttribute('data-handoff') || input.value !== input.defaultValue)
@@ -442,11 +460,12 @@ function renderDetails(task, run, details) {
   const focused = document.activeElement;
   const selection = focused instanceof HTMLTextAreaElement ? [focused.selectionStart, focused.selectionEnd] : null;
   const scroll = drawer.querySelector('.drawer-body')?.scrollTop || 0;
-  const historyOpen = drawer.querySelector('.result-history')?.open || false;
+  const historyOpen = drawer.querySelector('.result-history:not(.approval-repair)')?.open || false;
   lastDetails = raw;
   const body = showDrawer(task.spec.title, 'details', `${task.spec.id} · ${statusName(task.status)}`);
-  const reason = (task.status === 'todo' && task.spec.hold) || task.reason;
+  const reason = repairStatus || (task.status === 'todo' && task.spec.hold) || task.reason;
   if (reason) body.append(node('p', 'review-reason', reason));
+  if (repair) appendRepair(body, task, run, repair);
   if (run?.revision && task.revision !== run.revision) body.append(node('p', 'subtle', 'This run uses the task definition from the earlier published revision.'));
   if (task.status === 'done') appendAcceptedResult(body, task, run);
   if (previous.length) {
@@ -481,6 +500,12 @@ function renderDetails(task, run, details) {
     button(run.imported ? 'View Checkout Changes' : 'View Changes', () => send('changes', { taskKey: task.key })),
     button(run.imported ? 'Open Checkout' : 'Open Worktree', () => send('worktree', { taskKey: task.key })));
   if (task.reviewKind === 'trust' || (task.status === 'todo' && run?.phase === 'setup')) actions.append(button('Retry Task', () => send('retry', { taskKey: task.key })));
+  if (task.reviewKind === 'repair' && repair?.state === 'queued' && task.published) {
+    actions.append(button('Retry Repair', () => send('retry', { taskKey: task.key })));
+  }
+  if (task.reviewKind === 'repair' && repair?.state === 'manual') {
+    actions.append(button('Open Original Session with Repair', () => send('prepareRepair', { taskKey: task.key, repairId: repair.id })));
+  }
   if (task.status === 'todo' && task.published && !run) actions.append(button('Record Completed Work', () => send('recordCompleted', { taskKey: task.key })));
   if (task.source === 'imported') {
     actions.append(button('Rename Card', () => send('rename', { taskKey: task.key })));
@@ -493,7 +518,8 @@ function renderDetails(task, run, details) {
   if (details?.requests?.length) {
     body.append(node('h3', '', 'Pending requests'));
     for (const request of details.requests) body.append(requestBlock(task, request));
-  } else if (details?.session?.owned && details.session.agent === 'codex' && task.status === 'review' && details.session.status !== 'active') {
+  } else if (details?.session?.owned && details.session.agent === 'codex' && task.status === 'review' &&
+      task.reviewKind !== 'repair' && details.session.status !== 'active') {
     const form = node('form', 'reply');
     const input = node('textarea');
     input.placeholder = 'Reply in this Codex session'; input.required = true; input.dataset.draft = `${task.key}/reply`;

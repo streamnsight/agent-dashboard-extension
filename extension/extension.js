@@ -544,8 +544,9 @@ class Dashboard {
     await vscode.commands.executeCommand('vscode.diff', before, after, `${file.path} · ${task.spec.id}`, { viewColumn: vscode.ViewColumn.One });
   }
 
-  async accept(task, { runId, runUpdated, handoff, resultId, verificationOnly }) {
-    await this.runner.call('accept', { taskKey: task.key, runId, runUpdated, handoff, resultId, verificationOnly, approve: true });
+  async accept(connection, task, { runId, runUpdated, handoff, resultId, verificationOnly }) {
+    const result = await this.runner.call('accept', { taskKey: task.key, runId, runUpdated, handoff, resultId, verificationOnly, approve: true });
+    if (result?.repairId) await this.post(connection, { type: 'notice', message: result.reason });
   }
 
   async showReviewedPatch(task, resultId) {
@@ -561,11 +562,15 @@ class Dashboard {
       await this.post(connection, { type: 'notice', message: 'Sent the preparation request to the original session.' });
       return;
     }
+    await this.openSessionWithPrompt(connection, task, result, 'preparation request');
+  }
+
+  async openSessionWithPrompt(connection, task, result, label) {
     await vscode.env.clipboard.writeText(result.prompt);
     const opened = await this.openNativeSession(connection, task, result.session, await this.runner.health()).catch(() => false);
     const location = result.session.cwd ? ` in ${result.session.cwd}` : '';
-    const message = opened ? 'Paste the copied preparation request in the original session.' :
-      `Paste the copied preparation request in session ${result.session.id}${location}.`;
+    const message = opened ? `Paste the copied ${label} in the original session.` :
+      `Paste the copied ${label} in session ${result.session.id}${location}.`;
     await this.post(connection, { type: 'notice', message: `${result.reason.replace(/[.!?]$/, '')}. ${message}` });
   }
 
@@ -622,9 +627,13 @@ class Dashboard {
       case 'worktree': if (task && connection.state.runs[task.runId]?.worktree) await this.openFolder(connection.state.runs[task.runId].worktree); break;
       case 'changes': if (task) await this.showChanges(connection, task); break;
       case 'reply': if (task) await this.runner.call('reply', { taskKey: task.key, reply: msg.reply }); break;
-      case 'accept': if (task) await this.accept(task, msg); break;
+      case 'accept': if (task) await this.accept(connection, task, msg); break;
       case 'reviewedPatch': if (task) await this.showReviewedPatch(task, msg.resultId); break;
       case 'prepareResult': if (task) await this.prepareResult(connection, task, msg.runId); break;
+      case 'prepareRepair':
+        if (task) await this.openSessionWithPrompt(connection, task,
+          await this.runner.call('prepareRepair', { taskKey: task.key, repairId: msg.repairId }), 'repair request');
+        break;
       case 'recordCompleted': if (task) await this.recordCompleted(task); break;
       case 'retry': if (task) await this.runner.call('retry', { taskKey: task.key }); break;
       case 'link': if (task) await this.link(task); break;

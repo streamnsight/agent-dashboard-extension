@@ -87,6 +87,8 @@ type Run struct {
 	AcceptedAt     int64                `json:"acceptedAt,omitempty"`
 	TokensUsed     int64                `json:"tokensUsed,omitempty"`
 
+	ApprovalRepairs []approvalRepair `json:"approvalRepairs,omitempty"`
+
 	// This run was linked or resumed with an explicit task association.
 	ExplicitAssociation bool `json:"explicitAssociation,omitempty"`
 

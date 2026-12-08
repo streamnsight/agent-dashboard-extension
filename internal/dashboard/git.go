@@ -14,6 +14,14 @@ import (
 )
 
 func gitOutput(ctx context.Context, root string, args ...string) ([]byte, error) {
+	output, err := runGit(ctx, root, args...)
+	if err != nil {
+		return nil, err
+	}
+	return output, nil
+}
+
+func runGit(ctx context.Context, root string, args ...string) ([]byte, error) {
 	if root == "" {
 		return nil, errors.New("Git working directory is unavailable")
 	}
@@ -26,9 +34,9 @@ func gitOutput(ctx context.Context, root string, args ...string) ([]byte, error)
 	if err != nil {
 		var exit *exec.ExitError
 		if errors.As(err, &exit) && len(exit.Stderr) > 0 {
-			return nil, fmt.Errorf("git %s: %s", args[0], bounded(strings.TrimSpace(string(exit.Stderr)), 600))
+			return output, fmt.Errorf("git %s: %s", args[0], bounded(strings.TrimSpace(string(exit.Stderr)), 600))
 		}
-		return nil, fmt.Errorf("git %s: %w", args[0], err)
+		return output, fmt.Errorf("git %s: %w", args[0], err)
 	}
 	return output, nil
 }

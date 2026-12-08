@@ -3,6 +3,7 @@ package dashboard
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net"
 	"net/http"
 	"os"
@@ -85,9 +86,27 @@ func TestCodexWorkerUsesPlanningApprovalSettings(t *testing.T) {
 	waitFor(t, calls, "turn/start:on-request:auto_review::worker")
 
 	write(t, rollout, `{"type":"turn_context","payload":{"approval_policy":"on-request","approvals_reviewer":"user"}}`)
-	must(t, provider.Reply(ctx, session, Reply{Text: "Continue", project: &project}))
+	paused := errors.New("repair no longer eligible for dispatch")
+	err = provider.Reply(ctx, session, Reply{Text: "Repair the Git result", project: &project,
+		beforeTurn: func() error { return paused }})
+	if !errors.Is(err, paused) {
+		t.Fatalf("the native reply ignored the repair dispatch check: %v", err)
+	}
+	waitFor(t, calls, "thread/resume:on-request:user:workspace-write:worker")
+	if len(calls) != 0 {
+		t.Fatal("the paused repair started a native turn")
+	}
+	authorized := false
+	must(t, provider.Reply(ctx, session, Reply{Text: "Repair the Git result", project: &project,
+		beforeTurn: func() error {
+			authorized = true
+			return nil
+		}}))
 	waitFor(t, calls, "thread/resume:on-request:user:workspace-write:worker")
 	waitFor(t, calls, "turn/start:on-request:user::worker")
+	if !authorized {
+		t.Fatal("the repair used the original thread before getting dispatch authorization")
+	}
 
 	project.PlanningSession = ""
 	project.CodexApprovalReviewer = "auto_review"

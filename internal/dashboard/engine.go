@@ -55,6 +55,7 @@ func (e *Engine) Loop(ctx context.Context) {
 	defer e.running.Wait()
 	ticker := time.NewTicker(4 * time.Second)
 	defer ticker.Stop()
+	e.restoreApprovalRepairs(ctx)
 	e.reconcile(ctx)
 	e.dispatch(ctx)
 	for {
@@ -109,6 +110,7 @@ func (e *Engine) reconcile(ctx context.Context) {
 			}
 		}
 	}
+	e.confirmApprovalRepairs(ctx)
 	e.acceptIntegratedReviews(ctx)
 }
 
@@ -131,7 +133,7 @@ func (e *Engine) dispatch(ctx context.Context) {
 		}
 		var ready []*Task
 		for _, task := range state.Tasks {
-			if taskReady(*state, task) {
+			if queuedApprovalRepair(*state, task) || taskReady(*state, task) {
 				ready = append(ready, task)
 			}
 		}
@@ -145,8 +147,13 @@ func (e *Engine) dispatch(ctx context.Context) {
 			return strings.Compare(a.Key, b.Key)
 		})
 		for _, task := range ready[:min(len(ready), remainingCapacity(*state))] {
-			agent := chosenAgent(state.Projects[task.ProjectID], task)
 			run := state.Runs[task.RunID]
+			if task.ReviewKind == "repair" {
+				run.Phase = phaseRepairStarting
+				claims = append(claims, *run)
+				continue
+			}
+			agent := chosenAgent(state.Projects[task.ProjectID], task)
 			results := prerequisiteResults(*state, task)
 			if run == nil || run.Phase != phaseSetup || run.Agent != agent || !run.Spec.equal(task.Spec) ||
 				!slices.Equal(run.Prerequisites, results) {
@@ -173,7 +180,11 @@ func (e *Engine) dispatch(ctx context.Context) {
 		e.running.Add(1)
 		go func() {
 			defer e.running.Done()
-			e.launch(ctx, run)
+			if run.Phase == phaseRepairStarting {
+				e.settleApprovalRepair(run, e.resumeApprovalRepair(ctx, run))
+			} else {
+				e.launch(ctx, run)
+			}
 			e.Signal()
 		}()
 	}
@@ -213,7 +224,9 @@ func activeCounts(state State) (running, waiting int) {
 		}
 	}
 	for _, task := range state.Tasks {
-		if run := state.Runs[task.RunID]; run != nil && (run.Phase == phasePreparing || run.Phase == phaseStarting) && !counted[sessionKey(run.Agent, run.SessionID)] {
+		if run := state.Runs[task.RunID]; run != nil &&
+			(run.Phase == phasePreparing || run.Phase == phaseStarting || run.Phase == phaseRepairStarting) &&
+			!counted[sessionKey(run.Agent, run.SessionID)] {
 			running++
 		}
 	}
@@ -418,6 +431,10 @@ func (e *Engine) Retry(ctx context.Context, key string) error {
 			return errors.New("only a published task can be retried")
 		}
 		run := state.Runs[task.RunID]
+		if repair := run.currentRepair(); repair != nil && repair.State == repairQueued {
+			task.RetryAt = 0
+			return nil
+		}
 		if run != nil && run.Phase != phaseSetup && !(run.Phase == phaseUncertain && !run.StartRequested && run.SessionID == "") {
 			return errors.New("open the existing session to continue this task")
 		}
@@ -456,6 +473,14 @@ func (e *Engine) Board(ctx context.Context, projectID string) (Board, error) {
 		if (projectID != "" && task.ProjectID != projectID) || (!task.Published && task.Source != "imported" && task.Status != InProgress && task.Status != Review) {
 			delete(board.Tasks, key)
 			continue
+		}
+		run := state.Runs[task.RunID]
+		if repair := run.currentRepair(); repair != nil && repair.State != repairFinished &&
+			task.Status != Done && task.ReviewKind != "input" {
+			board.Blocked[key] = repair.outcome(state, task, run).Reason
+			if queuedApprovalRepair(state, task) {
+				board.Ready++
+			}
 		}
 		if task.Status == TODO {
 			if taskReady(state, task) {
@@ -516,10 +541,22 @@ func (e *Engine) accept(ctx context.Context, key string, review acceptance) erro
 	if review.Approve && review.RunID != "" && task != nil && task.Status == Done && task.RunID == review.RunID {
 		return nil
 	}
+	var run *Run
+	if task != nil {
+		run = state.Runs[task.RunID]
+		if repair := run.currentRepair(); review.Approve && repair != nil && (review.RunID == "" || review.RunID == run.ID) {
+			if repair.State != repairFinished && (review.RunUpdated == nil ||
+				*review.RunUpdated == repair.ReviewUpdated || *review.RunUpdated == run.Updated) {
+				return repair.outcome(state, task, run)
+			}
+			if review.RunUpdated == nil {
+				return errors.New("review the corrected run before approving")
+			}
+		}
+	}
 	if !readyForApproval(task) {
 		return errors.New("the task must be ready for final review")
 	}
-	run := state.Runs[task.RunID]
 	if (review.RunID != "" && review.RunID != task.RunID) ||
 		(review.RunUpdated != nil && (run == nil || *review.RunUpdated != run.Updated)) {
 		return errors.New("the run changed while you were reviewing it; review the current run")
@@ -551,7 +588,14 @@ func (e *Engine) accept(ctx context.Context, key string, review acceptance) erro
 					accepted, err = integratedCommit(ctx, *project, accepted)
 				}
 			} else if err == nil {
+				if run.currentRepair() != nil {
+					return errors.New("the repaired task needs a commit before it can be approved")
+				}
 				deliverable = firstNonempty(strings.TrimSpace(review.Handoff), "Approved session result")
+			}
+			var failure *approvalGitFailure
+			if errors.As(err, &failure) {
+				return e.queueApprovalRepair(ctx, *project, task, run, review.Handoff, failure)
 			}
 		default:
 			deliverable = firstNonempty(strings.TrimSpace(review.Handoff), "Approved session result")

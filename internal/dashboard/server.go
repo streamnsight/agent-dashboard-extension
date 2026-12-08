@@ -140,6 +140,7 @@ type apiRequest struct {
 	Branch                string   `json:"branch"`
 	Settings              Settings `json:"settings"`
 	Reply                 Reply    `json:"reply"`
+	RepairID              string   `json:"repairId"`
 	CodexApprovalReviewer string   `json:"codexApprovalReviewer"`
 	RefreshCost           bool     `json:"refreshCost"`
 	Instructions          string   `json:"instructions"`
@@ -222,11 +223,18 @@ func (api *localAPI) invoke(ctx context.Context, in apiRequest) (any, error) {
 	case "reply":
 		return nil, e.Reply(ctx, in.TaskKey, in.Reply)
 	case "accept":
-		return nil, e.accept(ctx, in.TaskKey, in.acceptance)
+		err := e.accept(ctx, in.TaskKey, in.acceptance)
+		var repair *approvalRepairRequested
+		if errors.As(err, &repair) {
+			return repair, nil
+		}
+		return nil, err
 	case "reviewedPatch":
 		return e.reviewedPatch(ctx, in.TaskKey, in.ResultID)
 	case "prepareResult":
 		return e.prepareImportedResult(ctx, in.TaskKey, in.RunID)
+	case "prepareRepair":
+		return e.prepareApprovalRepair(ctx, in.TaskKey, in.RepairID)
 	case "recordCompleted":
 		return nil, e.RecordCompleted(ctx, in.TaskKey, in.Revision, in.Commit, in.Deliverable)
 	case "retry":
