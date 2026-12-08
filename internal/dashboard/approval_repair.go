@@ -59,8 +59,11 @@ func (e *Engine) queueApprovalRepair(ctx context.Context, project Project, task 
 		}
 		failure.TargetCommit = head
 	}
-	id := revisionOf([]byte(strings.Join([]string{run.ID, run.Branch, failure.SourceCommit, failure.snapshot,
-		failure.TargetBranch, failure.TargetCommit}, "\x00")))
+	fingerprint := []string{run.ID, run.Branch, failure.SourceCommit, failure.snapshot, failure.TargetBranch, failure.TargetCommit}
+	if failure.Operation == projectReviewOperation {
+		fingerprint = append(fingerprint, failure.ProjectReviewID)
+	}
+	id := revisionOf([]byte(strings.Join(fingerprint, "\x00")))
 	var outcome *approvalRepairRequested
 	err := e.store.Change(ctx, func(state *State) error {
 		current, stored := state.Tasks[task.Key], state.Runs[run.ID]
@@ -86,6 +89,9 @@ func (e *Engine) queueApprovalRepair(ctx context.Context, project Project, task 
 			repair.State, repair.Reason = repairManual, "Send the repair in the original "+agentLabel(run.Agent)+" session"
 		}
 		stored.ApprovalRepairs = append(stored.ApprovalRepairs, repair)
+		if review := stored.currentProjectReview(); review != nil && review.ID == failure.ProjectReviewID {
+			review.Status, review.Reason = projectReviewRepair, failure.Message
+		}
 		stored.Phase, stored.Updated = phaseReview, max(nowMillis(), stored.Updated+1)
 		current.ReviewKind, current.Reason, current.RetryAt = "repair", failure.Message, 0
 		outcome = repair.outcome(*state, current, stored)
@@ -154,9 +160,13 @@ func (r *approvalRepair) prompt(run *Run) string {
 	}
 	failure := r.Failure
 	diagnostic := strings.Join(nonempty(failure.Message, failure.Output), "\n")
+	introduction := "Approval of " + run.Spec.ID + " stopped at this Git operation."
+	if failure.Operation == projectReviewOperation {
+		introduction = "Project-agent review returned " + run.Spec.ID + " for fixes."
+	}
 	return fmt.Sprintf(`%s
 
-Approval of %s stopped at this Git operation.
+%s
 %s
 %s
 
@@ -165,8 +175,8 @@ Task branch %q at %s
 Integration target %q at %s when approval failed%s
 
 Repair the result only in the task worktree, on its recorded branch. Check the worktree and target branch before editing and account for changes since the failed approval. Preserve unrelated changes and ask for human input if ownership or the intended resolution is unclear. Leave the shared checkout, drafts, staging area, and integration branch intact. Commit the corrected task result, run the relevant tests again, and report the commit and test results in your handoff for fresh review.`,
-		r.marker(), run.Spec.ID, failure.Operation, diagnostic,
-		run.Worktree, run.Branch, failure.SourceCommit, failure.TargetBranch, failure.TargetCommit, conflicts)
+		r.marker(), introduction, failure.Operation, diagnostic,
+		run.Worktree, run.Branch, firstNonempty(failure.SourceCommit, run.Base), failure.TargetBranch, failure.TargetCommit, conflicts)
 }
 
 func queuedApprovalRepair(state State, task *Task) bool {
@@ -199,7 +209,8 @@ func (e *Engine) resumeApprovalRepair(ctx context.Context, claim Run) error {
 		return errRepairResultChanged
 	}
 	target, err := integrationHead(ctx, *project)
-	if err != nil || (repair.SourceSnapshot == "" && containsCommit(ctx, project.Path, target, repair.Failure.SourceCommit)) {
+	if err != nil || (repair.Failure.Operation != projectReviewOperation && repair.SourceSnapshot == "" &&
+		containsCommit(ctx, project.Path, target, repair.Failure.SourceCommit)) {
 		return errRepairResultChanged
 	}
 	commit, problem := reviewedCommit(ctx, *project, run)

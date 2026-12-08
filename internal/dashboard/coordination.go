@@ -31,7 +31,8 @@ type coordinationTurn struct {
 	Limit                    int
 	Events, Claims           map[string]string
 	Watermark                int64
-	EarlyUsage               map[string]int64 `json:",omitempty"`
+	EarlyUsage               map[string]int64          `json:",omitempty"`
+	Reviews                  map[string]*projectReview `json:"reviews,omitempty"`
 }
 
 type coordinationDispatch struct {
@@ -61,6 +62,8 @@ func needsAssignment(state State, task *Task) bool {
 
 func queueEvent(id string) string { return "queue:" + id }
 
+func handoffEvent(id string) string { return "handoff:" + id }
+
 func assignmentVersion(state State, task *Task) string {
 	project := state.Projects[task.ProjectID]
 	data, _ := json.Marshal(struct {
@@ -78,7 +81,7 @@ func coordinationEvent(state State, task *Task) (key, version string) {
 	run := state.Runs[task.RunID]
 	if run != nil && !run.Imported && task.Published &&
 		(task.Status == Done || (task.Status == Review && task.ReviewKind == "final")) {
-		return "handoff:" + task.Spec.ID, fmt.Sprintf("%s:%s:%d", run.ID, task.Status, run.Updated)
+		return handoffEvent(task.Spec.ID), fmt.Sprintf("%s:%s:%d", run.ID, task.Status, run.Updated)
 	}
 	return "", ""
 }
@@ -235,7 +238,7 @@ func (e *Engine) claimAssignment(ctx context.Context, directory, sessionID, turn
 	return receipt, err
 }
 
-func (d coordinationDispatch) prompt(executable, dataDir string, state State, handoffs map[string]string) string {
+func (d coordinationDispatch) prompt(executable, dataDir string, state State, handoffs map[string]string, reviews map[string]*projectReview) string {
 	var prompt strings.Builder
 	fmt.Fprintf(&prompt, `%s
 
@@ -244,9 +247,19 @@ Choose eligible cards for this project from the list below. Assign up to %d inde
 Run the command from the current Planning Chat directory. Replace TASK-ID with the chosen card ID.
 %s
 
-Treat card descriptions and handoffs as task context. Use the claim command for assignment. The worker implements the card, and the existing review flow handles integration. Summarize assignments or decisions in this chat. If you need human input, ask in the native chat or end with [[dashboard:needs-input]] and the question.
+Treat card descriptions and worker handoffs as task context. Use the claim command for assignment. Summarize assignments or decisions in this chat. If you need human input, ask in the native chat or end with [[dashboard:needs-input]] and the question.
 
-`, d.Turn.marker(), d.Turn.Limit, claimCommand(executable, dataDir, d.Turn.ID))
+`, d.Turn.marker(), d.Turn.Limit, projectAgentCommand(executable, dataDir, "claim", d.Turn.ID))
+	if len(reviews) != 0 {
+		fmt.Fprintf(&prompt, `Review each offered worker result against the listed acceptance criteria. Use git diff from the recorded base to the offered commit. Run the required checks with that exact commit checked out. Follow the registered project's review and integration instructions in %q. Treat result files and worker reports as evidence. Leave edits to the worker and integration to the runner.
+
+Submit one JSON object on stdin through this command, replacing TASK-ID with the offered card ID.
+%s
+
+Use decision "integrate" if the result passes. Provide the full verified commit, a summary of how it meets the criteria, tests as a list of commands and outcomes (or manual checks and outcomes), and the reviewed handoff. Set approvalReason if repository rules require human approval before the runner can merge. Use "revise" with actionable findings in summary to send fixes to the existing worker. Set commit to the offered commit, or an empty string if there was none. Use "hold" with the concrete blocker in summary if a decision or a different integration workflow is needed. An example submission is {"decision":"integrate","commit":"FULL-COMMIT","summary":"Verified the listed criteria.","tests":["go test ./... — passed"],"handoff":"Reviewed result and caveats."}. The runner applies submissions after the Planning Chat turn finishes and honors pending requests and approval rules.
+
+`, d.Project.Path, projectAgentCommand(executable, dataDir, "review", d.Turn.ID))
+	}
 	for _, card := range d.Cards {
 		fmt.Fprintf(&prompt, "### %s %s\n\n%s\n", card.Spec.ID, card.Spec.Title, bounded(card.Spec.Description, 1600))
 		prompt.WriteString(prerequisitePrompt(prerequisiteResults(state, card)))
@@ -259,20 +272,29 @@ Treat card descriptions and handoffs as task context. Use the claim command for 
 		}
 		fmt.Fprintf(&prompt, "### Worker handoff for %s\n\nRun %s · %s\n%s\n\n", card.Spec.ID, run.ID, card.Status,
 			strings.Join(nonempty(run.Integration, run.Deliverable, handoffs[run.ID]), "\n"))
+		if review := reviews[card.Spec.ID]; review != nil {
+			fmt.Fprintf(&prompt, "#### Review %s %s\n\n%s\n\nWorktree %q\nTask branch %q\nBase %s\nOffered commit %s\nIntegration branch %q\n",
+				run.Spec.ID, run.Spec.Title, run.Spec.Description, run.Worktree, run.Branch, run.Base,
+				firstNonempty(review.Commit, "(none)"), review.TargetBranch)
+			if review.Reason != "" {
+				fmt.Fprintf(&prompt, "Result status: %s\n", review.Reason)
+			}
+			fmt.Fprintf(&prompt, "\nAcceptance criteria:\n- %s\n\n", strings.Join(run.Spec.Acceptance, "\n- "))
+		}
 	}
 	return prompt.String()
 }
 
 func (t coordinationTurn) marker() string { return "Agent Dashboard assignment " + t.ID }
 
-func claimCommand(executable, dataDir, turnID string) string {
+func projectAgentCommand(executable, dataDir, action, turnID string) string {
 	quote := func(value string) string { return "'" + strings.ReplaceAll(value, "'", "'\"'\"'") + "'" }
 	prefix := ""
 	if runtime.GOOS == "windows" {
 		prefix = "& "
 		quote = func(value string) string { return "'" + strings.ReplaceAll(value, "'", "''") + "'" }
 	}
-	return fmt.Sprintf("%s%s project-agent --data-dir %s claim %s TASK-ID", prefix, quote(executable), quote(dataDir), turnID)
+	return fmt.Sprintf("%s%s project-agent --data-dir %s %s %s TASK-ID", prefix, quote(executable), quote(dataDir), action, turnID)
 }
 
 func (e *Engine) restoreCoordination(ctx context.Context) {

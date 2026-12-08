@@ -65,7 +65,7 @@ func run(args []string) error {
 	case "chat-intake":
 		return dashboard.RunChatIntake(*dataDir, flags.Args(), os.Stdin, os.Stdout)
 	case "project-agent":
-		return dashboard.RunProjectAgent(*dataDir, flags.Args(), os.Stdout)
+		return dashboard.RunProjectAgent(*dataDir, flags.Args(), os.Stdin, os.Stdout)
 	default:
 		return fmt.Errorf("unknown runner command %q", args[0])
 	}

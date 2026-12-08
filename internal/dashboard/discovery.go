@@ -58,6 +58,9 @@ func (e *Engine) applySnapshot(ctx context.Context, snapshot providerSnapshot) e
 					continue
 				}
 				session := state.Sessions[sessionKey(run.Agent, run.SessionID)]
+				if session != nil && session.Input.pending() {
+					continue
+				}
 				restored := restoreAcceptedImport(state, task, run)
 				if session != nil && session.FromHook && fresh(session.Updated) {
 					continue
@@ -311,7 +314,8 @@ func updateRunFromSession(state *State, task *Task, run *Run, session Session) {
 		return
 	}
 	repair := run.currentRepair()
-	if repair != nil && (session.Status == SessionDone || session.Status == SessionIdle || session.Status == SessionFailed) {
+	observed := session.taskStatus()
+	if repair != nil && (observed == SessionDone || observed == SessionIdle || observed == SessionFailed) {
 		if repair.State == repairSent || (repair.State == repairManual &&
 			(run.Phase == phaseActive || run.Phase == phaseWaiting || session.Updated > repair.SessionUpdated)) {
 			repair.State = repairFinished
@@ -319,16 +323,19 @@ func updateRunFromSession(state *State, task *Task, run *Run, session Session) {
 		}
 	}
 	if repair != nil && (repair.State == repairQueued || repair.State == repairSending || repair.State == repairManual) &&
-		session.Status != SessionActive && session.Status != SessionWaiting {
+		observed != SessionActive && observed != SessionWaiting {
 		run.Phase, task.Status, task.ReviewKind, task.Reason = phaseReview, Review, "repair", repair.Failure.Message
 		return
 	}
 	phase, status, kind, reason := run.Phase, task.Status, task.ReviewKind, task.Reason
-	switch session.Status {
+	switch observed {
 	case SessionActive:
 		phase, status, kind, reason = phaseActive, InProgress, "", ""
 	case SessionWaiting:
 		phase, status, kind, reason = phaseWaiting, Review, "input", firstNonempty(session.Reason, "Waiting for human input")
+		if session.Input.pending() && session.Status != SessionWaiting {
+			reason = "Waiting for human input · " + bounded(session.Input.Question, 650)
+		}
 	case SessionDone, SessionIdle:
 		if run.Phase == phasePreparing || run.Phase == phaseSetup {
 			return

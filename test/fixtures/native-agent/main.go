@@ -4,9 +4,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
+
+	"agentdashboard/test/fixtures/codexinput"
 )
 
 func main() {
@@ -18,6 +22,13 @@ func main() {
 
 func run(args []string) error {
 	switch args[0] {
+	case "serve-input-fixture":
+		listener, err := net.Listen("unix", args[1])
+		if err != nil {
+			return err
+		}
+		defer listener.Close()
+		return http.Serve(listener, &codexinput.Server{})
 	case "--version":
 		fmt.Println("2.1.337 (Claude Code)")
 	case "--setting-sources":

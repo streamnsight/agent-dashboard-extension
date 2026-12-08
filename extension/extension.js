@@ -534,8 +534,8 @@ class Dashboard {
   async projectCodexApprovals(project) {
     const modes = [
       { label: 'Match Planning Chat', reviewer: '', detail: 'Use the pinned Codex chat’s saved approval reviewer, or the project’s Codex default.' },
-      { label: 'Auto-review', reviewer: 'auto_review', detail: 'Let Codex review eligible tool requests.' },
-      { label: 'Manual approval', reviewer: 'user', detail: 'Send tool approval requests to Review.' }
+      { label: 'Auto-review', reviewer: 'auto_review', detail: 'Let Codex review eligible tool requests and the runner integrate verified work when repository rules allow it.' },
+      { label: 'Manual approval', reviewer: 'user', detail: 'Send tool approval requests and verified results to Review for approval.' }
     ];
     for (const mode of modes) {
       if (mode.reviewer === project.codexApprovalReviewer) mode.description = 'Current';

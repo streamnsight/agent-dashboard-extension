@@ -90,6 +90,7 @@ type Run struct {
 	TokensUsed     int64                `json:"tokensUsed,omitempty"`
 
 	ApprovalRepairs []approvalRepair `json:"approvalRepairs,omitempty"`
+	ProjectReviews  []projectReview  `json:"projectReviews,omitempty"`
 
 	// This run was linked or resumed with an explicit task association.
 	ExplicitAssociation bool `json:"explicitAssociation,omitempty"`
@@ -113,6 +114,8 @@ type Session struct {
 	PID          int    `json:"pid,omitempty"`
 	FromHook     bool   `json:"fromHook,omitempty"`
 	QuotaLimited bool   `json:"quotaLimited,omitempty"`
+
+	Input *codexInput `json:"input,omitempty"`
 }
 
 const (
