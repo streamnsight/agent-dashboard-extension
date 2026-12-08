@@ -11,16 +11,17 @@ const { downloadAndUnzipVSCode, runTests, resolveCliPathFromVSCodeExecutablePath
 const { Runner } = require('../extension/runner');
 
 async function main() {
-  const flags = ['launcher', 'chat-intake', 'package-smoke', 'review-policy', 'worker-input', 'project-run'];
+  const flags = ['launcher', 'chat-intake', 'package-smoke', 'review-policy', 'worker-input', 'project-run', 'plan-review'];
   const { values: { launcher, 'chat-intake': chatIntake, 'package-smoke': smoke,
-    'review-policy': reviewPolicy, 'worker-input': workerInput, 'project-run': projectRun }, positionals } = parseArgs({
+    'review-policy': reviewPolicy, 'worker-input': workerInput, 'project-run': projectRun, 'plan-review': planReview }, positionals } = parseArgs({
     options: Object.fromEntries(flags.map(flag => [flag, { type: 'boolean' }])),
     allowPositionals: true
   });
-  if ([launcher, chatIntake, smoke, reviewPolicy, workerInput, projectRun].filter(Boolean).length > 1 ||
+  if ([launcher, chatIntake, smoke, reviewPolicy, workerInput, projectRun, planReview].filter(Boolean).length > 1 ||
       positionals.length > (launcher || chatIntake ? 1 : 2) ||
-      (smoke && !positionals.length) || ((reviewPolicy || workerInput || projectRun) && positionals.length)) {
-    throw new Error('Usage: test/run-vscode.js [--launcher | --chat-intake | --package-smoke | --review-policy | --worker-input | --project-run] [initial.vsix] [update.vsix]');
+      (smoke && !positionals.length) || (planReview && positionals.length !== 1) ||
+      ((reviewPolicy || workerInput || projectRun) && positionals.length)) {
+    throw new Error('Usage: test/run-vscode.js [--launcher | --chat-intake | --package-smoke | --review-policy | --worker-input | --project-run | --plan-review] [initial.vsix] [update.vsix]');
   }
   const useCodexFixture = launcher || workerInput;
   const [initialPackage, updatePackage] = positionals.map(filename => path.resolve(filename));
@@ -103,6 +104,7 @@ async function main() {
     const scopes = smoke ? [['packageSmoke', first]] : launcher ? [['launcher', master]] :
       chatIntake ? [['chatIntake', master]] : workerInput ? [['workerInput', first]] :
       projectRun ? [['projectRun', first], ['projectRunReopen', first]] :
+      planReview ? [['planReview', master]] :
       reviewPolicy ? [['reviewMaster', master], ['reviewWorktree', worktree]] :
       [['master', master], ['project', first], ['worktree', worktree], ['masterWithFolder', master]];
     const common = { AGENT_DASHBOARD_DATA_DIR: dataDir, AGENT_DASHBOARD_TEST_FIRST: first, AGENT_DASHBOARD_TEST_SECOND: second,
@@ -171,7 +173,7 @@ async function main() {
         env.AGENT_DASHBOARD_TEST_PREVIOUS_VERSION = previousVersion;
         env.AGENT_DASHBOARD_TEST_UPGRADE_STATE = updatePackage ? upgradeState : '';
       }
-      if (['launcher', 'chatIntake', 'workerInput', 'projectRun', 'projectRunReopen', 'master', 'project', 'masterWithFolder', 'reviewMaster', 'reviewWorktree'].includes(scope)) {
+      if (['launcher', 'chatIntake', 'workerInput', 'projectRun', 'projectRunReopen', 'planReview', 'master', 'project', 'masterWithFolder', 'reviewMaster', 'reviewWorktree'].includes(scope)) {
         const port = await loopbackPort();
         launchArgs.push('--remote-debugging-address=127.0.0.1', `--remote-debugging-port=${port}`);
         env.AGENT_DASHBOARD_TEST_UI_PORT = String(port);

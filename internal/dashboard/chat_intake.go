@@ -118,7 +118,7 @@ func (s *Store) captureChatTask(ctx context.Context, directory, sessionID string
 					return fmt.Errorf("task ID %s is already used by a different request", id)
 				}
 				if !current.Published {
-					result.Message = "This request already has a card. Use Check Plan to review its removal."
+					result.Message = "This request already has a card. Open Review Plan on the board to review its removal."
 				}
 				return nil
 			}
@@ -155,7 +155,7 @@ func (s *Store) captureChatTask(ctx context.Context, directory, sessionID string
 		draft := ParsePlan(before)
 		beforeRevision := draft.Revision
 		if draft.tasksLine == 0 {
-			return errors.New("use Check Plan to repair the Tasks section before capturing a request")
+			return errors.New("open Review Plan on the board to repair the Tasks section before capturing a request")
 		}
 		previousRange, saved := draft.taskLines[id]
 		after := before
@@ -173,7 +173,7 @@ func (s *Store) captureChatTask(ctx context.Context, directory, sessionID string
 					return err
 				}
 				if !previous.equal(current.Spec) && !previous.equal(spec) {
-					return fmt.Errorf("%s has saved draft edits. Review them with Check Plan before updating it from chat", id)
+					return fmt.Errorf("%s has saved draft edits. Open Review Plan on the board before updating it from chat", id)
 				}
 			}
 			if !previous.equal(spec) {

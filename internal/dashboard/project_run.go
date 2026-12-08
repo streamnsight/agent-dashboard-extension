@@ -20,18 +20,9 @@ func (e *Engine) SetProjectPaused(ctx context.Context, id string, paused bool) e
 		if project == nil {
 			return errors.New("project is unavailable")
 		}
-		project.Paused = paused
-		if turn := project.coordinationTurn(); paused && turn != nil {
-			if turn.Phase == coordinationReserved {
-				project.Coordination.Turn = nil
-				return nil
-			}
-			for event, version := range turn.Events {
-				taskID, assignment := strings.CutPrefix(event, queueEvent(""))
-				if assignment && turn.Claims[taskID] == "" && project.Coordination.Seen[event] == version {
-					delete(project.Coordination.Seen, event)
-				}
-			}
+		project.Paused, project.HoldNewStarts = paused, false
+		if paused {
+			project.holdStarts()
 		}
 		return nil
 	})
@@ -39,6 +30,24 @@ func (e *Engine) SetProjectPaused(ctx context.Context, id string, paused bool) e
 		e.Signal()
 	}
 	return err
+}
+
+func (p *Project) holdStarts() {
+	p.Paused = true
+	turn := p.coordinationTurn()
+	if turn == nil {
+		return
+	}
+	if turn.Phase == coordinationReserved {
+		p.Coordination.Turn = nil
+		return
+	}
+	for event, version := range turn.Events {
+		taskID, assignment := strings.CutPrefix(event, queueEvent(""))
+		if assignment && turn.Claims[taskID] == "" && p.Coordination.Seen[event] == version {
+			delete(p.Coordination.Seen, event)
+		}
+	}
 }
 
 func workerTurnMarker(run *Run) string { return "Agent Dashboard worker " + run.ID }
@@ -63,7 +72,7 @@ func (e *Engine) restoreWorkerStarts(ctx context.Context) {
 
 func projectPauseCandidate(state State, task *Task, run *Run) bool {
 	project := state.Projects[task.ProjectID]
-	if project == nil || !project.Paused || run == nil || run.Imported || run.Agent != CodexAgent || run.Phase != phaseActive {
+	if project == nil || !project.Paused || project.HoldNewStarts || run == nil || run.Imported || run.Agent != CodexAgent || run.Phase != phaseActive {
 		return false
 	}
 	session := state.Sessions[sessionKey(run.Agent, run.SessionID)]

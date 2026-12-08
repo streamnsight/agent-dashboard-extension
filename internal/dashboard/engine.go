@@ -555,16 +555,17 @@ func (e *Engine) Retry(ctx context.Context, key string) error {
 
 type Board struct {
 	State
-	ProjectID        string            `json:"projectId,omitempty"`
-	Blocked          map[string]string `json:"blocked"`
-	ReviewInPlanning map[string]bool   `json:"reviewInPlanning"`
-	ProjectPausing   map[string]string `json:"projectPausing"`
-	Running          int               `json:"running"`
-	Waiting          int               `json:"waiting"`
-	Available        int               `json:"available"`
-	Ready            int               `json:"ready"`
-	DataDir          string            `json:"dataDir"`
-	WorkspacePath    string            `json:"workspacePath"`
+	ProjectID        string                 `json:"projectId,omitempty"`
+	Blocked          map[string]string      `json:"blocked"`
+	ReviewInPlanning map[string]bool        `json:"reviewInPlanning"`
+	ProjectPausing   map[string]string      `json:"projectPausing"`
+	Plans            map[string]planSummary `json:"plans"`
+	Running          int                    `json:"running"`
+	Waiting          int                    `json:"waiting"`
+	Available        int                    `json:"available"`
+	Ready            int                    `json:"ready"`
+	DataDir          string                 `json:"dataDir"`
+	WorkspacePath    string                 `json:"workspacePath"`
 }
 
 func (e *Engine) Board(ctx context.Context, projectID string) (Board, error) {
@@ -573,12 +574,20 @@ func (e *Engine) Board(ctx context.Context, projectID string) (Board, error) {
 		return Board{}, err
 	}
 	board := Board{State: state, ProjectID: projectID, Blocked: map[string]string{}, DataDir: e.store.dataDir,
-		ReviewInPlanning: map[string]bool{}, ProjectPausing: map[string]string{}, WorkspacePath: filepath.Join(e.store.dataDir, workspaceName)}
+		ReviewInPlanning: map[string]bool{}, ProjectPausing: map[string]string{}, Plans: map[string]planSummary{},
+		WorkspacePath: filepath.Join(e.store.dataDir, workspaceName)}
 	var occupied int
 	board.Running, board.Waiting, occupied = activeCounts(state)
 	board.Available = max(0, state.Settings.MaxConcurrent-occupied)
 	for id, project := range state.Projects {
-		if project.Paused && project.coordinationTurn() != nil {
+		if projectID == "" || projectID == id {
+			if draft, err := readDraft(project); err == nil {
+				preview := previewPlan(state, project, draft)
+				board.Plans[id] = planSummary{Revision: draft.Revision, PublishedRevision: project.Revision,
+					ChangeCount: len(preview.Changes), IssueCount: len(draft.Issues), NeedsReview: preview.NeedsReview}
+			}
+		}
+		if project.Paused && !project.HoldNewStarts && project.coordinationTurn() != nil {
 			board.ProjectPausing[id] = "Waiting for the pinned Planning Chat to finish its managed turn"
 		}
 	}
@@ -599,7 +608,7 @@ func (e *Engine) Board(ctx context.Context, projectID string) (Board, error) {
 				board.Ready++
 			}
 		}
-		if project != nil && project.Paused && task.Status != Done && (run == nil || !run.Imported) {
+		if project != nil && project.Paused && !project.HoldNewStarts && task.Status != Done && (run == nil || !run.Imported) {
 			if activity := projectPauseActivity(state, run); activity != "" {
 				// The lane carries the overall state. Keep the turn-specific reason on its own card.
 				if shown := board.ProjectPausing[project.ID]; shown == "" || activity < shown {
@@ -626,7 +635,7 @@ func (e *Engine) Board(ctx context.Context, projectID string) (Board, error) {
 				board.Ready++
 			}
 			agent := ""
-			if project := state.Projects[task.ProjectID]; project != nil {
+			if project != nil {
 				agent = chosenAgent(project, task)
 			}
 			blockedBy := prerequisites(state, task)
@@ -640,6 +649,8 @@ func (e *Engine) Board(ctx context.Context, projectID string) (Board, error) {
 				board.Blocked[key] = budgetHold
 			case task.Reason != "":
 				board.Blocked[key] = task.Reason
+			case project != nil && project.Paused:
+				board.Blocked[key] = projectPausedReason
 			case !state.Settings.DispatchEnabled:
 				board.Blocked[key] = "Ready · dispatch paused"
 			case agent != "" && !state.Providers[agent].Ready:

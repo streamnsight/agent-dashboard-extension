@@ -112,6 +112,7 @@ type apiRequest struct {
 	AssignmentID          string               `json:"assignmentId"`
 	Replace               bool                 `json:"replace"`
 	Revision              string               `json:"revision"`
+	Start                 bool                 `json:"start"`
 	Branch                string               `json:"branch"`
 	Settings              Settings             `json:"settings"`
 	Reply                 Reply                `json:"reply"`
@@ -182,8 +183,10 @@ func (api *localAPI) invoke(ctx context.Context, in apiRequest) (any, error) {
 	case "preview":
 		return e.store.Preview(ctx, in.ProjectID)
 	case "publish":
-		revision, err := e.store.Publish(ctx, in.ProjectID, in.Revision)
-		e.Signal()
+		revision, err := e.store.Publish(ctx, in.ProjectID, in.Revision, in.Start)
+		if err == nil {
+			e.Signal()
+		}
 		return revision, err
 	case "queueTask":
 		task, err := e.store.QueueTask(ctx, in.ProjectID, in.TaskID, in.Revision)

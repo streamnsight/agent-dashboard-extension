@@ -594,6 +594,112 @@ function advanceInputFixture(socketPath) {
   });
 }
 
+async function verifyPlanReviewWorkbench(runner, first, second) {
+  const browser = await connectWorkbench();
+  try {
+    const { page, frame: global } = await findBoard(browser, undefined, '');
+    const { site, projectPage } = await verifyNewProjectPlanning(runner, browser, page, global, first);
+    const column = (frame, project) => lane(frame, project.name).locator('.column.review');
+    const card = (frame, project) => column(frame, project).getByRole('button', { name: 'Review Plan', exact: true });
+    const control = (frame, project, name) => lane(frame, project.name).getByRole('button', { name, exact: true });
+    const openProject = async (project, targetPage) => {
+      await control(global, project, project.name).click();
+      return findBoard(browser, targetPage || await projectWindow(browser, project.path, page), project.id);
+    };
+    const verifyCard = async (frame, project, count) => {
+      await card(frame, project).waitFor();
+      assert.equal(await card(frame, project).count(), 1);
+      const top = column(frame, project).locator('.card-list > article').first();
+      assert.ok(await top.getByRole('button', { name: 'Review Plan', exact: true }).isVisible());
+      assert.equal(await column(frame, project).locator('.column-count').textContent(), String(count));
+      assert.equal(await control(frame, project, 'Check Plan').count(), 0);
+    };
+    const close = dialog => dialog.getByRole('button', { name: 'Close details' }).click();
+    const requireHeld = async (project, id) => {
+      // Allow a normal scheduler poll with dispatch and the provider ready.
+      await new Promise(resolve => setTimeout(resolve, 4200));
+      const board = await runner.call('board', { projectId: project.id });
+      assert.ok(board.settings.dispatchEnabled && board.providers.claude.ready && board.available > 0);
+      assert.equal(board.projects[project.id].paused, true);
+      assert.equal(board.tasks[`${project.id}:${id}`].status, 'todo');
+      assert.equal(board.tasks[`${project.id}:${id}`].runId, undefined);
+      const inventory = JSON.parse(await fs.readFile(process.env.AGENT_DASHBOARD_TEST_CLAUDE_STATE, 'utf8'));
+      assert.equal(inventory.filter(session => session.name?.startsWith(`${id} `)).length, 0);
+    };
+
+    await runner.call('settings', { settings: { maxConcurrent: 7, dispatchEnabled: true } });
+    const sitePlan = path.join(first, 'PLAN.md');
+    const { frame: projectBoard } = await openProject(site, projectPage);
+    assert.equal(await card(global, site).count(), 0, 'the starter plan does not need review');
+    await fs.writeFile(sitePlan, draft);
+    await verifyCard(global, site, 1);
+    await verifyCard(projectBoard, site, 1);
+    await control(global, site, `Collapse ${site.name}`).click();
+    await lane(global, site.name).locator('.collapsed-counts').getByText('Review 1', { exact: true }).waitFor();
+    await control(global, site, `Expand ${site.name}`).click();
+
+    const command = vscode.commands.executeCommand('agentDashboard.checkPlan');
+    await page.locator('.quick-input-widget').getByText(site.name, { exact: true }).click();
+    await command;
+    const globalPreview = global.getByRole('dialog', { name: 'Plan Preview' });
+    await globalPreview.getByText('TEST-01 Sample task', { exact: true }).waitFor();
+    const projectPreview = await checkPlan(projectBoard, site.name);
+    const stale = await projectPreview.getByRole('button', { name: 'Publish and Start Working', exact: true }).elementHandle();
+    const problem = draft.replace('Draft text.', '- Depends on: TEST-99\n\nDraft text.');
+    await fs.writeFile(sitePlan, problem);
+    await stale.evaluate(button => button.click());
+    await stale.dispose();
+    await projectBoard.locator('#notice').filter({ hasText: 'the saved plan changed since preview' }).waitFor();
+    for (const preview of [globalPreview, projectPreview]) {
+      await preview.getByText(/Prerequisite TEST-99 is missing/).waitFor();
+      for (const name of ['Publish Plan', 'Publish and Start Working']) {
+        assert.ok(await preview.getByRole('button', { name, exact: true }).isDisabled());
+      }
+      await preview.getByRole('button', { name: 'Repair with Planning Chat' }).waitFor();
+    }
+    const reviewed = draft.replace('Sample task', 'Reviewed task');
+    await fs.writeFile(sitePlan, reviewed);
+    for (const preview of [globalPreview, projectPreview]) await preview.getByText('TEST-01 Reviewed task', { exact: true }).waitFor();
+    await capture(projectPage, 'new-plan-preview.png');
+    await projectPreview.getByRole('button', { name: 'Publish Plan', exact: true }).click();
+    for (const [frame, preview] of [[global, globalPreview], [projectBoard, projectPreview]]) {
+      await preview.getByText('This saved revision is published.', { exact: true }).waitFor();
+      await close(preview);
+      await card(frame, site).waitFor({ state: 'detached' });
+    }
+    await capture(projectPage, 'published-plan-held.png');
+    await requireHeld(site, 'TEST-01');
+    await control(projectBoard, site, 'Run').click();
+    await column(global, site).getByRole('button', { name: 'Reviewed task', exact: true }).waitFor();
+
+    const tool = await verifyAdoptionImport(runner, browser, second);
+    const { frame: toolBoard } = await openProject(tool);
+    await verifyCard(global, tool, 1);
+    await verifyCard(toolBoard, tool, 1);
+    await publishPlan(global, tool.name);
+    await card(toolBoard, tool).waitFor({ state: 'detached' });
+    await requireHeld(tool, 'TOOL-25');
+    await control(global, tool, 'Run').click();
+    await column(toolBoard, tool).getByRole('button', { name: 'Export a CSV report', exact: true }).waitFor();
+
+    await control(global, site, 'Pause').click();
+    await control(global, site, 'Run').waitFor();
+    const next = draft.slice(draft.indexOf('### TEST-01')).replace('TEST-01 Sample task', 'TEST-02 Start directly');
+    await fs.writeFile(sitePlan, reviewed + '\n' + next);
+    await verifyCard(global, site, 2);
+    await verifyCard(projectBoard, site, 2);
+    const immediate = await checkPlan(global, site.name);
+    await immediate.getByRole('button', { name: 'Publish and Start Working', exact: true }).click();
+    await immediate.getByText('This saved revision is published.', { exact: true }).waitFor();
+    await close(immediate);
+    await column(global, site).getByRole('button', { name: 'Start directly', exact: true }).waitFor();
+    await card(projectBoard, site).waitFor({ state: 'detached' });
+    console.log('New and adopted plan review, held starts, Run and immediate publication passed in the installed VSIX');
+  } finally {
+    await browser.close();
+  }
+}
+
 async function verifyWorkbench(runner, first, second, currentVersion) {
   const firstPlan = path.join(first, 'PLAN.md');
   const invalidDraft = draft.replace('Draft text.', '- Depends on: TEST-99\n\nDraft text.');
@@ -645,8 +751,10 @@ async function verifyWorkbench(runner, first, second, currentVersion) {
     assert.equal(await preview.getByText('TOOL-01 Sample task', { exact: true }).count(), 0);
     assert.equal((await runner.call('board')).projects[site.id].revision || '', '');
     assert.ok(!(await runner.call('board')).tasks[`${site.id}:TEST-01`]);
+    const stalePublish = await preview.getByRole('button', { name: 'Publish Plan', exact: true }).elementHandle();
     await fs.writeFile(firstPlan, draft.replace('Draft text.', 'Saved after opening the preview.'));
-    await preview.getByRole('button', { name: 'Publish Plan' }).click();
+    await stalePublish.evaluate(button => button.click());
+    await stalePublish.dispose();
     await frame.locator('#notice').filter({ hasText: 'the saved plan changed since preview' }).waitFor();
     assert.ok(!(await runner.call('board')).tasks[`${site.id}:TEST-01`]);
     await preview.getByRole('button', { name: 'Close details' }).click();
@@ -1049,7 +1157,7 @@ async function verifyNewProjectPlanning(runner, browser, page, frame, folder) {
   await projectPage.getByRole('tab', { name: /^Planning Instructions\.md\b/ }).waitFor();
   const guide = planning.instructions;
   assert.ok(guide.includes(path.join(site.path, 'PLAN.md')));
-  for (const text of ['## Tasks', 'Depends on: TASK-01', '#### Acceptance criteria', 'Check Plan', 'Publish Plan']) {
+  for (const text of ['## Tasks', 'Depends on: TASK-01', '#### Acceptance criteria', 'Review Plan', 'Publish Plan', 'Publish and Start Working']) {
     assert.ok(guide.includes(text), `the planning guide includes ${text}`);
   }
   await page.bringToFront();
@@ -1071,9 +1179,11 @@ async function verifyAdoptionImport(runner, browser, folder) {
   let preview = await adoptFolder(browser, folder, 'Tool planning chat');
   const project = await runner.call('resolveProject', { path: folder });
   assert.equal(project.planningSession, '6d7a1ef8-f05a-481a-aa30-7f81180bf57a');
+  const retry = await preview.getByRole('button', { name: 'Import with Planning Chat' }).elementHandle();
   preview = await draftInSelectedChat(browser, project, preview, 'Import with Planning Chat');
   const { frame } = await findBoard(browser);
-  await preview.getByRole('button', { name: 'Import with Planning Chat' }).click();
+  await retry.evaluate(button => button.click());
+  await retry.dispose();
   await frame.locator('#notice').filter({ hasText: 'The saved plan changed. Review the refreshed preview.' }).waitFor();
   await assert.rejects(fs.access(planningReceiptFile('resumed')), { code: 'ENOENT' });
   await preview.getByText('TOOL-25 Export a CSV report', { exact: true }).waitFor();
@@ -1082,7 +1192,7 @@ async function verifyAdoptionImport(runner, browser, folder) {
   assert.match(imported, /The CSV includes the agreed account and balance columns\./);
   await preview.getByRole('button', { name: 'Close details' }).click();
 
-  preview = await adoptFolder(browser, folder, 'Use the pinned planning chat');
+  preview = await adoptFolder(browser, folder, 'Use the pinned planning chat', true);
   await preview.getByText('TOOL-25 Export a CSV report', { exact: true }).waitFor();
   assert.equal(await preview.getByRole('button', { name: 'Import with Planning Chat' }).count(), 0);
   assert.equal(await fs.readFile(filename, 'utf8'), imported);
@@ -1093,7 +1203,6 @@ async function verifyAdoptionImport(runner, browser, folder) {
   preview = await adoptFolder(browser, folder, 'Use the pinned planning chat');
   assert.equal(await fs.readFile(filename, 'utf8'), empty);
   preview = await draftInSelectedChat(browser, project, preview, 'Import with Planning Chat');
-  await preview.getByRole('button', { name: 'Refresh Preview' }).click();
   await preview.getByText('TOOL-25 Export a CSV report', { exact: true }).waitFor();
   assert.ok((await fs.readFile(filename, 'utf8')).startsWith(empty), 'import keeps the existing prose in place');
   assert.equal(await fs.readFile(path.join(docs, 'ROADMAP.md'), 'utf8'), roadmap);
@@ -1126,7 +1235,7 @@ async function verifyAdoptionLink(browser, adoptionUrl, chat) {
   await picker.waitFor({ state: 'hidden' });
 }
 
-async function adoptFolder(browser, folder, chat) {
+async function adoptFolder(browser, folder, chat, review = false) {
   await vscode.commands.executeCommand('agentDashboard.openGlobalBoard');
   const { page, frame } = await findBoard(browser);
   await frame.getByRole('button', { name: 'Adopt Existing Project', exact: true }).click();
@@ -1138,6 +1247,7 @@ async function adoptFolder(browser, folder, chat) {
   assert.equal(await picker.getByText('Existing planning chat', { exact: true }).count(), 0);
   await picker.getByText(chat, { exact: true }).click();
   await picker.getByText('Show on Board', { exact: true }).click();
+  if (review) return checkPlan(frame, path.basename(folder));
   const preview = frame.getByRole('dialog', { name: 'Plan Preview' });
   await preview.getByText(path.basename(folder), { exact: true }).waitFor();
   return preview;
@@ -1377,7 +1487,8 @@ async function verifyCodexChatIntake(runner, page, frame, project) {
 }
 
 async function checkPlan(frame, project) {
-  await lane(frame, project).getByRole('button', { name: 'Check Plan', exact: true }).click();
+  // Upgrade scenarios may start with a VSIX whose preview still opens from the lane header.
+  await lane(frame, project).getByRole('button', { name: /^(Review Plan|Check Plan)$/ }).click();
   const dialog = frame.getByRole('dialog', { name: 'Plan Preview' });
   await dialog.waitFor();
   return dialog;
@@ -1424,5 +1535,5 @@ async function until(condition, message = 'the real VS Code webview did not load
 
 module.exports = {
   verifyBoardRouting, verifyChatIntakeWorkbench, verifyPackageSmoke, verifyWorkerInputWorkbench,
-  verifyProjectRunWorkbench, verifyWorkbench, verifyPlanningReopen, verifyReviewPolicy, verifyReviewWorktree, until, importedFixtureId
+  verifyProjectRunWorkbench, verifyPlanReviewWorkbench, verifyWorkbench, verifyPlanningReopen, verifyReviewPolicy, verifyReviewWorktree, until, importedFixtureId
 };
