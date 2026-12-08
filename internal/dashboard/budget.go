@@ -3,11 +3,33 @@ package dashboard
 import (
 	"context"
 	"log/slog"
+	"math"
 	"sync"
 	"time"
 )
 
 const tokenLimitReached = "Runner token limit reached"
+
+func (state *State) addBudgetTokens(delta int64) {
+	state.BudgetTokensUsed += min(delta, math.MaxInt64-state.BudgetTokensUsed)
+}
+
+func addCoordinationUsage(state *State, turn *coordinationTurn, total int64) bool {
+	if total <= turn.Watermark {
+		return false
+	}
+	state.addBudgetTokens(total - turn.Watermark)
+	turn.Watermark = total
+	return true
+}
+
+func bindCoordinationTurn(state *State, turn *coordinationTurn, nativeID string) {
+	if turn.NativeID == "" && nativeID != "" {
+		turn.NativeID = nativeID
+		addCoordinationUsage(state, turn, turn.EarlyUsage[nativeID])
+		turn.EarlyUsage = nil
+	}
+}
 
 func (state State) tokenBudgetHold(agent string) string {
 	limit := state.Settings.TokenLimit
@@ -25,6 +47,13 @@ func (state State) tokenBudgetHold(agent string) string {
 
 func (e *Engine) resetTokenBudget(ctx context.Context) error {
 	err := e.store.Change(ctx, func(state *State) error {
+		if state.tokenBudgetHold(CodexAgent) != "" {
+			for _, project := range state.Projects {
+				if turn := project.coordinationTurn(); turn != nil {
+					forgetCoordinationEvents(project.Coordination, turn)
+				}
+			}
+		}
 		state.BudgetTokensUsed = 0
 		return nil
 	})
@@ -52,8 +81,21 @@ func (e *Engine) stopAtTokenLimit(ctx context.Context, state State) {
 				defer interrupts.Done()
 				stop, cancel := context.WithTimeout(ctx, 4*time.Second)
 				defer cancel()
-				if err := codex.interruptForBudget(stop, run.SessionID); err != nil && ctx.Err() == nil {
+				if err := codex.interruptForBudget(stop, run.SessionID, ""); err != nil && ctx.Err() == nil {
 					slog.Warn("interrupt Codex at token limit", "task", run.TaskKey, "error", err)
+				}
+			}()
+		}
+	}
+	for _, project := range state.Projects {
+		if turn := project.coordinationTurn(); turn != nil && turn.NativeID != "" {
+			interrupts.Add(1)
+			go func() {
+				defer interrupts.Done()
+				stop, cancel := context.WithTimeout(ctx, 4*time.Second)
+				defer cancel()
+				if err := codex.interruptForBudget(stop, turn.SessionID, turn.NativeID); err != nil && ctx.Err() == nil {
+					slog.Warn("interrupt Planning Chat at token limit", "project", project.ID, "error", err)
 				}
 			}()
 		}
@@ -61,7 +103,7 @@ func (e *Engine) stopAtTokenLimit(ctx context.Context, state State) {
 	interrupts.Wait()
 }
 
-func (c *Codex) interruptForBudget(ctx context.Context, threadID string) error {
+func (c *Codex) interruptForBudget(ctx context.Context, threadID, turnID string) error {
 	client, err := c.connected(ctx)
 	if err != nil {
 		return err
@@ -74,7 +116,7 @@ func (c *Codex) interruptForBudget(ctx context.Context, threadID string) error {
 		return nil
 	}
 	for _, turn := range result.Thread.Turns {
-		if turn.ID == "" || turn.Status != "inProgress" {
+		if turn.ID == "" || turn.Status != "inProgress" || (turnID != "" && turn.ID != turnID) {
 			continue
 		}
 		state, err := c.store.Read(ctx)

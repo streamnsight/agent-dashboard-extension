@@ -63,6 +63,7 @@ func Serve(ctx context.Context, options ServerOptions) error {
 		CodexSocket: filepath.Join(socketDir, "codex.sock"), CodexDaemonSocket: codexDaemonSocket(),
 		Codex: runnerplatform.Executable(CodexAgent, options.Codex), Claude: runnerplatform.Executable(ClaudeAgent, options.Claude)}
 	engine := NewEngine(store, ProviderConfig{DataDir: dataDir, SocketDir: socketDir, Codex: runtime.Codex, Claude: runtime.Claude})
+	engine.executable = options.Executable
 	api := &localAPI{engine: engine, runtime: runtime, executable: options.Executable, stop: cancel}
 	server := &http.Server{Handler: api, ReadHeaderTimeout: 3 * time.Second, IdleTimeout: 12 * time.Second, MaxHeaderBytes: 8192}
 	loopDone := make(chan struct{})
@@ -107,6 +108,7 @@ type apiRequest struct {
 	Agent                 string   `json:"agent"`
 	Title                 string   `json:"title"`
 	SessionID             string   `json:"sessionId"`
+	AssignmentID          string   `json:"assignmentId"`
 	Replace               bool     `json:"replace"`
 	Revision              string   `json:"revision"`
 	Branch                string   `json:"branch"`
@@ -182,6 +184,8 @@ func (api *localAPI) invoke(ctx context.Context, in apiRequest) (any, error) {
 			e.Signal()
 		}
 		return task, err
+	case "claimAssignment":
+		return e.claimAssignment(ctx, in.Path, in.SessionID, in.AssignmentID, in.TaskID)
 	case "chatIntake":
 		if in.Capture == nil {
 			return e.chatStatus(ctx, in.Path, in.SessionID)

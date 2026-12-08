@@ -26,7 +26,7 @@ func main() {
 
 func run(args []string) error {
 	if len(args) == 0 {
-		return errors.New("usage: agent-dashboard-runner serve|hook|chat-intake [--data-dir <directory>]")
+		return errors.New("usage: agent-dashboard-runner serve|hook|chat-intake|project-agent [--data-dir <directory>]")
 	}
 	if args[0] == "--version" {
 		fmt.Println(dashboard.Version)
@@ -39,7 +39,7 @@ func run(args []string) error {
 	if err := flags.Parse(args[1:]); err != nil {
 		return err
 	}
-	if args[0] == "chat-intake" && *dataDir == "" {
+	if (args[0] == "chat-intake" || args[0] == "project-agent") && *dataDir == "" {
 		*dataDir = os.Getenv("AGENT_DASHBOARD_DATA_DIR")
 	}
 	if *dataDir == "" || !filepath.IsAbs(*dataDir) {
@@ -64,6 +64,8 @@ func run(args []string) error {
 		return dashboard.CodexSidebar(*dataDir, *codex, flags.Args())
 	case "chat-intake":
 		return dashboard.RunChatIntake(*dataDir, flags.Args(), os.Stdin, os.Stdout)
+	case "project-agent":
+		return dashboard.RunProjectAgent(*dataDir, flags.Args(), os.Stdout)
 	default:
 		return fmt.Errorf("unknown runner command %q", args[0])
 	}

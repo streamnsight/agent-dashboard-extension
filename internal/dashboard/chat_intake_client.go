@@ -36,9 +36,25 @@ func RunChatIntake(dataDir string, args []string, input io.Reader, output io.Wri
 			return errors.New("pass exactly one task JSON object on stdin")
 		}
 	}
+	return callLocalRunner(dataDir, request, output)
+}
+
+func RunProjectAgent(dataDir string, args []string, output io.Writer) error {
+	if len(args) != 3 || args[0] != "claim" {
+		return errors.New("usage: agent-dashboard-runner project-agent --data-dir directory claim assignment-id task-id")
+	}
+	cwd, err := os.Getwd()
+	if err != nil {
+		return err
+	}
+	return callLocalRunner(dataDir, apiRequest{Action: "claimAssignment", Path: cwd,
+		SessionID: os.Getenv("CODEX_THREAD_ID"), AssignmentID: args[1], TaskID: args[2]}, output)
+}
+
+func callLocalRunner(dataDir string, request apiRequest, output io.Writer) error {
 	directory, err := canonicalDirectory(dataDir)
 	if err != nil {
-		return errors.New("start the Agent Dashboard runner and retry chat intake")
+		return errors.New("start the Agent Dashboard runner and retry the request")
 	}
 	transport := &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 		return runnerplatform.DialRunner(ctx, directory)
@@ -57,7 +73,7 @@ func RunChatIntake(dataDir string, args []string, input io.Reader, output io.Wri
 	if response.StatusCode != http.StatusOK {
 		var failure struct{ Error string }
 		if err := json.NewDecoder(response.Body).Decode(&failure); err != nil {
-			return fmt.Errorf("chat intake returned %s", response.Status)
+			return fmt.Errorf("Agent Dashboard returned %s", response.Status)
 		}
 		return errors.New(failure.Error)
 	}

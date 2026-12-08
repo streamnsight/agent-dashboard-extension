@@ -56,6 +56,12 @@ func (e *Engine) Planning(ctx context.Context, projectID, agent, id, instruction
 			if reason := planningConflicts(*state, projectID)[key]; reason != "" {
 				return errors.New(reason)
 			}
+			if project.PlanningSession != session.ID || project.PlanningAgent != session.Agent {
+				if project.coordinationTurn() != nil {
+					return errors.New("finish the current assignment turn before replacing the pinned Planning Chat")
+				}
+				project.Coordination = nil
+			}
 			if id != "" {
 				if current == nil {
 					return errors.New("the selected local session is unavailable")
@@ -74,6 +80,9 @@ func (e *Engine) Planning(ctx context.Context, projectID, agent, id, instruction
 			state.Sessions[key] = &session
 			return nil
 		})
+		if err == nil {
+			e.Signal()
+		}
 		return session, err
 	}
 	if id != "" {
