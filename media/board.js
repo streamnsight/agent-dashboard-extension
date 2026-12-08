@@ -9,7 +9,10 @@ const dispatchSetting = 'Enable automatic dispatch';
 const projectId = document.body.dataset.projectId;
 const saved = vscode.getState() || {};
 const collapsed = new Set(saved.collapsed || []);
+const laneHeights = new Map(Object.entries(saved.laneHeights || {}));
+const laneScroll = new Map();
 const runsByTask = new Map();
+let laneDrag;
 let state = null;
 let overlay = '';
 let detailKey;
@@ -17,6 +20,7 @@ let detailDrawerId;
 let lastDetails;
 
 const send = (type, data = {}) => vscode.postMessage({ type, ...data });
+const saveBoardState = () => vscode.setState({ projectId, collapsed: [...collapsed], laneHeights: Object.fromEntries(laneHeights) });
 
 function node(tag, className, value) {
   const result = document.createElement(tag);
@@ -133,7 +137,14 @@ function renderBoard() {
   const usage = drawer.querySelector('#recorded-budget-tokens');
   if (usage && used !== undefined) usage.textContent = `${used.toLocaleString()} tokens used since the last reset.`;
 
-  const scroll = new Map(Array.from(root.querySelectorAll('.columns')).map(grid => [grid.dataset.lane, grid.scrollLeft]));
+  const pageScroll = document.scrollingElement.scrollTop;
+  const focusedHandle = document.activeElement?.dataset.laneResize;
+  for (const grid of root.querySelectorAll('.columns')) {
+    laneScroll.set(grid.dataset.lane, {
+      left: grid.scrollLeft,
+      columns: Array.from(grid.querySelectorAll('.card-list'), list => list.scrollTop)
+    });
+  }
   root.replaceChildren(header, capacity);
   const providerProblems = Object.entries(state.providers || {}).filter(([, result]) => !result.ready && result.reason);
   if (providerProblems.length) {
@@ -160,7 +171,15 @@ function renderBoard() {
     }
   }
   root.append(lanes);
-  for (const grid of root.querySelectorAll('.columns')) grid.scrollLeft = scroll.get(grid.dataset.lane) || 0;
+  fitLanes();
+  for (const grid of root.querySelectorAll('.columns')) {
+    const scroll = laneScroll.get(grid.dataset.lane);
+    if (!scroll) continue;
+    grid.scrollLeft = scroll.left;
+    grid.querySelectorAll('.card-list').forEach((list, index) => { list.scrollTop = scroll.columns[index]; });
+  }
+  document.scrollingElement.scrollTop = pageScroll;
+  if (focusedHandle !== undefined) findResizeHandle(focusedHandle)?.focus({ preventScroll: true });
 }
 
 function lane(project, tasks, collapsible) {
@@ -171,7 +190,7 @@ function lane(project, tasks, collapsible) {
   if (collapsible) {
     const toggle = button(closed ? '›' : '⌄', () => {
       if (closed) collapsed.delete(project.id); else collapsed.add(project.id);
-      vscode.setState({ projectId, collapsed: [...collapsed] });
+      saveBoardState();
       renderBoard();
       root.querySelector(`[data-lane-toggle="${project.id}"]`)?.focus();
     }, 'disclosure');
@@ -226,20 +245,91 @@ function lane(project, tasks, collapsible) {
   }
   element.append(heading);
   if (closed) return element;
+  element.classList.add('expanded');
   const grid = node('div', 'columns');
+  grid.id = `columns-${project.id}`;
   grid.dataset.lane = project.id;
   for (const [id, title] of columns) {
     const column = node('section', `column ${id}`);
     const list = tasks.filter(task => task.status === id).sort((a, b) => a.spec.id.localeCompare(b.spec.id));
     const header = node('div', 'column-header');
     header.append(node('span', 'indicator'), node('h3', '', title), node('span', 'column-count', list.length));
-    column.append(header);
-    for (const task of list) column.append(card(task, project));
+    const cards = node('div', 'card-list');
+    for (const task of list) cards.append(card(task, project));
+    column.append(header, cards);
     grid.append(column);
   }
-  element.append(grid);
+  element.append(grid, resizeHandle(project, grid.id));
   return element;
 }
+
+function findResizeHandle(id) {
+  return root.querySelector(`[data-lane-resize="${CSS.escape(id)}"]`);
+}
+
+function fitLanes() {
+  for (const handle of root.querySelectorAll('.lane-resize')) sizeLane(handle);
+}
+
+function sizeLane(handle, requested) {
+  const lane = handle.parentElement;
+  const id = handle.dataset.laneResize;
+  const max = window.innerHeight;
+  // Leave room for the project header, the grip, and a usable card-list viewport.
+  const min = Math.min(max, lane.firstElementChild.offsetHeight + handle.offsetHeight + 74);
+  if (requested !== undefined) {
+    const height = lane.offsetHeight;
+    const next = Math.min(max, Math.max(Math.min(min, height), Math.round(requested)));
+    if (next !== height) laneHeights.set(id, next);
+  }
+  const preferred = laneHeights.get(id);
+  if (preferred !== undefined) lane.style.setProperty('--lane-height', `${Math.max(min, preferred)}px`);
+  const height = lane.offsetHeight;
+  handle.setAttribute('aria-valuemin', Math.min(min, height));
+  handle.setAttribute('aria-valuemax', max);
+  handle.setAttribute('aria-valuenow', height);
+}
+
+function resizeHandle(project, gridId) {
+  const handle = node('div', 'lane-resize');
+  handle.dataset.laneResize = project.id;
+  handle.tabIndex = 0;
+  handle.title = 'Drag or use the Up and Down arrow keys to resize';
+  handle.setAttribute('role', 'separator');
+  handle.setAttribute('aria-orientation', 'horizontal');
+  handle.setAttribute('aria-label', `Resize ${project.name} lane`);
+  handle.setAttribute('aria-controls', gridId);
+  handle.addEventListener('keydown', event => {
+    const height = handle.parentElement.offsetHeight;
+    const step = 24;
+    const sizes = { ArrowUp: height - step, ArrowDown: height + step, Home: 0, End: window.innerHeight };
+    if (!Object.hasOwn(sizes, event.key)) return;
+    event.preventDefault();
+    sizeLane(handle, sizes[event.key]);
+    saveBoardState();
+  });
+  handle.addEventListener('pointerdown', event => {
+    if (event.button !== 0 || laneDrag) return;
+    event.preventDefault();
+    handle.focus({ preventScroll: true });
+    laneDrag = { id: project.id, pointerId: event.pointerId, y: event.clientY, height: handle.parentElement.offsetHeight };
+    // The board can replace its lanes while the pointer is down.
+    root.setPointerCapture(event.pointerId);
+  });
+  return handle;
+}
+
+root.addEventListener('pointermove', event => {
+  if (event.pointerId !== laneDrag?.pointerId) return;
+  const handle = findResizeHandle(laneDrag.id);
+  if (handle) sizeLane(handle, laneDrag.height + event.clientY - laneDrag.y);
+});
+root.addEventListener('lostpointercapture', event => {
+  if (event.pointerId !== laneDrag?.pointerId) return;
+  laneDrag = undefined;
+  saveBoardState();
+});
+window.addEventListener('resize', fitLanes);
 
 function card(task, project) {
   const result = node('article', 'card');
@@ -760,6 +850,6 @@ window.addEventListener('message', event => {
   }
 });
 window.addEventListener('keydown', event => { if (event.key === 'Escape' && !drawer.hidden) closeDrawer(); });
-vscode.setState({ projectId, collapsed: [...collapsed] });
+saveBoardState();
 root.append(node('p', 'loading', 'Connecting to the local runner…'));
 send('ready');
