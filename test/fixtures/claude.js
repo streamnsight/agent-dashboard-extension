@@ -50,10 +50,35 @@ if (args[0] === '--version') {
   const instructions = append < 0 ? undefined : args[append + 1];
   fs.writeFileSync(stateFile + '.planning-started', JSON.stringify({ sessionId, cwd, instructions }));
 } else if (args[0] === '--resume') {
-  if (!inventory().some(session => session.sessionId === args[1])) throw new Error('The planning chat ID is missing.');
+  const session = inventory().find(entry => entry.sessionId === args[1]);
+  if (!session) throw new Error('The planning chat ID is missing.');
   fs.writeFileSync(stateFile + '.planning-resumed', JSON.stringify({ sessionId: args[1], cwd: fs.realpathSync(process.cwd()) }));
+  if (args.includes('--print')) draftPlan(session, fs.readFileSync(0, 'utf8'));
 } else {
   throw new Error('Unexpected command in the Claude test fixture.');
+}
+
+function draftPlan(session, request) {
+  const destination = /^Use (".+") as the project plan\.$/m.exec(request);
+  if (!destination || !request.includes('relevant local planning documents') || !request.includes('Edit only PLAN.md')) {
+    throw new Error('The adoption request needs project sources and a draft scope.');
+  }
+  const plan = JSON.parse(destination[1]);
+  const current = fs.readFileSync(plan, 'utf8');
+  if (session.repair && request.includes('Prerequisite TEST-99 is missing from this plan.')) {
+    const [, incorrect] = /^(TEST-\d+) was a typo/.exec(session.repair);
+    fs.writeFileSync(plan, current.replace(`- Depends on: ${incorrect}\n\n`, ''));
+    return;
+  }
+  if (session.acceptance && request.includes('Draft the empty task list')) {
+    const roadmap = fs.readFileSync(path.join(path.dirname(plan), 'docs', 'ROADMAP.md'), 'utf8');
+    const [heading, description, pending] = roadmap.trim().split('\n');
+    if (current.includes(heading)) return;
+    const base = current.startsWith('# Project plan\n\nDescribe the product') ? '# Tool plan\n\n## Tasks\n' : current;
+    fs.writeFileSync(plan, `${base}\n${heading}\n\n${description}\n\nSource: docs/ROADMAP.md and the selected planning chat.\n\n#### Acceptance criteria\n\n- ${session.acceptance}\n\n${pending}\n\n- Hold: ${session.hold}\n`);
+    return;
+  }
+  throw new Error('The selected chat has no fixture evidence for this request.');
 }
 
 function inventory() {

@@ -46,7 +46,7 @@ func (e *Engine) stopAtTokenLimit(ctx context.Context, state State) {
 			continue
 		}
 		switch run.Phase {
-		case phaseStarting, phaseActive, phaseWaiting:
+		case phaseStarting, phaseRepairStarting, phaseActive, phaseWaiting:
 			interrupts.Add(1)
 			go func() {
 				defer interrupts.Done()

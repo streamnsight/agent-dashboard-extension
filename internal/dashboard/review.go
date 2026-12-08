@@ -49,15 +49,18 @@ func (e *Engine) Planning(ctx context.Context, projectID, agent, id, instruction
 				return errors.New("project is unavailable")
 			}
 			key := sessionKey(session.Agent, session.ID)
+			current := state.Sessions[key]
+			if current != nil && current.Managed {
+				return errors.New("the selected chat belongs to a runner-managed task")
+			}
 			if reason := planningConflicts(*state, projectID)[key]; reason != "" {
 				return errors.New(reason)
 			}
 			if id != "" {
-				current := state.Sessions[key]
 				if current == nil {
 					return errors.New("the selected local session is unavailable")
 				}
-				if current.Managed || !filepath.IsAbs(current.CWD) || !matchesProject(ctx, *state, current.CWD, projectID) {
+				if !filepath.IsAbs(current.CWD) || !matchesProject(ctx, *state, current.CWD, projectID) {
 					return errors.New("choose a chat in this project or one of its Git worktrees")
 				}
 				session = *current
@@ -96,6 +99,11 @@ func (e *Engine) Planning(ctx context.Context, projectID, agent, id, instruction
 func matchesProject(ctx context.Context, state State, directory, id string) bool {
 	owner := resolveProject(ctx, state, directory)
 	return owner != nil && owner.ID == id
+}
+
+func sameDirectory(path, other string) bool {
+	canonical, err := canonicalDirectory(other)
+	return err == nil && path == canonical
 }
 
 func (e *Engine) watchCodex(ctx context.Context, key string) error {
@@ -205,6 +213,9 @@ func (e *Engine) Reply(ctx context.Context, key string, reply Reply) error {
 func (e *Engine) replyForRun(ctx context.Context, state State, task *Task, run *Run, reply Reply) error {
 	if run.Phase == phaseDone {
 		return errors.New("this task was accepted")
+	}
+	if reply.RequestID == "" && task.ReviewKind == "repair" {
+		return errors.New("continue the Git repair in the original session")
 	}
 	if reason := state.tokenBudgetHold(run.Agent); !run.Imported && reason != "" {
 		return errors.New(reason)
@@ -342,17 +353,30 @@ func (e *Engine) Worktree(ctx context.Context, key string) (Run, error) {
 	return result, nil
 }
 
-func (e *Engine) SessionsForPlanning(ctx context.Context, projectID string) ([]Session, error) {
+func (e *Engine) SessionsForPlanning(ctx context.Context, projectID, directory string) ([]Session, error) {
 	state, err := e.store.Read(ctx)
 	if err != nil {
 		return nil, err
 	}
-	if state.Projects[projectID] == nil {
+	if project := state.Projects[projectID]; project != nil {
+		directory = project.Path
+	} else if projectID != "" {
 		return nil, errors.New("project is unavailable")
+	}
+	root, err := canonicalDirectory(directory)
+	if err != nil {
+		return nil, err
+	}
+	if projectID == "" {
+		projectID = revisionOf([]byte(root))[:20]
+		// Adoption uses the eventual project's identity without enrolling the folder.
+		if state.Projects[projectID] == nil {
+			state.Projects[projectID] = &Project{ID: projectID, Path: root}
+		}
 	}
 	before := state.Sessions
 	sessions := maps.Clone(before)
-	// Include saved native chats that have never appeared on the board.
+	// Include saved chats and valid daemon sessions returned alongside an App Server error.
 	for _, provider := range e.providers {
 		observed, _ := provider.Inventory(ctx, nil)
 		for _, session := range observed {

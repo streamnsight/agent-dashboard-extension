@@ -302,7 +302,20 @@ func restoreAcceptedImport(state *State, task *Task, run *Run) bool {
 }
 
 func updateRunFromSession(state *State, task *Task, run *Run, session Session) {
-	if run.Phase == phaseDone {
+	if run.Phase == phaseDone || run.Phase == phaseRepairStarting {
+		return
+	}
+	repair := run.currentRepair()
+	if repair != nil && (session.Status == SessionDone || session.Status == SessionIdle || session.Status == SessionFailed) {
+		if repair.State == repairSent || (repair.State == repairManual &&
+			(run.Phase == phaseActive || run.Phase == phaseWaiting || session.Updated > repair.SessionUpdated)) {
+			repair.State = repairFinished
+			run.Updated = max(nowMillis(), run.Updated+1)
+		}
+	}
+	if repair != nil && (repair.State == repairQueued || repair.State == repairSending || repair.State == repairManual) &&
+		session.Status != SessionActive && session.Status != SessionWaiting {
+		run.Phase, task.Status, task.ReviewKind, task.Reason = phaseReview, Review, "repair", repair.Failure.Message
 		return
 	}
 	phase, status, kind, reason := run.Phase, task.Status, task.ReviewKind, task.Reason
@@ -332,7 +345,7 @@ func updateRunFromSession(state *State, task *Task, run *Run, session Session) {
 			if run.Phase != phaseSetup && run.Phase != phaseUncertain {
 				state.Providers[run.Agent] = ProviderHealth{Reason: reason, HoldUntil: nowMillis() + 45000}
 			}
-			if session.Agent == CodexAgent && !run.Imported {
+			if session.Agent == CodexAgent && !run.Imported && repair == nil {
 				phase, status, kind = phaseSetup, TODO, ""
 				break
 			}
@@ -344,7 +357,7 @@ func updateRunFromSession(state *State, task *Task, run *Run, session Session) {
 		}
 	}
 	if run.Phase != phase || task.Status != status || task.ReviewKind != kind || task.Reason != reason {
-		run.Updated, run.Phase = nowMillis(), phase
+		run.Updated, run.Phase = max(nowMillis(), run.Updated+1), phase
 		task.Status, task.ReviewKind, task.Reason = status, kind, reason
 	}
 }

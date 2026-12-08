@@ -108,7 +108,8 @@ function renderBoard() {
   heading.append(node('p', 'subtle', focused ? focused.path : `${projects.length} ${projects.length === 1 ? 'project' : 'projects'} · ${tasks.length} ${tasks.length === 1 ? 'task' : 'tasks'}`));
   const actions = node('div', 'actions');
   actions.append(focused ? button('Open Global Board', () => send('global')) : button('New Project Plan', () => send('newProject'), 'primary'));
-  if (!focused) actions.append(button('Global Plan', () => send('globalPlan')));
+  if (!focused) actions.append(button('Adopt Existing Project', () => send('adoptProject')),
+    button('Global Plan', () => send('globalPlan')));
   actions.append(button('Settings', renderSettings));
   header.append(heading, actions);
 
@@ -152,7 +153,8 @@ function renderBoard() {
     if (external.length) lanes.append(lane({ id: '', name: 'Unassigned' }, external, true));
     if (projects.length === 0 && external.length === 0) {
       const empty = node('section', 'empty');
-      empty.append(node('h2', '', 'Create your first project plan'), node('p', '', 'Choose a folder to open a planning chat and create its PLAN.md.'));
+      empty.append(node('h2', '', 'No projects yet'),
+        node('p', '', 'Start a new plan or adopt an existing project and its planning chat.'));
       lanes.append(empty);
     }
   }
@@ -333,30 +335,50 @@ function renderSettings() {
 
 function renderPreview(project, plan, title) {
   const body = showDrawer('Plan Preview', 'preview', title || state?.projects[project]?.name);
-  if (plan.issues.length) {
+  const repair = plan.issues.length > 0;
+  const importTasks = !repair && plan.tasks.length === 0;
+  if (repair) {
     const issues = node('ul', 'issues');
     for (const issue of plan.issues) issues.append(node('li', '', `Line ${issue.line}${issue.task ? ` · ${issue.task}` : ''} · ${issue.reason}`));
     body.append(node('h3', '', 'Resolve these issues before publishing'), issues);
-  } else if (plan.changes.length) {
+  }
+  if (plan.changes.length) {
     const changes = node('ul', 'plan-changes');
     for (const change of plan.changes) {
       const row = node('li');
-      row.append(node('strong', '', change.kind), node('span', '', `${change.id} ${change.title}`));
+      const item = node('div', '', `${change.id} ${change.title}`);
+      if (change.reason) item.append(node('div', 'subtle', change.reason));
+      row.append(node('strong', '', change.kind), item);
       if (change.ready) row.append(node('span', 'ready', 'Eligible'));
       changes.append(row);
     }
     body.append(changes);
-  } else {
+  } else if (!repair) {
     body.append(node('p', 'subtle', plan.revision === plan.publishedRevision ? 'This saved revision is published.' : 'This draft has no card changes.'));
   }
+  const changed = new Set(plan.changes.map(change => change.id));
+  const held = plan.tasks.filter(task => task.hold && !changed.has(task.id));
+  if (held.length) {
+    const list = node('ul', 'criteria');
+    for (const task of held) list.append(node('li', '', `${task.id} ${task.title} · ${task.hold}`));
+    body.append(node('h3', '', 'Held tasks'), list);
+  }
   const actions = node('div', 'actions');
+  if (repair || importTasks) {
+    body.append(node('p', 'subtle', repair
+      ? 'Use the validation issues, chat history, and local planning documents to prepare a repair.'
+      : 'Import tasks from the planning chat and local planning documents.'));
+    actions.append(button(repair ? 'Repair with Planning Chat' : 'Import with Planning Chat',
+      () => send('draftAdoption', { projectId: project, revision: plan.revision }), 'primary'));
+  }
   const publish = button('Publish Plan', () => {
     publish.disabled = true;
+    publish.dataset.publish = 'pending';
     send('publish', { projectId: project, revision: plan.revision });
-  }, 'primary');
-  publish.disabled = !!plan.issues.length || (!plan.changes.length && plan.revision === plan.publishedRevision);
-  publish.dataset.publish = 'true';
-  actions.append(publish, button('Open PLAN.md', () => send('plan', { projectId: project })));
+  }, repair || importTasks ? '' : 'primary');
+  publish.disabled = repair || (!plan.changes.length && plan.revision === plan.publishedRevision);
+  actions.append(publish, button('Open PLAN.md', () => send('plan', { projectId: project })),
+    button('Refresh Preview', () => send('preview', { projectId: project })));
   body.append(actions);
 }
 
@@ -406,13 +428,31 @@ function appendAcceptedResult(body, result, run) {
   }
 }
 
+function appendRepair(body, task, run, repair) {
+  const section = node('details', 'result-history approval-repair');
+  section.open = repair.state !== 'finished' && task.status !== 'done';
+  section.append(node('summary', '', 'Git approval repair'));
+  const failure = repair.failure;
+  section.append(node('p', 'preserve', [failure.operation, failure.message, failure.output].filter(Boolean).join('\n')),
+    node('p', 'preserve', `Task branch ${run.branch} at ${failure.sourceCommit}\nIntegration target ${failure.targetBranch} at ${failure.targetCommit}`));
+  if (failure.conflicts?.length) {
+    const paths = node('ul', 'criteria');
+    for (const path of failure.conflicts) paths.append(node('li', 'preserve', path));
+    section.append(node('strong', '', 'Conflicting paths'), paths);
+  }
+  if (repair.reviewDraft?.trim()) section.append(node('strong', '', 'Previous review draft'), node('p', 'preserve', repair.reviewDraft));
+  body.append(section);
+}
+
 function renderDetails(task, run, details) {
   if (!task) return;
   const attempts = runsByTask.get(task.key) || [];
   const previous = Object.values(state?.runs || {})
     .filter(attempt => attempt.taskKey === task.key && attempt.acceptedAt && attempt.id !== run?.id)
     .sort((a, b) => b.acceptedAt - a.acceptedAt || a.id.localeCompare(b.id));
-  const raw = JSON.stringify([task, run, details, attempts, previous]);
+  const repair = run?.approvalRepairs?.at(-1);
+  const repairStatus = repair && state?.blocked?.[task.key];
+  const raw = JSON.stringify([task, run, details, attempts, previous, repairStatus]);
   if (overlay === 'details' && raw === lastDetails) return;
   const draft = new Map(Array.from(drawer.querySelectorAll('[data-draft]'))
     .filter(input => !input.hasAttribute('data-handoff') || input.value !== input.defaultValue)
@@ -420,10 +460,12 @@ function renderDetails(task, run, details) {
   const focused = document.activeElement;
   const selection = focused instanceof HTMLTextAreaElement ? [focused.selectionStart, focused.selectionEnd] : null;
   const scroll = drawer.querySelector('.drawer-body')?.scrollTop || 0;
-  const historyOpen = drawer.querySelector('.result-history')?.open || false;
+  const historyOpen = drawer.querySelector('.result-history:not(.approval-repair)')?.open || false;
   lastDetails = raw;
   const body = showDrawer(task.spec.title, 'details', `${task.spec.id} · ${statusName(task.status)}`);
-  if (task.reason) body.append(node('p', 'review-reason', task.reason));
+  const reason = repairStatus || (task.status === 'todo' && task.spec.hold) || task.reason;
+  if (reason) body.append(node('p', 'review-reason', reason));
+  if (repair) appendRepair(body, task, run, repair);
   if (run?.revision && task.revision !== run.revision) body.append(node('p', 'subtle', 'This run uses the task definition from the earlier published revision.'));
   if (task.status === 'done') appendAcceptedResult(body, task, run);
   if (previous.length) {
@@ -458,6 +500,12 @@ function renderDetails(task, run, details) {
     button(run.imported ? 'View Checkout Changes' : 'View Changes', () => send('changes', { taskKey: task.key })),
     button(run.imported ? 'Open Checkout' : 'Open Worktree', () => send('worktree', { taskKey: task.key })));
   if (task.reviewKind === 'trust' || (task.status === 'todo' && run?.phase === 'setup')) actions.append(button('Retry Task', () => send('retry', { taskKey: task.key })));
+  if (task.reviewKind === 'repair' && repair?.state === 'queued' && task.published) {
+    actions.append(button('Retry Repair', () => send('retry', { taskKey: task.key })));
+  }
+  if (task.reviewKind === 'repair' && repair?.state === 'manual') {
+    actions.append(button('Open Original Session with Repair', () => send('prepareRepair', { taskKey: task.key, repairId: repair.id })));
+  }
   if (task.status === 'todo' && task.published && !run) actions.append(button('Record Completed Work', () => send('recordCompleted', { taskKey: task.key })));
   if (task.source === 'imported') {
     actions.append(button('Rename Card', () => send('rename', { taskKey: task.key })));
@@ -470,7 +518,8 @@ function renderDetails(task, run, details) {
   if (details?.requests?.length) {
     body.append(node('h3', '', 'Pending requests'));
     for (const request of details.requests) body.append(requestBlock(task, request));
-  } else if (details?.session?.owned && details.session.agent === 'codex' && task.status === 'review' && details.session.status !== 'active') {
+  } else if (details?.session?.owned && details.session.agent === 'codex' && task.status === 'review' &&
+      task.reviewKind !== 'repair' && details.session.status !== 'active') {
     const form = node('form', 'reply');
     const input = node('textarea');
     input.placeholder = 'Reply in this Codex session'; input.required = true; input.dataset.draft = `${task.key}/reply`;
@@ -640,7 +689,7 @@ window.addEventListener('message', event => {
     case 'error':
       showNotice(msg.message, true);
       if (overlay === 'preview') {
-        const publish = drawer.querySelector('[data-publish]');
+        const publish = drawer.querySelector('[data-publish="pending"]');
         if (publish) publish.disabled = false;
       }
       break;

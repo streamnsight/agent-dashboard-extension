@@ -59,7 +59,7 @@ func TestPlanningChoicesFollowProjectAndWorktreeOwnership(t *testing.T) {
 		{second, []string{"moved", "tools"}},
 		{nested, []string{"nested", "nested-worktree"}},
 	} {
-		matches, err := engine.SessionsForPlanning(ctx, check.project.ID)
+		matches, err := engine.SessionsForPlanning(ctx, check.project.ID, "")
 		must(t, err)
 		var ids []string
 		for _, session := range matches {
@@ -107,7 +107,7 @@ func TestPlanningChoicesLeaveAmbiguousWorktreeUnassigned(t *testing.T) {
 	codex.add(Session{ID: "registered", Agent: CodexAgent, CWD: registered})
 	codex.add(Session{ID: "unassigned", Agent: CodexAgent, CWD: unassigned})
 	for _, project := range []Project{first, second} {
-		choices, err := engine.SessionsForPlanning(ctx, project.ID)
+		choices, err := engine.SessionsForPlanning(ctx, project.ID, "")
 		must(t, err)
 		if project.ID == first.ID && len(choices) != 0 || project.ID == second.ID && (len(choices) != 1 || choices[0].ID != "registered") {
 			t.Fatalf("unexpected candidates for %s: %+v", project.Name, choices)

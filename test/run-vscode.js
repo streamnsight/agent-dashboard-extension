@@ -106,10 +106,12 @@ async function main() {
       kind: 'background', state: 'working', startedAt: Date.now()
     }, {
       sessionId: '36a3e04c-795e-4b7f-908b-0a8c7a864e42', name: 'Existing planning chat', cwd: subfolder,
-      kind: 'interactive', status: 'idle', startedAt: Date.now()
+      kind: 'interactive', status: 'idle', startedAt: Date.now(), repair: 'TEST-99 was a typo. TEST-01 has no prerequisite.'
     }, {
-      sessionId: 'bc44dc77-0f35-44d3-88de-cbd7651590d5', name: 'Other project chat', cwd: second,
-      kind: 'interactive', status: 'idle', startedAt: Date.now()
+      sessionId: '6d7a1ef8-f05a-481a-aa30-7f81180bf57a', name: 'Tool planning chat', cwd: second,
+      kind: 'interactive', status: 'idle', startedAt: Date.now(),
+      acceptance: 'The CSV includes the agreed account and balance columns.',
+      hold: 'Confirm the delivery time zone with operations.'
     }]));
     for (const directory of [first, second]) {
       await fs.mkdir(directory, { recursive: true });

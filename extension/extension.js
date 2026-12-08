@@ -21,6 +21,7 @@ function activate(context) {
     startRunner: () => controller.start(),
     stopRunner: () => controller.stop(),
     newProject: () => controller.newProject(),
+    adoptProject: () => controller.adoptProject(),
     checkPlan: () => controller.checkPlan(),
     publishPlan: () => controller.checkPlan(),
     globalPlan: () => controller.openFile(path.join(controller.runner.dataDir, 'GLOBAL_PLAN.md')),
@@ -220,12 +221,8 @@ class Dashboard {
       { label: 'Use an existing folder', existing: true }, { label: 'Create a project folder', existing: false }
     ], { title: 'New Project Plan' });
     if (!location) return;
-    const [parent] = (await vscode.window.showOpenDialog({
-      canSelectFolders: true, canSelectFiles: false, canSelectMany: false,
-      openLabel: location.existing ? 'Select Project Folder' : 'Select Parent Folder'
-    })) || [];
-    if (!parent || parent.scheme !== 'file') return;
-    let directory = parent.fsPath;
+    let directory = await this.chooseFolder(location.existing ? 'Select Project Folder' : 'Select Parent Folder');
+    if (!directory) return;
     if (!location.existing) {
       const name = await vscode.window.showInputBox({ title: 'Project folder name', validateInput: value => {
         if (!value.trim() || ['.', '..'].includes(value.trim()) || /[/\u0000]/.test(value)) return 'Enter one folder name.';
@@ -237,6 +234,35 @@ class Dashboard {
     if (!agent) return;
     if (!location.existing) await fs.mkdir(directory);
     const project = await this.runner.call('register', { path: directory, agent: agent.id });
+    return this.showEnrolledProject({ project, agent: agent.id }, runtime);
+  }
+
+  async adoptProject() {
+    const runtime = await this.requireRunner();
+    if (!runtime) return;
+    const folder = await this.chooseFolder('Select Project Folder');
+    if (!folder) return;
+    const directory = await fs.realpath(folder);
+    const registered = await this.runner.call('resolveProject', { path: directory });
+    const selection = await this.choosePlanning(registered?.path === directory ? registered : { path: directory }, {
+      confirm: true, title: `Confirm a planning chat for ${path.basename(directory)}`
+    });
+    if (!selection) return;
+    const project = await this.runner.call('register', { path: directory, agent: selection.agent });
+    const instructions = await this.planningInstructions(project.path);
+    await this.runner.call('planning', { ...selection, projectId: project.id, instructions });
+    return this.showEnrolledProject({ project, adopting: true }, runtime);
+  }
+
+  async chooseFolder(openLabel) {
+    const [folder] = (await vscode.window.showOpenDialog({
+      canSelectFolders: true, canSelectFiles: false, canSelectMany: false, openLabel
+    })) || [];
+    return folder?.scheme === 'file' ? folder.fsPath : undefined;
+  }
+
+  async showEnrolledProject(pending, runtime) {
+    const { project } = pending;
     const connection = await this.open('');
     await this.refresh(connection);
     if (this.isMaster() && !vscode.workspace.workspaceFolders?.some(folder => folder.uri.fsPath === project.path)) {
@@ -245,12 +271,12 @@ class Dashboard {
       ], { title: 'Project folder in the master workspace' });
       if (explorer?.add) {
         const start = vscode.workspace.workspaceFolders?.length || 0;
-        await this.context.workspaceState.update('pendingProjectPlan', { project, agent: agent.id });
+        await this.context.workspaceState.update('pendingProjectPlan', pending);
         if (vscode.workspace.updateWorkspaceFolders(start, 0, { uri: vscode.Uri.file(project.path), name: project.name })) return project;
         await this.context.workspaceState.update('pendingProjectPlan', undefined);
       }
     }
-    await this.openNewProjectPlan(project, agent.id, runtime);
+    await this.openEnrolledPlan(pending, runtime);
     return project;
   }
 
@@ -262,16 +288,18 @@ class Dashboard {
       const runtime = await this.runner.health();
       if (runtime) {
         await this.context.workspaceState.update('pendingProjectPlan', undefined);
-        await this.openNewProjectPlan(pending.project, pending.agent, runtime);
+        await this.openEnrolledPlan(pending, runtime);
       }
     } finally {
       this.resumingProject = false;
     }
   }
 
-  async openNewProjectPlan(project, agent, runtime) {
-    const selection = await this.choosePlanning(project, false, agent);
-    if (selection) await this.openPlanning(project, runtime, selection, true);
+  async openEnrolledPlan({ project, agent, adopting }, runtime) {
+    if (adopting) return this.preview(await this.open(''), project.id);
+    project = await this.resolvePlanningProject(project.path, project.id);
+    const selection = await this.choosePlanning(project, { agent });
+    if (selection) await this.openPlanning(project, runtime, selection, { showPlan: true });
   }
 
   async openFile(filename, options) {
@@ -291,7 +319,7 @@ class Dashboard {
     const state = await this.runner.call('board');
     if (state.projects[scope]) return state.projects[scope];
     const items = Object.values(state.projects).map(project => ({ label: project.name, description: project.path, project }));
-    if (!items.length) throw new Error('Register a project with New Project Plan.');
+    if (!items.length) throw new Error('Register a project with New Project Plan or Adopt Existing Project.');
     return (await vscode.window.showQuickPick(items, { title: 'Select a project' }))?.project;
   }
 
@@ -307,6 +335,7 @@ class Dashboard {
     connection.preview = projectId;
     connection.detail = null;
     await this.post(connection, { type: 'preview', projectId, plan, projectName: connection.state?.projects[projectId]?.name });
+    return plan;
   }
 
   async planSaved(document) {
@@ -322,26 +351,29 @@ class Dashboard {
     const runtime = await this.runner.health();
     if (!runtime) throw new Error('Start the runner to open the planning chat.');
     project = await this.resolvePlanningProject(project.path, project.id);
-    const selection = await this.choosePlanning(project, choose);
+    const selection = await this.choosePlanning(project, { confirm: choose });
     if (selection) await this.openPlanning(project, runtime, selection);
   }
 
-  async choosePlanning(project, choose, agent) {
-    if (!choose && project.planningSession) return {};
-    const sessions = await this.runner.call('planningChoices', { projectId: project.id }) || [];
-    if (!choose && !sessions.length) return { agent };
-    const items = sessions.map(session => ({
-      label: session.title || session.id,
-      description: agents.find(item => item.id === session.agent).label +
-        (session.id === project.planningSession && session.agent === project.planningAgent ? ' · Pinned' : ''),
-      detail: `${session.cwd} · ${session.id}`, session
+  async choosePlanning(project, { confirm, title = `Pin a planning chat for ${project.name}`, agent } = {}) {
+    if (!confirm && project.planningSession) return {};
+    const sessions = await this.runner.call('planningChoices', { projectId: project.id, path: project.path }) || [];
+    if (!confirm && !sessions.length) return { agent };
+    const isPinned = session => session.agent === project.planningAgent && session.id === project.planningSession;
+    const items = sessions.filter(session => !isPinned(session)).map(session => ({
+      label: session.title || session.id, description: agents.find(item => item.id === session.agent).label,
+      detail: `${session.cwd} · ${session.id}`,
+      selection: { agent: session.agent, sessionId: session.id }
     }));
-    items.push({ label: 'Start a new planning chat' });
-    const item = await vscode.window.showQuickPick(items, {
-      title: `Pin a planning chat for ${project.name}`, matchOnDetail: true
-    });
-    if (!item) return;
-    if (item.session) return { agent: item.session.agent, sessionId: item.session.id };
+    if (project.planningSession) {
+      const pinned = sessions.find(isPinned);
+      items.unshift({ label: 'Use the pinned planning chat', description: pinned?.title,
+        detail: `${pinned?.cwd || project.path} · ${project.planningSession}`,
+        selection: { agent: project.planningAgent } });
+    }
+    items.push({ label: 'Start a new planning chat', newChat: true });
+    const item = await vscode.window.showQuickPick(items, { title, matchOnDetail: true });
+    if (!item?.newChat) return item?.selection;
     agent ||= (await vscode.window.showQuickPick(agents, { title: 'Planning agent' }))?.id;
     if (agent) return { agent, replace: Boolean(project.planningSession) };
   }
@@ -352,8 +384,8 @@ class Dashboard {
     if (root.scheme === 'file') return fs.realpath(root.fsPath).catch(() => undefined);
   }
 
-  async openPlanning(project, runtime, selection, showPlan = false) {
-    const request = { projectId: project.id, selection, showPlan };
+  async openPlanning(project, runtime, selection, { showPlan, draftRequest } = {}) {
+    const request = { projectId: project.id, selection, showPlan, draftRequest };
     if (await this.projectWindowRoot() === project.path) {
       return this.showPlanning(project, runtime, request);
     }
@@ -392,12 +424,23 @@ class Dashboard {
     return project;
   }
 
-  async showPlanning(project, runtime, { selection, showPlan }) {
+  async showPlanning(project, runtime, { selection, showPlan, draftRequest }) {
+    if (draftRequest) this.requireSavedPlan(project);
     const instructions = await this.planningInstructions(project.path);
     const session = await this.runner.call('planning', { ...selection, projectId: project.id, instructions });
     if (showPlan) await this.openFile(path.join(project.path, 'PLAN.md'), { preview: false });
     if (showPlan || session.id !== project.planningSession || selection.sessionId) await this.showPlanningInstructions(project);
-    if (await this.sessions.open(session, runtime, { planning: true, projectPath: project.path, planningInstructions: instructions })) return;
+    if (draftRequest) await vscode.env.clipboard.writeText(`${draftRequest}\n\n${instructions}`);
+    const opened = await this.sessions.open(session, runtime, {
+      planning: true, projectPath: project.path, planningInstructions: instructions
+    }).catch(error => {
+      if (!draftRequest) throw error;
+      return false;
+    });
+    if (opened) {
+      if (draftRequest) void vscode.window.showInformationMessage('Paste the copied request into the planning chat. Run Check Plan after the draft is saved.');
+      return;
+    }
 
     const agent = agents.find(item => item.id === session.agent).label;
     const chat = session.title ? `${session.title} (${session.id})` : session.id;
@@ -405,9 +448,45 @@ class Dashboard {
     const live = ['active', 'waiting'].includes(session.status) || (session.fromHook && session.status === 'unknown');
     const client = session.launcher?.endsWith('-vscode') ? 'its original VS Code window' :
       session.launcher === 'codex-desktop' ? 'the Codex desktop app' : `its original ${agent} terminal`;
-    void vscode.window.showInformationMessage(live
+    const route = live
       ? `Continue ${chat} in ${client}.${location}`
-      : `Open ${chat} in the ${agent} session picker.${location}`);
+      : `Open ${chat} in the ${agent} session picker.${location}`;
+    void vscode.window.showInformationMessage(draftRequest
+      ? `${route} Paste the copied request, then run Check Plan after the draft is saved.` : route);
+  }
+
+  async draftAdoption(connection, project, revision) {
+    const plan = await this.preview(connection, project.id);
+    if (plan.revision !== revision) {
+      await this.post(connection, { type: 'notice', message: 'The saved plan changed. Review the refreshed preview.' });
+      return;
+    }
+    if (!plan.issues.length && plan.tasks.length) return;
+    const runtime = await this.runner.health();
+    if (!runtime) throw new Error('Start the runner to open the planning chat.');
+    this.requireSavedPlan(project);
+    project = await this.resolvePlanningProject(project.path, project.id);
+    const selection = project.planningSession ? {} : await this.choosePlanning(project, {
+      confirm: true, title: 'Pin a planning chat for the draft'
+    });
+    if (!selection) return;
+    const issues = plan.issues.map(issue => `- Line ${issue.line}${issue.task ? ` (${issue.task})` : ''}. ${issue.reason}`).join('\n');
+    const request = [
+      'Adopt this existing project in Agent Dashboard. Read the latest PLAN.md, the decisions and outstanding work in this chat, and relevant local planning documents such as roadmaps, backlogs, design notes, and README.md.',
+      issues ? `Repair the saved plan using these diagnostics. Recheck them against the current file.\n${issues}` :
+        'Draft the empty task list from concrete outstanding work found in those sources. Replace the dashboard starter text if the file has no project prose.',
+      'Edit only PLAN.md. Keep existing project prose, decisions, and task IDs. Reuse IDs from the sources for the same work, combine overlapping proposals, and cite the document or chat decision behind each new item. Keep the rest of the project intact.',
+      'If an item needs a decision or its status or scope is unclear, keep it visible with a specific Hold reason. Keep completed work in the project history and use only supported criteria and prerequisites. If you find no work to import, explain the gap in this chat and keep a valid empty Tasks section.',
+      'On a retry, leave an already valid, populated task list intact. Save the draft and tell me to use Check Plan to review it. This request covers drafting only. Leave publication and dispatch to me.'
+    ].join('\n\n');
+    await this.openPlanning(project, runtime, selection, { draftRequest: request });
+  }
+
+  requireSavedPlan(project) {
+    const filename = path.join(project.path, 'PLAN.md');
+    if (vscode.workspace.textDocuments.some(doc => doc.uri.fsPath === filename && doc.isDirty)) {
+      throw new Error('Save PLAN.md, then check the plan again.');
+    }
   }
 
   async planningInstructions(directory) {
@@ -545,8 +624,9 @@ class Dashboard {
     await vscode.commands.executeCommand('vscode.diff', before, after, `${file.path} · ${task.spec.id}`, { viewColumn: vscode.ViewColumn.One });
   }
 
-  async accept(task, { runId, runUpdated, handoff, resultId, verificationOnly }) {
-    await this.runner.call('accept', { taskKey: task.key, runId, runUpdated, handoff, resultId, verificationOnly, approve: true });
+  async accept(connection, task, { runId, runUpdated, handoff, resultId, verificationOnly }) {
+    const result = await this.runner.call('accept', { taskKey: task.key, runId, runUpdated, handoff, resultId, verificationOnly, approve: true });
+    if (result?.repairId) await this.post(connection, { type: 'notice', message: result.reason });
   }
 
   async showReviewedPatch(task, resultId) {
@@ -562,11 +642,15 @@ class Dashboard {
       await this.post(connection, { type: 'notice', message: 'Sent the preparation request to the original session.' });
       return;
     }
+    await this.openSessionWithPrompt(connection, task, result, 'preparation request');
+  }
+
+  async openSessionWithPrompt(connection, task, result, label) {
     await vscode.env.clipboard.writeText(result.prompt);
     const opened = await this.openNativeSession(connection, task, result.session, await this.runner.health()).catch(() => false);
     const location = result.session.cwd ? ` in ${result.session.cwd}` : '';
-    const message = opened ? 'Paste the copied preparation request in the original session.' :
-      `Paste the copied preparation request in session ${result.session.id}${location}.`;
+    const message = opened ? `Paste the copied ${label} in the original session.` :
+      `Paste the copied ${label} in session ${result.session.id}${location}.`;
     await this.post(connection, { type: 'notice', message: `${result.reason.replace(/[.!?]$/, '')}. ${message}` });
   }
 
@@ -592,11 +676,16 @@ class Dashboard {
     const task = connection.state?.tasks[msg.taskKey];
     const project = connection.state?.projects[msg.projectId];
     switch (msg.type) {
-      case 'ready': connection.lastState = undefined; await this.refresh(connection); return;
+      case 'ready':
+        connection.lastState = undefined;
+        await this.refresh(connection);
+        if (connection.preview) await this.preview(connection, connection.preview);
+        return;
       case 'start': await this.start(); break;
       case 'globalPlan': await this.openFile(path.join(this.runner.dataDir, 'GLOBAL_PLAN.md')); break;
       case 'global': await this.open(''); break;
       case 'newProject': await this.newProject(); break;
+      case 'adoptProject': await this.adoptProject(); break;
       case 'close': connection.preview = null; connection.detail = null; break;
       case 'plan': if (project) await this.openFile(path.join(project.path, 'PLAN.md')); break;
       case 'projectWindow': if (project) await this.openFolder(project.path); break;
@@ -605,6 +694,7 @@ class Dashboard {
       case 'projectSettings': if (project) await this.projectSettings(project); break;
       case 'projectCodexApprovals': if (project) await this.projectCodexApprovals(project); break;
       case 'preview': if (project) await this.preview(connection, project.id); break;
+      case 'draftAdoption': if (project && connection.preview === project.id) await this.draftAdoption(connection, project, msg.revision); break;
       case 'publish':
         if (project && connection.preview === project.id) {
           await this.runner.call('publish', { projectId: project.id, revision: msg.revision });
@@ -617,9 +707,13 @@ class Dashboard {
       case 'worktree': if (task && connection.state.runs[task.runId]?.worktree) await this.openFolder(connection.state.runs[task.runId].worktree); break;
       case 'changes': if (task) await this.showChanges(connection, task); break;
       case 'reply': if (task) await this.runner.call('reply', { taskKey: task.key, reply: msg.reply }); break;
-      case 'accept': if (task) await this.accept(task, msg); break;
+      case 'accept': if (task) await this.accept(connection, task, msg); break;
       case 'reviewedPatch': if (task) await this.showReviewedPatch(task, msg.resultId); break;
       case 'prepareResult': if (task) await this.prepareResult(connection, task, msg.runId); break;
+      case 'prepareRepair':
+        if (task) await this.openSessionWithPrompt(connection, task,
+          await this.runner.call('prepareRepair', { taskKey: task.key, repairId: msg.repairId }), 'repair request');
+        break;
       case 'recordCompleted': if (task) await this.recordCompleted(task); break;
       case 'retry': if (task) await this.runner.call('retry', { taskKey: task.key }); break;
       case 'link': if (task) await this.link(task); break;

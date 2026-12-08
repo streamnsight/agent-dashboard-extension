@@ -455,7 +455,7 @@ func (c *Codex) Start(ctx context.Context, launch Launch, bind func(Session) err
 	if launch.Prompt == "" {
 		return nil
 	}
-	if err := c.startTurn(ctx, client, session, launch.Prompt, approvals); err != nil {
+	if err := c.startTurn(ctx, client, session, Reply{Text: launch.Prompt}, approvals); err != nil {
 		if quotaMessage(err.Error()) {
 			return &HoldError{Kind: "quota", Reason: "Codex subscription usage limit reached"}
 		}
@@ -465,14 +465,19 @@ func (c *Codex) Start(ctx context.Context, launch Launch, bind func(Session) err
 	return bind(session)
 }
 
-func (c *Codex) startTurn(ctx context.Context, client *rpcSocket, session Session, text string, approvals codexApprovals) error {
+func (c *Codex) startTurn(ctx context.Context, client *rpcSocket, session Session, reply Reply, approvals codexApprovals) error {
 	if err := c.checkTurn(ctx, session.CWD); err != nil {
 		return err
 	}
 	params := map[string]any{"threadId": session.ID, "cwd": session.CWD, "input": []map[string]any{
-		{"type": "text", "text": text, "textElements": []any{}},
+		{"type": "text", "text": reply.Text, "textElements": []any{}},
 	}}
 	approvals.apply(params)
+	if reply.beforeTurn != nil {
+		if err := reply.beforeTurn(); err != nil {
+			return err
+		}
+	}
 	return client.call(ctx, "turn/start", params, nil)
 }
 
@@ -626,5 +631,10 @@ func (c *Codex) Reply(ctx context.Context, session Session, reply Reply) error {
 		return err
 	}
 	c.recordSubscription(client, session.ID)
-	return c.startTurn(ctx, client, session, reply.Text, approvals)
+	err = c.startTurn(ctx, client, session, reply, approvals)
+	var rejected *rpcError
+	if reply.beforeTurn != nil && errors.As(err, &rejected) && quotaMessage(err.Error()) {
+		return &HoldError{Kind: "quota", Reason: "Codex subscription usage limit reached"}
+	}
+	return err
 }

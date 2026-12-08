@@ -17,6 +17,7 @@ func TestPlanValidation(t *testing.T) {
 		{"cycle", taskMarkdown("APP-01", "APP-02", "codex") + taskMarkdown("APP-02", "APP-01", "claude"), "cycle"},
 		{"agent", taskMarkdown("APP-01", "none", "other"), "agent override"},
 		{"description", "### APP-01 Empty\n#### Acceptance criteria\n- Test it.\n", "description"},
+		{"empty hold", taskMarkdown("APP-01", "none", "codex") + "\n### APP-02 Open decision\n\n- Hold: \n", "hold reason"},
 	} {
 		t.Run(item.name, func(t *testing.T) {
 			var reasons []string
