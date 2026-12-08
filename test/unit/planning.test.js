@@ -12,8 +12,9 @@ const { compileFunction } = require('node:vm');
 const filename = require.resolve('../../extension/extension');
 const loadDashboard = compileFunction(fs.readFileSync(filename, 'utf8') + '\nreturn Dashboard;', ['require', 'module'], { filename });
 
-function planningWindow({ sidebar = true, action, chat, available = true } = {}) {
+function planningWindow({ sidebar = true, action, chat, available = true, workspaceFile } = {}) {
   const project = { id: 'project', name: 'Project', path: fs.realpathSync(__dirname), planningAgent: 'codex', planningSession: 'pinned' };
+  const dataDirectory = path.join(project.path, 'dashboard-data');
   const session = id => ({ id, agent: 'codex', owned: true, cwd: project.path });
   const calls = [];
   const saved = new Map();
@@ -21,6 +22,7 @@ function planningWindow({ sidebar = true, action, chat, available = true } = {})
   const vscode = {
     extensions: { getExtension: () => sidebar },
     workspace: {
+      workspaceFile: workspaceFile && { scheme: 'file', fsPath: path.join(dataDirectory, workspaceFile) },
       workspaceFolders: [{ uri: { scheme: 'file', fsPath: project.path } }],
       createFileSystemWatcher: () => ({ onDidCreate: () => disposable, onDidChange: () => disposable })
     },
@@ -54,6 +56,7 @@ function planningWindow({ sidebar = true, action, chat, available = true } = {})
   dashboard.planningInstructions = async () => '';
   dashboard.showPlanningInstructions = async () => {};
   dashboard.runner = {
+    dataDir: dataDirectory,
     windowRequestPath: () => path.join(project.path, 'request.json'),
     takeWindowOpen: async () => null,
     health: async () => ({}),
@@ -116,16 +119,40 @@ test('board navigation and Planning Chat route to the same registered project an
   assert.equal(requests.size, 0);
 });
 
-test('a selected window reload reopens the exact pin when the sidebar bridge is ready', async () => {
-  const { dashboard, project, calls, saved } = planningWindow({ action: 'Reload Window' });
-  await dashboard.planning(project, false);
-  assert.deepEqual(calls.at(-1), ['command', 'workbench.action.reloadWindow']);
-  assert.equal(saved.get('planningReload').request.session.id, 'pinned');
-  dashboard.sessions.openManagedPlanningSidebar = async id => { calls.push(['reloaded sidebar', id]); return true; };
+test('a selected window reload reopens the exact pin when the sidebar bridge is ready', async t => {
+  for (const [name, workspaceFile] of [['bare folder', undefined], ['single-folder .code-workspace', 'Project.code-workspace']]) {
+    await t.test(name, async () => {
+      const { dashboard, project, calls, saved } = planningWindow({ action: 'Reload Window', workspaceFile });
+      await dashboard.planning(project, false);
+      assert.deepEqual(calls.at(-1), ['command', 'workbench.action.reloadWindow']);
+      assert.equal(saved.get('planningReload').request.session.id, 'pinned');
+      dashboard.sessions.openManagedPlanningSidebar = async id => { calls.push(['reloaded sidebar', id]); return true; };
+      await dashboard.watchWindowOpens();
+      assert.equal(saved.get('planningReload'), undefined);
+      assert.equal(dashboard.context.subscriptions.length > 0, !workspaceFile);
+      await dashboard.watchWindowOpens();
+      assert.deepEqual(calls.filter(([name]) => name === 'reloaded sidebar'), [['reloaded sidebar', 'pinned']]);
+      assert.equal(calls.some(([name]) => name === 'terminal' || name === 'planning'), false);
+    });
+  }
+});
+
+test('the master workspace skips project reloads even if it contains one project', async () => {
+  const { dashboard, project, calls, saved } = planningWindow({ workspaceFile: 'Dashboard.code-workspace' });
+  const pending = { path: project.path, request: { projectId: project.id, session: { agent: 'codex', id: 'pinned' } } };
+  saved.set('planningReload', pending);
   await dashboard.watchWindowOpens();
+  assert.equal(saved.get('planningReload'), pending);
+  assert.deepEqual(calls, []);
+  assert.equal(dashboard.context.subscriptions.length, 0);
+});
+
+test('a saved reload for another folder does not open in the current workspace', async () => {
+  const { dashboard, project, calls, saved } = planningWindow({ workspaceFile: 'Project.code-workspace' });
+  saved.set('planningReload', { path: path.dirname(project.path), request: { projectId: project.id, session: { agent: 'codex', id: 'pinned' } } });
   await dashboard.watchWindowOpens();
-  assert.deepEqual(calls.filter(([name]) => name === 'reloaded sidebar'), [['reloaded sidebar', 'pinned']]);
-  assert.equal(calls.some(([name]) => name === 'terminal' || name === 'planning'), false);
+  assert.equal(saved.get('planningReload'), undefined);
+  assert.deepEqual(calls, []);
 });
 
 test('the explicit terminal choice keeps the pinned runner-owned thread', async () => {

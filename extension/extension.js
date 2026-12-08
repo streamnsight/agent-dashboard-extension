@@ -460,15 +460,16 @@ class Dashboard {
   }
 
   async watchWindowOpens() {
-    if (vscode.workspace.workspaceFile) return;
     const root = await this.projectWindowRoot();
     if (!root) return;
-    for (const kind of windowOpenKinds) {
-      const request = this.runner.windowRequestPath(kind, root);
-      const watcher = vscode.workspace.createFileSystemWatcher(
-        new vscode.RelativePattern(path.dirname(request), path.basename(request)), false, false, true);
-      const resume = () => void this.guard(() => this.resumeWindowOpens());
-      this.context.subscriptions.push(watcher, watcher.onDidCreate(resume), watcher.onDidChange(resume));
+    if (!vscode.workspace.workspaceFile) {
+      for (const kind of windowOpenKinds) {
+        const request = this.runner.windowRequestPath(kind, root);
+        const watcher = vscode.workspace.createFileSystemWatcher(
+          new vscode.RelativePattern(path.dirname(request), path.basename(request)), false, false, true);
+        const resume = () => void this.guard(() => this.resumeWindowOpens());
+        this.context.subscriptions.push(watcher, watcher.onDidCreate(resume), watcher.onDidChange(resume));
+      }
     }
     const pending = this.context.workspaceState.get('planningReload');
     if (pending) {
