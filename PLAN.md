@@ -333,6 +333,17 @@ On December 6, 2026, the packaged dashboard `0.1.23`, Codex App Server `0.174.0-
 | When is a code task Done? | After you validate the outcome and its change is available on the integration branch. |
 | Which agents are required for the MVP? | Prove Codex first, then validate Claude Code against the same session and discovery checks before calling the two-agent MVP complete. |
 
+### ADE-24 project-agent rollout defaults
+
+The project owner approved these defaults in the ADE-24 review on December 7, 2026. The first rollout covers enrolled projects using local Codex with a subscription in VS Code. ADE-25 and ADE-26 require acceptance of ADE-24 before onboarding implementation starts.
+
+| Decision | Approved default |
+| --- | --- |
+| Adopt an existing project | Let the owner choose the repository and confirm a matching planning chat. Reuse a valid task list and preserve existing prose and IDs. For a missing, empty, or invalid plan, draft tasks or repairs from the chosen chat and repository documents. Use **Check Plan** to review the draft and **Publish Plan** to activate imported work. |
+| Capture and queue work | Capture actionable requests automatically in supported chats for enrolled projects. Show the card ID and reuse it for follow-ups. Hold unclear work for clarification and answer status questions in chat. A clear request to proceed can queue a ready card. Automatic dispatch starts disabled and the runner starts work once the owner enables it and the card is eligible. |
+| Assign and run work | The pinned project agent selects eligible cards, assigns workers, reviews results, and requests integration. The runner enforces prerequisites, single claims, subscription sign-in, shared capacity, and the configured budget. Workers use isolated sessions and worktrees and report changes, tests, blockers, and handoffs. The board shows progress and hold reasons. |
+| Integrate reviewed work | Allow the runner to merge automatically into the configured integration branch after the project agent verifies the card's acceptance criteria and required tests against the exact committed result. Honor repository rules and per-project manual approval. A changed commit, conflict, missing required approval, or unresolved decision keeps the card in **Review**. Release successors after integration. |
+
 ## Task usage, handoffs, and planning setup
 
 **Task usage.** Persist provider-reported native session usage for each attributable run. Start with Codex's thread usage events and display the task total on the card, with the breakdown and attempts in its details. Track cumulative counters across replay and reconnect. Roll up recorded task usage in each project's header on both boards. Show attributable cost in its reported unit, identify estimates, and indicate incomplete coverage. [Codex App Server usage events](https://learn.chatgpt.com/docs/app-server#turn-events) · [How Codex reports costs](https://help.openai.com/en/articles/20001478-reviewing-work-and-codex-usage-and-using-personal-analytics-in-chatgpt-desktop)
