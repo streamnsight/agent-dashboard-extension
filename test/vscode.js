@@ -6,7 +6,7 @@ const path = require('node:path');
 const vscode = require('vscode');
 const { Runner } = require('../extension/runner');
 const {
-  verifyLauncherSmoke, verifyChatIntakeWorkbench, verifyPackageSmoke, verifyWorkerInputWorkbench,
+  verifyBoardRouting, verifyChatIntakeWorkbench, verifyPackageSmoke, verifyWorkerInputWorkbench,
   verifyProjectRunWorkbench, verifyProjectAgentLimit, verifyWorkbench, verifyPlanningReopen,
   verifyReviewPolicy, verifyReviewWorktree, until, importedFixtureId
 } = require('./workbench');
@@ -24,12 +24,13 @@ async function run() {
   const dashboard = await extension.activate();
   const scope = process.env.AGENT_DASHBOARD_TEST_SCOPE;
   const first = process.env.AGENT_DASHBOARD_TEST_FIRST;
+  const second = process.env.AGENT_DASHBOARD_TEST_SECOND;
+  const runner = dashboard?.runner || new Runner(extension.extensionPath, () => ({}));
   if (scope === 'launcher') {
-    await verifyLauncherSmoke(path.join(first, 'PLAN.md'));
-    console.log('Agent Dashboard launcher passed');
+    await verifyBoardRouting(runner, first, second, process.env.AGENT_DASHBOARD_TEST_WORKTREE);
+    console.log('Agent Dashboard board routing passed');
     return;
   }
-  const runner = dashboard?.runner || new Runner(extension.extensionPath, () => ({}));
   if (scope === 'workerInput') {
     const runtime = await vscode.commands.executeCommand('agentDashboard.startRunner');
     await verifyWorkerInputWorkbench(runner, first, runtime.codexSocket);
@@ -63,7 +64,6 @@ async function run() {
     console.log(`Agent Dashboard ${scope} shared the runner`);
     return;
   }
-  const second = process.env.AGENT_DASHBOARD_TEST_SECOND;
   if (scope === 'projectAgentLimit') {
     await verifyProjectAgentLimit(runner, first, second);
     return;
