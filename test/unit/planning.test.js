@@ -1,3 +1,6 @@
+// Copyright (c) 2020-2022 Oracle and/or its affiliates. All rights reserved.
+// Licensed under the Universal Permissive License v 1.0 as shown at http://oss.oracle.com/licenses/upl.
+
 'use strict';
 
 const assert = require('node:assert/strict');
@@ -79,6 +82,38 @@ test('a separate Codex server offers reload and an explicit terminal choice', as
   assert.deepEqual(calls.slice(-2), [['sidebar', 'pinned'], ['warning', true, 'Reload Window', 'Open in Terminal']]);
   assert.equal(saved.size, 0);
   assert.equal(calls.some(([name]) => name === 'command' || name === 'terminal'), false);
+});
+
+test('board navigation and Planning Chat route to the same registered project and pin', async () => {
+  const { dashboard, project, calls } = planningWindow();
+  const requests = new Map();
+  dashboard.projectWindowRoot = async () => undefined;
+  dashboard.openFolder = async directory => calls.push(['folder', directory]);
+  dashboard.runner.queueWindowOpen = async (kind, directory, request) => {
+    assert.equal(directory, project.path);
+    requests.set(kind, request);
+  };
+  await dashboard.openProjectBoard(project);
+  await dashboard.planning(project, false);
+  assert.deepEqual(requests.get('board'), { projectId: project.id });
+  assert.equal(requests.get('planning').pinnedCodex, project.planningSession);
+
+  dashboard.projectWindowRoot = async () => project.path;
+  dashboard.runner.takeWindowOpen = async (kind, directory) => {
+    assert.equal(directory, project.path);
+    const request = requests.get(kind);
+    requests.delete(kind);
+    return request;
+  };
+  dashboard.open = async id => calls.push(['board', id]);
+  await dashboard.resumeWindowOpen('board', project.path);
+  assert.deepEqual(calls.slice(-3), [['board', project.id], ['codexPlanningSession', 'pinned'], ['sidebar', 'pinned']]);
+  // Navigation can reveal the board even when its optional sidebar is unavailable.
+  assert.equal(calls.some(([name]) => name === 'warning' || name === 'terminal'), false);
+  dashboard.sessions.openManagedPlanningSidebar = async id => { calls.push(['ready sidebar', id]); return true; };
+  await dashboard.resumeWindowOpen('planning', project.path);
+  assert.deepEqual(calls.slice(-2), [['codexPlanningSession', 'pinned'], ['ready sidebar', 'pinned']]);
+  assert.equal(requests.size, 0);
 });
 
 test('a selected window reload reopens the exact pin when the sidebar bridge is ready', async () => {

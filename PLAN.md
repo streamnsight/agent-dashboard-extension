@@ -231,13 +231,15 @@ Graph validation takes `O(tasks + dependency links)` time and space per publish.
 ### 7. Finish reviews and release successors
 
 - [x] **Queue.** Show how many published TODOs are eligible and keep their specific hold reasons visible. Verify an open slot with unfinished prerequisites reports zero ready tasks.
-- [x] **Approval.** Use the committed result in the task worktree when the reviewer clicks **Approve**. Verify fast-forward and parallel changes, preserve drafts, and keep conflicted or uncommitted work in Review.
+- [x] **Approval.** Use the committed result in the task worktree when the reviewer clicks **Approve**. Verify fast-forward and parallel changes and preserve drafts.
+- [x] **Git repair.** Return recoverable merge conflicts and incomplete commits to the original task agent with the Git error. Request fresh review after repair and release successors after integration.
 - [x] **Reconciliation.** Close clean, successful runs whose commits are already integrated. Keep results and handoffs tied to the original run and release successors from the accepted branch. Verify on disposable repositories and reconcile already completed work on the live board.
 
 The 0.1.23 VSIX exercised **Approve** in an isolated workbench. The runner merged the task's commit and persisted its handoff across a restart. Runner tests cover parallel branches, conflicts, a separate integration checkout, uncommitted changes, and an already merged prerequisite with an unanswered question. On the live board, every queued Codex task initially had unfinished prerequisites. Recording the merged results released the newer published revision of ADE-01.
 
 ### Implementation verification
 
+- ADE-33 passed Go tests with a real Git merge conflict and a simulated Codex worker. The original task and session returned to In Progress, the shared checkout kept its drafts, and the successor began after the corrected commit was approved and integrated. The Apple silicon 0.1.28 VSIX displayed the repair in an isolated VS Code profile. The live runner update kept the existing Codex connection, settings, and ADE-33 history.
 - ADE-01 rechecked the live Global Board with runner `0.1.22` and Codex App Server `0.174.0-alpha.17`. The runner's App Server reported ChatGPT Business sign-in. The ADE-01 card ran in its own Git worktree and showed assistant and command activity while usage increased against the shared 100,000,000-token limit. The earlier authorized Business pilot supplied the hosted launch, final Review, and Done evidence from one model turn.
 - The native App Server replayed ADE-01 review in an isolated VS Code profile with a loopback model and simulated Business account status. The Review drawer answered a structured clarification and approved a harmless command on the original turn. A text reply resumed the original thread ID for a second completed turn, and the card was accepted into Done. The official Codex sidebar `26.1201.41126` attached while the clarification was pending using the runner's App Server. The native terminal attached to that same thread over the original Unix socket. [Codex App Server](https://learn.chatgpt.com/docs/app-server#connect-the-cli-terminal-ui)
 - The loopback worker recorded 492 tokens. With the shared limit set to that total, a task in a second project stayed in TODO. The Global Board and Project Board reopened the same pinned native planning thread in separate VS Code windows. The App Server reported the registered project directory and zero model turns for the planning thread.
@@ -342,7 +344,7 @@ The project owner approved these defaults in the ADE-24 review on December 7, 20
 | Adopt an existing project | Let the owner choose the repository and confirm a matching planning chat. Reuse a valid task list and preserve existing prose and IDs. For a missing, empty, or invalid plan, draft tasks or repairs from the chosen chat and repository documents. Use **Check Plan** to review the draft and **Publish Plan** to activate imported work. |
 | Capture and queue work | Capture actionable requests automatically in supported chats for enrolled projects. Show the card ID and reuse it for follow-ups. Hold unclear work for clarification and answer status questions in chat. A clear request to proceed can queue a ready card. Automatic dispatch starts disabled and the runner starts work once the owner enables it and the card is eligible. |
 | Assign and run work | The pinned project agent selects eligible cards, assigns workers, reviews results, and requests integration. The runner enforces prerequisites, single claims, subscription sign-in, shared capacity, and the configured budget. Workers use isolated sessions and worktrees and report changes, tests, blockers, and handoffs. The board shows progress and hold reasons. |
-| Integrate reviewed work | Allow the runner to merge automatically into the configured integration branch after the project agent verifies the card's acceptance criteria and required tests against the exact committed result. Honor repository rules and per-project manual approval. A changed commit, conflict, missing required approval, or unresolved decision keeps the card in **Review**. Release successors after integration. |
+| Integrate reviewed work | Allow the runner to merge automatically into the configured integration branch after the project agent verifies the card's acceptance criteria and required tests against the exact committed result. Honor repository rules and per-project manual approval. Send recoverable Git errors to the task's agent and show the repair in **In Progress**. A revised result goes through review again. A missing required approval or unresolved decision stays in **Review**. Release successors after integration. |
 
 ## Task usage, handoffs, and planning setup
 
@@ -351,6 +353,101 @@ The project owner approved these defaults in the ADE-24 review on December 7, 20
 **Continuity across tasks.** Keep the same session for a card's follow-ups. Start each successor in its own session and Git worktree. In its normal completion response, the worker drafts a short handoff covering what changed, decisions, verification, and caveats. The reviewer can edit it before acceptance. Store the accepted handoff with that result in the runner's database and show it in the completed card's details. After the prerequisites are Done, the runner puts their handoff text and integration references in the successor's opening prompt. The successor starts with the accepted code on the integration branch.
 
 **Planning setup.** Extend **New Project Plan** to give a new pinned **Planning Chat** the bundled project-planning instructions. Reuse the existing planning guidance for chats you pin yourself. The planner clarifies the project, drafts tasks with stable IDs, dependencies, and acceptance criteria in that project's `PLAN.md`, and directs the user to **Check Plan**. The user reviews the preview and explicitly publishes. Bundled instructions teach the workflow, and the runner validates the format and dependency graph before activating work. A reusable skill can bring the same planning workflow to chats started outside the dashboard. [Codex project instructions](https://learn.chatgpt.com/docs/agent-configuration/agents-md) · [Agent skills](https://learn.chatgpt.com/docs/build-skills)
+
+## Proposed project-agent workflow
+
+ADE-24 tracks review of this proposal. The existing workflow applies until the owner approves the new defaults. The first rollout covers subscribed local Codex in VS Code.
+
+### Responsibilities
+
+| Component | Responsibility |
+| --- | --- |
+| Project agent | Continue the pinned chat. Adopt existing planning material, capture requests, define acceptance criteria, decide what to delegate, review the result, and request integration. |
+| Worker | Work on one assigned card in its own session and Git worktree. Report changes, tests, blockers, and a handoff against that card's acceptance criteria. |
+| Runner | Validate saved task definitions, grant one claim per task, allocate slots and worktrees, enforce the configured budget, track session events, and perform guarded Git operations requested by the project agent. Wake the project agent when work or a result needs its attention. |
+| Board | Show what is planned, running, waiting for a person, and finished. Link to the original session, its project or worktree, and evidence for each card. |
+
+### Adopt an existing project
+
+From an existing Codex conversation or the board, select the project folder and reopen the best matching existing chat. The first run checks `PLAN.md`. A valid task list can be used as-is. A missing plan, an empty task list, or a format error starts the import flow. The project agent gathers relevant material from the chosen chat and the selected repository's README, roadmaps, specs, and local issue notes. It proposes a parseable `## Tasks` section, keeps existing prose and stable IDs, and links draft tasks to their source. When the sources leave a decision open, record that decision for review. Show the proposed changes and activate the agreed work through the board.
+
+Associate sessions using the native session ID and working directory, resolved to the closest registered project or known Git worktree. Suggest recent top-level chats and remember the user's choice. A pinned session should reopen in its existing project window. If the window is closed, open the registered folder and let that window reveal the chat. Offer a new chat in that folder when the user chooses one. A separate worktree chat remains a candidate only when its project match and role can be established. Show the original client if a live session can only be opened there. [Codex App Server thread list](https://learn.chatgpt.com/docs/app-server#list-threads) · [VS Code folder commands](https://code.visualstudio.com/api/references/commands)
+
+### Capture work from chat
+
+Offer a user-scoped Agent Dashboard skill as part of onboarding. Its instructions explain how to import a plan and use a shared local task command or tool, with no setup inside each repository. Pair it with a short, scoped user-level Codex instruction that applies to enrolled projects. For supported clients where the user trusts the hook, use prompt and session events to pass the project and turn identity into the workflow. Codex can select a skill from its description, so acceptance tests must also cover how the managed workflow verifies that the turn has a saved task or an explicit disposition. Existing chats must pick up the workflow on the next supported resume or turn. Concurrent edits use the saved plan revision and a stable task ID to prevent duplicate cards or lost changes. [Codex skills](https://learn.chatgpt.com/docs/build-skills) · [Global Codex instructions](https://learn.chatgpt.com/docs/agent-configuration/agents-md) · [Codex hooks](https://learn.chatgpt.com/docs/hooks#userpromptsubmit)
+
+| Message in an enrolled project's chat | Result |
+| --- | --- |
+| New requirement, bug report, or request to test or investigate | Create a card, show its ID in the reply, and keep it inactive while scope is unclear. An explicit request to proceed can queue the ready card under the project's settings. |
+| Clarification or adjustment to the same work | Update or link the existing card and keep its session and history. |
+| Status question or brainstorming with no requested work | Answer in the chat. Record a proposed task when the conversation identifies new work. |
+
+### Keep work moving and verify completion
+
+Wake the project agent on new eligible work, a worker result, or a human reply. Reconcile stalled or disconnected sessions with a bounded retry, and show the reason when the project is waiting. Keep one coordinator turn per project and let it go idle while the queue is empty or held. The runner grants claims using the shared worker limit, dependency state, worktree ownership, and observed token budget. Give implementation workers separate tracked worktrees and native session links. Use provider-native subagents for suitable reviews or investigations once their progress and usage can be attributed to the right card. [Codex subagents](https://learn.chatgpt.com/docs/agent-configuration/subagents)
+
+The project agent checks the acceptance criteria against the worker's exact commit and test evidence. It can get a second review for substantial changes, send fixes back to the same worker, and request a merge when the result satisfies project policy. The runner serializes merges and verifies the reviewed revision before updating the integration branch. A completed integration marks the card Done and makes dependent work eligible. **Review** surfaces the specific decision, approval, or unresolved conflict that needs a person. Project owners can require manual integration approval where appropriate.
+
+### Rollout phases
+
+- [ ] Confirm the workflow and its review defaults in ADE-24.
+- [ ] Prove existing-project onboarding and chat routing in ADE-25 and ADE-26, then capture new work from that chat in ADE-27.
+- [ ] Add project-agent delegation in ADE-28 and evidence-based review and integration in ADE-29.
+- [ ] Verify the full Codex workflow across two existing projects in ADE-30.
+
+## Cross-platform installation
+
+Keep the VS Code extension and webview in JavaScript. Keep the existing Go runner as a separate local process so it can continue scheduling tasks after VS Code closes. The runner handles SQLite, Git worktrees, and connections to the coding agents. A detached Node.js runner could provide the same lifecycle with one language, at the cost of rewriting the runner and providing a compatible Node runtime. Port the existing runner's operating-system interactions and package its executable per target.
+
+### Installation and storage
+
+Build one platform-specific VSIX per target, with the same extension ID and release version. Each package contains the editor code and the matching `agent-dashboard-runner` binary, with an `.exe` on Windows. On first use, the extension installs and starts the bundled runner under the current user's account. For manual installs, choose the matching file in **Extensions: Install from VSIX**. The Marketplace can select it automatically. Go and a C compiler belong on the build machines. The runner uses the user's existing Git and coding-agent installations. [VS Code platform-specific extensions](https://code.visualstudio.com/api/working-with-extensions/publishing-extension#platform-specific-extensions)
+
+| Release coverage | VSIX targets |
+| --- | --- |
+| Current pilot | `darwin-arm64` |
+| First cross-platform release | `darwin-arm64`, `darwin-x64`, `win32-x64`, `linux-x64` |
+| Further targets after validation | `win32-arm64`, `linux-arm64`, and Linux distributions that need separate builds |
+
+Keep the current `go-sqlite3` driver and SQLite format for the first release. The driver uses cgo, so use a matching C toolchain on each build target, preferably on native CI hosts. Check native dependencies in the packaged binaries on clean hosts and build Linux releases against a compatible system library baseline. [Go cgo build rules](https://pkg.go.dev/cmd/cgo) · [SQLite driver build requirements](https://github.com/mattn/go-sqlite3#compilation)
+
+Keep the registry, database, global plan, logs, and worktrees in a stable per-user directory outside the installed extension. Keep `~/Library/Application Support/Agent Dashboard` on macOS. Use `%LOCALAPPDATA%\Agent Dashboard` on Windows and `$XDG_DATA_HOME/agent-dashboard` on Linux, with `~/.local/share/agent-dashboard` as the default. Keep each project's `PLAN.md` in its own folder. Install runner binaries side by side by version, check the running version, and switch cleanly after active work reaches a checkpoint. Verify that upgrades preserve existing data and reconnect to supported sessions.
+
+### Platform work
+
+Keep the dashboard's existing local request protocol. Use private Unix sockets on macOS and Linux, and a current-user named pipe on Windows. Port the single-runner lock, process start and stop, permissions, executable lookup, and path handling. Test spaces, Unicode, long paths, and restarts. Use the platform's Git and provider executable discovery, with an explicit path override available from the extension.
+
+Verify the provider connection separately. Start with signed-in Codex and confirm the supported App Server connection and native session reopening on each target. Exercise the existing terminal or history path where a native-pane connection is unavailable. Track platform-specific provider capabilities so the UI can show which actions are available. The first release covers local desktop repositories. A WSL, SSH, or container workspace requires running the runner where that checkout lives. [Codex App Server transports](https://learn.chatgpt.com/docs/app-server) · [VS Code extension host](https://code.visualstudio.com/api/advanced-topics/extension-host)
+
+### Release phases
+
+- [x] Port the runner's local connection, locking, and process management in ADE-34.
+- [x] Build separate VSIX packages for the four desktop targets in ADE-35.
+- [ ] Validate fresh installs, upgrades, and native Codex task workflows on each supported target in ADE-36 before release.
+
+ADE-34 and ADE-35 are integrated in the pilot branch. The four packages passed archive checks. Packaged VS Code smoke tests with a fixture agent opened the board on Apple silicon, Intel under Rosetta, and Linux x64. ADE-36 tracks the remaining native desktop and signed-in Codex validation, including Windows x64.
+
+## Project boards and run controls
+
+The Activity Bar opens the board for the current project. The Global Board remains available from the master workspace and from project windows. Clicking a project name opens or focuses its VS Code window, shows the Project Board in the main editor group, and opens the pinned Codex Planning Chat in the sidebar in the same window.
+
+Each project's board fits the available editor height by default. Long card lists scroll within their columns, and a resize handle adjusts the height of each project lane.
+
+Both boards use the runner's saved project run state. The runner checks that state and available project capacity when it claims work and before it starts the agent. Count worker occupancy once per scheduling pass using the current sessions and reservations. Store the effective agent limit from VS Code's extension settings so the runner can enforce it after the editor closes.
+
+A saved plan ready for approval appears as **Review Plan** at the top of the project's Review column. The card opens the existing revision preview. **Publish Plan** approves the revision and holds new starts. **Publish and Start Working** also makes the project runnable. The runner applies the revision and the chosen run state together.
+
+### Phase 1. Project navigation and execution controls
+
+- [ ] ADE-40 Make the Project Board easy to open and use project names to navigate.
+- [ ] ADE-41 Add per-project Run and Pause actions and resume the existing work.
+- [ ] ADE-44 Limit project lane height and scroll long card lists.
+
+### Phase 2. Agent limits and plan approval
+
+- [ ] ADE-42 Add a per-project agent limit in VS Code settings.
+- [ ] ADE-43 Review saved plans on the board and choose when to start them.
 
 ## Tasks
 
@@ -640,3 +737,316 @@ When the user asks this project's Codex chat to implement a change, give the pla
 - The action validates the task and its prerequisite IDs, targets the saved revision, and activates the selected task. Unrelated draft additions, removals, and revisions stay in the draft. Repeating intake for an existing card preserves its status and run.
 - The project instructions tell Codex to queue implementation requests before editing, reuse the card for follow-ups to the same request, and keep planning drafts available for explicit publication.
 - Verify the normal submission, retry, invalid task, and unrelated draft cases with local fixtures. Keep changes focused on task intake. Use local tests for validation.
+
+### ADE-24 Review the proposed project-agent workflow
+
+- Depends on: none
+
+Agree on the defaults for existing-project adoption, automatic intake, who assigns work, and when a reviewed result can merge. This decision is made in the project planning chat before the rollout starts.
+
+#### Acceptance criteria
+
+- The project owner reviews the proposed responsibilities and confirms the defaults for dispatch and merge approval.
+- The approved scope and any changes are recorded in this plan before dependent implementation begins.
+
+### ADE-25 Build a plan from an existing project's work
+
+- Depends on: ADE-05, ADE-24
+- Agent: codex
+
+Add a clear existing-project adoption flow. Use relevant local planning documents and the selected chat to create or normalize the project's `PLAN.md` and preview the resulting tasks.
+
+#### Acceptance criteria
+
+- An existing folder without a plan can be enrolled and gets a valid `PLAN.md` from its actual sources. The same flow offers import for a valid but empty task list and actionable repair for a format error.
+- Existing files, prose, and stable IDs are preserved. Reopening or retrying adoption does not duplicate imported tasks. Unsettled items remain visible with their reason before dispatch.
+
+### ADE-26 Reuse planning chats in the correct project window
+
+- Depends on: ADE-09, ADE-10, ADE-24
+- Agent: codex
+
+Identify existing candidate chats from their working directory and Git worktree, let the user keep the right conversation, and route the Planning Chat action through the chosen project's VS Code window.
+
+#### Acceptance criteria
+
+- The Global Board distinguishes chats in two separate projects and suggests eligible existing chats, including a chat started in a matched subfolder. A chat from another registered project never appears as a candidate.
+- The action opens the target folder and the same pinned native session. Verify both the Explorer root and the session working directory. A newly created chat starts in the target folder and can be reopened without creating another thread.
+- Reopen from a master workspace, a regular project window, and a closed project window. If another client owns the live thread, show the route to that conversation.
+
+### ADE-27 Capture requirements, bugs, and checks from project chat
+
+- Depends on: ADE-23, ADE-25, ADE-26
+- Agent: codex
+
+Ship a user-scoped skill and onboarding instructions for enrolled Codex projects. Provide one shared task intake path that saves a valid plan entry and reports the corresponding board card before working on a request.
+
+#### Acceptance criteria
+
+- From an existing chat in an enrolled repository with no Dashboard-specific scripts, a feature request, a bug report, and a request to investigate each produce one named card in the correct lane. Each card links to the request or its originating session.
+- Follow-ups and retries update or return the same card. Concurrent changes preserve other saved tasks. An unclear request is visible with its hold reason, and a status question does not queue a worker.
+- Enable, verify, and disable the user-level integration while preserving unrelated Codex settings and project instructions. An unregistered project can start adoption from its own chat.
+
+### ADE-28 Let the project agent assign and resume work
+
+- Depends on: ADE-07, ADE-21, ADE-27
+- Agent: codex
+
+Use the pinned project chat to choose eligible cards, delegate scoped work, and receive worker handoffs. Give it a local interface for claiming a card and starting work with the existing session and worktree infrastructure.
+
+#### Acceptance criteria
+
+- The project agent delegates independent cards, and a dependent card waits for its prerequisite. Each assignment has an observable worker session, checkout, and reason when held.
+- Simultaneous triggers and a runner restart preserve one coordinator turn and one claim per card. A busy chat, empty queue, unresolved question, exhausted budget, or full pool does not cause repeated paid turns.
+- The configured global concurrency and token limit apply to attributable managed work. The project agent resumes after a meaningful event and carries forward prerequisite handoffs.
+
+### ADE-29 Have the project agent review and merge completed work
+
+- Depends on: ADE-17, ADE-18, ADE-28
+- Agent: codex
+
+Have the project agent check a worker's actual result against the card's acceptance criteria. Send fixes back to the existing run, or request integration subject to the repository's approval rules.
+
+#### Acceptance criteria
+
+- A failed check returns the card to work with a clear reason. A verified eligible result records its reviewed commit and test evidence, merges into the target branch, and becomes Done without a user entering a hash.
+- A changed commit, conflicting merge, missing approval, or unanswered decision prevents premature completion. The card shows the concrete reason and opens the relevant session.
+- The runner releases successors only after the accepted result is integrated, and preserves prior evidence across restarts.
+
+### ADE-30 Verify the existing-project workflow in two Codex windows
+
+- Depends on: ADE-29
+- Agent: codex
+
+Exercise onboarding, chat intake, delegation, and review from the installed extension in two independent folders, with one selected from already-discovered work.
+
+#### Acceptance criteria
+
+- Adopt a repository with existing planning documents and a chat, then submit a new feature and a bug report without knowing the plan schema. Verify distinct cards, correct file access and right-pane session navigation, and consistent Global Board and Project Board state.
+- Follow one dependent sequence through documented evidence, integration, and Done. Include a human question and confirm a reply resumes the original thread and displays the new status.
+- Verify the configured subscription and token limits, and confirm that waiting and finished projects leave the coordinator idle.
+
+### ADE-31 Complete approval for imported task results
+
+- Depends on: ADE-10, ADE-17, ADE-23
+- Agent: codex
+
+Fix the current Approve action on finished imported or linked sessions. It asks the user to commit and integrate from the original checkout whenever it sees local changes, even for a verification-only task with unrelated project drafts. Make approval use the task's reviewed result and handle safe integration through the existing helper.
+
+#### Acceptance criteria
+
+- A reviewed verification-only result such as ADE-14 can be approved from the card with evidence and move to Done even when the original project has unrelated edits. Preserve the exact session, draft files, staged changes, and history.
+- When the card can establish a reviewed committed Git result from its original session, Approve verifies it against the project and integrates it or recognizes that it is already integrated. The reviewer never has to enter a hash or run Git. Clearly identify the result being approved in the card.
+- If the result still needs work or its ownership is unclear, keep it in Review and direct the task's own agent to prepare the result through its existing session where supported. Keep shared checkout edits out of automatic commits. Explain the specific blocker and route to the relevant session if the runner cannot reach it.
+- Verify ordinary approval, unrelated edits in a shared checkout, a safe matching commit, and genuine ambiguity with isolated fixtures. Preserve the existing one-click approval for managed worktrees and leave the broader project-agent proposal for separate review.
+
+### ADE-32 Keep completed tasks closed when their chat is reused
+
+- Depends on: ADE-10, ADE-31
+- Agent: codex
+
+Fix session discovery for an imported chat linked to a completed plan task. ADE-14 already recorded verified discovery and linkage, then unrelated turns in the same chat reopened its card and sent later planning edits through approval.
+
+#### Acceptance criteria
+
+- After a linked plan task is accepted, ordinary activity on its original chat preserves the Done card, original accepted run, handoff, and completed prerequisites. The same chat remains available to inspect, and its unrelated active work can still be discovered without duplicate cards.
+- An intentional follow-up to the task can use its original session. Keep the current behavior for replies to an unfinished card and for an explicit task association. A remembered association from an older turn does not turn an unrelated prompt into a follow-up.
+- Recover a previously reopened card when its history proves an accepted result for the same definition and original session and the later activity lacks an explicit association. Preserve the later run or its history and keep Git files, the staging area, and branch history intact.
+- Test the ADE-14 sequence, an intentional follow-up, and preservation of ongoing work and accepted history with targeted local fixtures.
+
+### ADE-33 Send recoverable Git errors back to the task agent
+
+- Depends on: ADE-07, ADE-31
+- Agent: codex
+
+When approval of a managed task hits a merge conflict or another Git issue the worker can repair in its own worktree, give the original agent the failed operation, error, task branch, and integration target. Reuse its native session and card so the agent can resolve the problem and verify the result. Keep the reviewed integration checkout and the user's drafts safe while recovery runs. Use this path for the current approval flow and make it available to the project-agent review flow in ADE-29.
+
+#### Acceptance criteria
+
+- A real managed-worktree merge conflict starts a repair turn on the existing native session and moves that card from Review to In Progress. The card and session expose the Git error, and the agent gets the conflicting paths and exact source and target context. Handle incomplete commits in the task's own worktree when they can be safely finished there.
+- Respect dispatch availability, the token limit, and provider permissions. If repair has to wait, show why and resume the queued repair when eligible. Duplicate clicks, retries, and a runner restart preserve one repair for the same failed result and integration target.
+- The worker resolves and tests the new result in its own worktree. Keep successors waiting until the corrected result passes review and is integrated. Review still accepts genuine human decisions, and Git state shared with the user is preserved.
+- Use targeted Go tests and a small isolated approval flow to prove conflict detection, the same-session return to In Progress, and ordinary approval after the fix. Use fixture agents for validation and keep changes scoped to approval recovery.
+
+### ADE-34 Port the local runner to Windows and Linux
+
+- Depends on: ADE-04, ADE-07
+- Agent: codex
+
+Separate platform-specific storage, private IPC, locking, process control, and executable discovery from the shared runner logic. Use the same database format and task protocol across supported desktop platforms.
+
+#### Acceptance criteria
+
+- macOS, Windows x64, and Linux x64 can start and reconnect to a single runner per user, preserve project history, and find Git and configured coding agents. The macOS pilot keeps its existing data path.
+- Automated fixtures cover two concurrent extension windows, executable paths with spaces, clean stop and start, and access to the private endpoint by the current user.
+
+### ADE-35 Build one VSIX per desktop target
+
+- Depends on: ADE-13, ADE-34
+- Agent: codex
+
+Build runner artifacts with the correct operating-system and architecture toolchains, then package each one with the JavaScript extension. Use stable per-user data paths and versioned runner binaries to support updates.
+
+#### Acceptance criteria
+
+- CI produces `darwin-arm64`, `darwin-x64`, `win32-x64`, and `linux-x64` packages under one extension ID and version. Each archive contains the matching executable and verified runtime dependencies.
+- A clean desktop profile installs the right VSIX, starts the runner, and opens the board with Git and a native agent available. Installing the extension works with just the packaged runner, without a Go or C build toolchain on the user's machine.
+
+### ADE-36 Validate platform installs and upgrades with Codex
+
+- Depends on: ADE-35
+- Agent: codex
+
+Qualify each promised target with native desktop installs and an upgrade from an earlier package. Record the supported VS Code, OS, Git, and Codex combinations and the tested session navigation for each.
+
+#### Acceptance criteria
+
+- Each supported target passes a packaged smoke test and a signed-in Codex flow from task dispatch and worktree setup through session reopen, review, and completion.
+- Upgrading across two versions preserves the database, project paths, task history, and settings. The existing macOS pilot upgrades using its current data directory.
+
+### ADE-37 Close the review drawer after card approval
+
+- Depends on: none
+- Agent: codex
+
+Return the reviewer to the board automatically when final approval succeeds. Use the approval result to dismiss the drawer for the submitted card.
+
+#### Acceptance criteria
+
+- Successful **Approve** and **Approve Verification** actions close the review drawer on both boards. The completed card appears in Done, where **Details** opens its accepted result and handoff.
+- A failed approval or a pending Git repair leaves the drawer available with the relevant error or repair state. A delayed approval response leaves any drawer the user subsequently opened available.
+- Update the existing VS Code workbench approval checks and run them in an isolated session to verify dismissal for managed and imported results and continued access during repair.
+
+### ADE-38 Auto-merge verified work when final review is optional
+
+- Depends on: ADE-17, ADE-18, ADE-33
+- Agent: codex
+
+Let users choose in VS Code's Agent Dashboard extension settings whether finished work requires a person to click **Approve**. Deliver this with the current runner and worker sessions. ADE-29 can reuse the completion policy and integration path when the project agent takes on verification.
+
+- [ ] Contribute the VS Code setting, link to it from both boards, and synchronize the review preference to the runner.
+- [ ] Use the worker's completion evidence to integrate eligible work through the runner's guarded approval path.
+- [ ] Verify both settings, human input, repair, and downstream dispatch in isolated repositories and VS Code.
+
+Run windowed VS Code checks on Desktop 2 on the owner's Mac. Use `VSCODE_EXECUTABLE_PATH` to select the dedicated VS Code Insiders test copy after the Dock assignment is verified.
+
+#### Acceptance criteria
+
+- **Require review of finished work** (`agentDashboard.requireReviewOfFinishedWork`) is editable in **VS Code Settings → Extensions → Agent Dashboard**. It defaults to on and retains manual approval when on. User settings establish the default. A project's Workspace or folder settings can override it in the same editor. Both boards provide a shortcut to the native setting, scoped to the selected project when applicable.
+- Synchronize the effective policy on activation, configuration changes, and runner reconnect. Clearing a project override restores the User default. The runner retains the synchronized policy while VS Code is closed and across a restart. The Global Board and task worktrees use each registered project's policy.
+- With the setting off, the runner automatically integrates a clean, verified result into the configured integration branch. Bind evidence of passed applicable tests and satisfied acceptance criteria to the current task definition, run, and exact commit. For a verification-only task, record the verified deliverable through the existing acceptance path. Save the evidence and handoff, move the accepted work to Done, and release dependents with the accepted result.
+- **Review** presents outstanding questions, decisions, tool approvals, and required human sign-off. Return failed checks, stale evidence, and recoverable Git problems to the original task agent with the specific reason. Respect repository requirements and recheck the setting, current result, and pending input before integration. Preserve user drafts and accepted history across retries and restarts.
+- Use disposable Git repositories and the existing VS Code workbench fixtures to verify the native setting and board shortcuts, User and Workspace precedence, restart persistence, automatic integration and successor release, manual approval, unanswered input, failed or stale verification, and repair before completion.
+
+### ADE-39 Surface worker questions on the board
+
+- Depends on: ADE-09
+- Agent: codex
+
+Make pending human input visible for managed Codex work. ADE-38 asked about the Desktop 2 Dock assignment through Codex's asynchronous input tool. The tool accepted the question while the turn continued, and the runner had no pending request to display.
+
+- [ ] Route questions through a signal the runner can observe for the current task and session.
+- [ ] Show the question and reply path on both boards and clear the indication when it is resolved.
+- [ ] Reproduce the ADE-38 sequence and verify the input and reply flow with fixtures.
+
+#### Acceptance criteria
+
+- A managed worker's blocking question moves its card to **Review** with a reason, the question, and a way to reply in the same session. Use native input requests where available and the explicit `[[dashboard:needs-input]]` handoff where required. Ensure the worker instructions cover the asynchronous input tool seen in ADE-38.
+- A visible pending question that allows continued work gives the active card a **Needs input** indication and preserves the current run and its active slot. Use explicit request and response signals. Keep ordinary conversational questions in the session history.
+- Reply or cancellation clears the pending state for that question. Reconciliation and reconnect preserve the current unanswered question and original session. Pending input keeps work ineligible for final acceptance.
+- Test a native question, the ADE-38 fallback, resumed work after a reply, and an ordinary progress message with a question mark. Run visible VS Code checks on Desktop 2 after the test app's Dock assignment is verified.
+
+### ADE-40 Make the Project Board easy to open
+
+- Depends on: ADE-08, ADE-22, ADE-26
+- Agent: codex
+
+Make the Agent Dashboard Activity Bar entry open the Project Board in a registered project window. Use the project name on the Global Board to open or focus that project's window and reveal its board. Reuse the registered-folder routing used for Planning Chat.
+
+#### Acceptance criteria
+
+- A single-folder registered project or managed worktree opens its own Project Board from the Activity Bar, including an empty registered project. The master workspace opens the Global Board, which remains reachable from a project window by its command and board navigation.
+- Clicking a project name on the Global Board opens or focuses the registered folder's window and reveals its Project Board. Repeated clicks reuse the window and board. The project plan is available under **More** and the separate **Open Project Window** action is removed from the swimlane.
+- Verify both boards, project-title routing with the target window open and closed, and switching between two registered projects in the VS Code workbench. Use the dedicated Desktop 2 test app for visible checks after confirming its Dock assignment and focus behavior.
+
+### ADE-41 Add Run and Pause controls for each project
+
+- Depends on: ADE-28, ADE-29, ADE-33
+- Agent: codex
+
+Let the owner pause one project's managed work to give other projects access to the shared worker pool. Show the project's current state and corresponding **Run** or **Pause** action on each board.
+
+#### Acceptance criteria
+
+- Project run state survives runner and editor restarts. New and newly adopted projects start paused. Upgrades preserve the existing projects' dispatch behavior. **Run** makes eligible work available under the existing global dispatch, budget, capacity, and dependency rules.
+- **Pause** immediately holds new automatic starts, assignments, reviews, and repairs for the project. For active managed work, pause at a resumable boundary and release the slot once the provider confirms it. Show when a provider needs to finish its current turn to pause safely. Preserve project sessions, branches, worktrees, and pending human requests. Other projects and user-initiated chats continue independently.
+- **Run** resumes paused work using its original card, session, and checkout. Recheck the current project state before starting a prepared or resumed worker. Rapid toggles, concurrent windows, and restarts preserve one claim per task and a clear hold reason.
+- Test two projects with a shared limit, a pause while work is active, restart while paused, and same-session resume. Verify the actions in both VS Code boards using the dedicated Desktop 2 test app after its Dock assignment and focus behavior are confirmed.
+
+### ADE-42 Set an agent limit per project
+
+- Depends on: ADE-38, ADE-41
+- Agent: codex
+
+Let a project cap how many managed task agents it can run at once. Use the native VS Code settings and runner synchronization established for ADE-38.
+
+#### Acceptance criteria
+
+- **Maximum concurrent project agents** is editable in **VS Code Settings → Extensions → Agent Dashboard** with a User default and a Workspace or folder override. An unset limit uses the shared runner capacity. The runner retains the effective limit while VS Code is closed and across restart.
+- Enforce the cap for active and reserved workers when assigning, claiming, starting, resuming, and repairing tasks. A project at its cap shows a concrete hold reason and leaves capacity available to other projects. Global limits continue to apply. Lowering the cap holds new starts until enough workers finish.
+- Test different limits in two projects under one global cap, concurrent claims, a limit change while work is active, and clearing the workspace override. Verify the setting in the dedicated Desktop 2 VS Code test app after its Dock assignment and focus behavior are confirmed.
+
+### ADE-43 Review plans on the board and choose when to start
+
+- Depends on: ADE-25, ADE-40, ADE-41
+- Agent: codex
+
+Put one **Review Plan** card at the top of the project's Review column when its saved planning draft is ready for approval. Open the existing preview from that card. Use the same flow for a new plan and one prepared during adoption.
+
+#### Acceptance criteria
+
+- Saving a ready draft from the planning session makes the card appear on both boards. Later edits update that card and its preview. Validation issues remain actionable and keep the draft ineligible for publication. A successful publication clears the review card for that revision.
+- **Publish Plan** saves the reviewed revision, shows its cards, and holds new starts until the owner clicks **Run**. In-flight sessions retain their work and state. **Publish and Start Working** saves the same revision and makes the project runnable under the normal dispatch rules. Validate the saved revision and apply the publish and run choice atomically, including when the preview is stale or when two windows submit it.
+- Update planning and adoption guidance to point users to the review card. Remove the swimlane **Check Plan** button and keep plan preview accessible from the Command Palette. The review card participates in the board's Review count and is cleared by the plan approval action.
+- Verify the new and adopted project flows in a packaged VS Code workbench, including an externally saved draft, editing after preview, publication with zero worker starts, and starting that published work with **Run**. Use the dedicated Desktop 2 test app for visible checks after its Dock assignment and focus behavior are confirmed.
+
+### ADE-44 Limit project lane height and scroll long card lists
+
+- Depends on: ADE-08
+- Agent: codex
+
+Keep a large Done column from making the project lane taller than the available VS Code editor pane. Apply the layout on the Global Board and the Project Board.
+
+#### Acceptance criteria
+
+- A project's lane fits the available pane height by default. Each long column scrolls vertically while its heading and count remain visible. All Done cards remain reachable. The Global Board can still scroll between projects, and the columns remain reachable in a narrow editor pane.
+- A drag handle adjusts each project's lane height within the available pane. Provide a keyboard adjustment for the same control. Remember the chosen height per project through board updates and collapse and expand, and fit it to the current pane when the window is resized.
+- Preserve column scroll positions across regular board refreshes. Short or empty lists stay compact, and opening card details still works after scrolling or resizing.
+- Verify two projects with different lane heights, a long Done list, a narrow editor pane, and a refresh while scrolled. Use the dedicated Desktop 2 VS Code test app for visible checks after its Dock assignment and focus behavior are confirmed.
+
+### ADE-45 Recover the pinned Codex Planning Chat after a launch failure
+
+- Depends on: ADE-26, ADE-34
+- Agent: codex
+
+On the live pilot, **Planning Chat** opened a terminal that immediately exited. VS Code launched Codex against the runner's `codex.sock`, which was a dangling link to a Codex short socket that no longer existed. The runner reported “Codex socket path is occupied” and could not reconnect or dispatch. Restore access to the same pinned session and make launch failures readable.
+
+#### Acceptance criteria
+
+- Recreate the missing Codex endpoint or recover the stale Codex-generated link using the runner's normal connection path. Keep live endpoints, unrelated files and links, session history, and existing Codex settings intact. Confirm that the runner can reconnect and dispatch after the recovery.
+- Open the same pinned chat in its project folder from either board, using the Codex sidebar when available. A retry keeps the same session ID. If the pinned session itself is unavailable, surface the issue and let the user choose an existing chat or explicitly start a replacement.
+- Check the executable, working directory, and managed connection before falling back to a terminal. If startup still fails, show an error that stays visible and provide a retry or a path to the diagnostics, including an immediate terminal exit.
+- Use targeted runner and extension regressions for the dangling link, a healthy or protected endpoint, and a failed launch. Follow the registered checkout's Desktop 2 instructions for visible VS Code checks.
+
+### ADE-46 Apply the UPL notices and bundle the project license
+
+- Depends on: none
+- Agent: codex
+
+After the integrated pilot has been merged into `main`, add the two lines in the registered checkout's **License instructions** to repository-authored source and documentation that supports comments. Read the exact header and supplied `LICENSE.txt` from the registered project folder. Keep the upstream license texts and notices accurate. Commit the license changes on a separate branch for integration into `main`.
+
+#### Acceptance criteria
+
+- Use each file's comment syntax and preserve required first-line declarations, including script shebangs and skill front matter. Cover the first-party source, docs, and commentable config files. Leave formats without comment support valid and preserve upstream license texts and third-party notices.
+- Include the supplied `LICENSE.txt` verbatim, name the license in the README, and use the SPDX identifier `UPL-1.0` in the extension metadata. Include the full project license and third-party notices in every packaged VSIX and verify the archive contains them.
+- Validate the headers, build, and packaging with focused checks. Keep other work and local drafts intact while integrating the tested license branch into `main`.

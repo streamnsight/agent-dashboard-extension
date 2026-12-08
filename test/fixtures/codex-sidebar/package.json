@@ -1,0 +1,21 @@
+{
+  "name": "chatgpt",
+  "publisher": "openai",
+  "displayName": "Codex Sidebar Routing Fixture",
+  "version": "0.0.1",
+  "engines": { "vscode": "^1.96.0" },
+  "main": "./index.js",
+  "activationEvents": ["onUri"],
+  "contributes": {
+    "configuration": {
+      "properties": { "chatgpt.cliExecutable": { "type": "string", "default": "" } }
+    },
+    "commands": [{ "command": "chatgpt.openSidebar", "title": "Open Codex Fixture Sidebar" }],
+    "viewsContainers": {
+      "secondarySidebar": [{ "id": "codexFixture", "title": "Codex Fixture", "icon": "icon.svg" }]
+    },
+    "views": {
+      "codexFixture": [{ "id": "codexFixture.chat", "name": "Codex Fixture", "type": "webview" }]
+    }
+  }
+}

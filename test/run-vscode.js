@@ -1,3 +1,6 @@
+// Copyright (c) 2020-2022 Oracle and/or its affiliates. All rights reserved.
+// Licensed under the Universal Permissive License v 1.0 as shown at http://oss.oracle.com/licenses/upl.
+
 'use strict';
 
 const fs = require('node:fs/promises');
@@ -22,11 +25,13 @@ async function main() {
       (smoke && !positionals.length) || ((reviewPolicy || workerInput || projectRun || planningChat) && positionals.length)) {
     throw new Error('Usage: test/run-vscode.js [--launcher | --chat-intake | --package-smoke | --review-policy | --worker-input | --project-run | --planning-chat] [initial.vsix] [update.vsix]');
   }
+  const useCodexFixture = launcher || workerInput || planningChat;
   const [initialPackage, updatePackage] = positionals.map(filename => path.resolve(filename));
   const windows = process.platform === 'win32';
   const root = await fs.mkdtemp(path.join(windows ? os.tmpdir() : '/tmp', 'agent-dashboard-vscode-'));
   const sourcePath = path.resolve(__dirname, '..');
   const extensionDevelopmentPath = initialPackage ? path.join(root, 'test-driver') : sourcePath;
+  const sidebarFixture = path.join(root, 'codex-sidebar');
   const extensionTestsPath = path.join(__dirname, 'vscode.js');
   const dataDir = path.join(root, 'state');
   const master = path.join(dataDir, 'Dashboard.code-workspace');
@@ -43,7 +48,7 @@ async function main() {
   const electronAsNode = process.env.ELECTRON_RUN_AS_NODE;
   delete process.env.ELECTRON_RUN_AS_NODE;
   process.env.AGENT_DASHBOARD_DATA_DIR = dataDir;
-  const codexExecutable = workerInput || planningChat ? codex : path.join(root, 'no-codex');
+  const codexExecutable = useCodexFixture ? codex : path.join(root, 'no-codex');
   const runner = new Runner(sourcePath, () => ({ codex: codexExecutable, claude }));
   let fixture, fixtureExited;
   try {
@@ -65,11 +70,25 @@ async function main() {
     if (launcher) {
       await fs.mkdir(first);
       await fs.writeFile(path.join(first, 'PLAN.md'), '# Launcher smoke test\n');
+      git(first, ['init', '-b', 'main']);
+      git(first, ['add', 'PLAN.md']);
+      git(first, ['-c', 'user.name=Dashboard test', '-c', 'user.email=dashboard-test@example.invalid',
+        '-c', 'commit.gpgsign=false', 'commit', '-m', 'Initialize project']);
+      git(first, ['worktree', 'add', '-b', 'test/worktree', worktree]);
+      await fs.mkdir(second, { recursive: true });
+      await fs.writeFile(master, JSON.stringify({ folders: [{ path: first }] }));
+      await fs.cp(path.join(__dirname, 'fixtures', 'codex-sidebar'), sidebarFixture, { recursive: true });
+      await fs.copyFile(path.join(sourcePath, 'media', 'activity-bar.svg'), path.join(sidebarFixture, 'icon.svg'));
     } else if (workerInput || planningChat) {
       await fs.mkdir(first);
       git(first, ['init', '-b', 'main']);
       git(first, ['-c', 'user.name=Dashboard test', '-c', 'user.email=dashboard-test@example.invalid',
         '-c', 'commit.gpgsign=false', 'commit', '--allow-empty', '-m', 'Initialize project']);
+    } else if (!smoke) {
+      await prepareWorkflow();
+      if (projectRun) await fs.writeFile(claudeState, '[]');
+    }
+    if (useCodexFixture) {
       execFileSync('go', ['build', '-o', codex, './test/fixtures/native-agent'], { cwd: sourcePath });
       const socket = path.join(await fs.realpath(dataDir), 'codex.sock');
       fixture = spawn(codex, ['serve-input-fixture', socket], { stdio: 'inherit' });
@@ -78,21 +97,19 @@ async function main() {
         onceSocket(socket),
         fixtureExited.then(([code]) => { throw new Error(`The Codex fixture exited with ${code}`); })
       ]);
-    } else if (!smoke) {
-      await prepareWorkflow();
-      if (projectRun) await fs.writeFile(claudeState, '[]');
     }
     if (reviewPolicy) {
       await fs.writeFile(master, JSON.stringify({ folders: [{ path: first }, { path: second }] }));
       await fs.mkdir(path.join(worktree, '.vscode'));
       await fs.writeFile(path.join(worktree, '.vscode', 'settings.json'), '{"agentDashboard.requireReviewOfFinishedWork":true}');
     }
-    const scopes = smoke ? [['packageSmoke', first]] : launcher ? [['launcher', first]] : planningChat ? [['planningChat', master]] :
+    const scopes = smoke ? [['packageSmoke', first]] : launcher ? [['launcher', master]] : planningChat ? [['planningChat', master]] :
       chatIntake ? [['chatIntake', master]] : workerInput ? [['workerInput', first]] :
       projectRun ? [['projectRun', first], ['projectRunReopen', first]] :
       reviewPolicy ? [['reviewMaster', master], ['reviewWorktree', worktree]] :
       [['master', master], ['project', first], ['worktree', worktree], ['masterWithFolder', master]];
     const common = { AGENT_DASHBOARD_DATA_DIR: dataDir, AGENT_DASHBOARD_TEST_FIRST: first, AGENT_DASHBOARD_TEST_SECOND: second,
+      AGENT_DASHBOARD_TEST_WORKTREE: worktree,
       AGENT_DASHBOARD_TEST_RUNNER_RACE: root,
       AGENT_DASHBOARD_TEST_CLAUDE_STATE: claudeState, CLAUDE_CONFIG_DIR: claudeConfig,
       CODEX_HOME: path.join(root, 'codex-config') };
@@ -133,6 +150,9 @@ async function main() {
           'workbench.startupEditor': 'none', 'telemetry.telemetryLevel': 'off', 'window.restoreWindows': 'none', 'window.title': '${rootPath}',
           'files.simpleDialog.enable': true,
           'git.openRepositoryInParentFolders': 'never',
+          ...(launcher && { 'chat.disableAIFeatures': true, 'extensions.autoUpdate': false, 'extensions.autoCheckUpdates': false,
+            'chatgpt.cliExecutable': path.join(await fs.realpath(dataDir), 'bin', 'codex-sidebar'),
+            'extensions.confirmedUriHandlerExtensionIds': ['openai.chatgpt'] }),
           ...(chatIntake && { 'extensions.confirmedUriHandlerExtensionIds': ['local-agent-tools.agent-dashboard'] }),
           ...(planningChat && { 'window.dialogStyle': 'custom' })
         }));
@@ -147,6 +167,7 @@ async function main() {
         }
       }
       const launchArgs = [folder, '--user-data-dir', userData, '--extensions-dir', extensions, '--skip-welcome', '--disable-workspace-trust'];
+      if (launcher) launchArgs.push('--disable-extension', 'GitHub.copilot-chat');
       const env = { ...common, AGENT_DASHBOARD_TEST_SCOPE: scope, AGENT_DASHBOARD_TEST_WINDOW: folder,
         AGENT_DASHBOARD_TEST_UPDATED_VERSION: updatedVersion };
       if (scope === 'chatIntake') env.AGENT_DASHBOARD_TEST_PROFILE = userData;
@@ -161,13 +182,14 @@ async function main() {
         launchArgs.push('--remote-debugging-address=127.0.0.1', `--remote-debugging-port=${port}`);
         env.AGENT_DASHBOARD_TEST_UI_PORT = String(port);
       }
+      const developmentPaths = launcher ? [extensionDevelopmentPath, sidebarFixture] : [extensionDevelopmentPath];
       if (windows) {
         // Pass paths directly to the executable so cmd.exe never interprets them.
         execFileSync(vscodeExecutablePath, [...launchArgs, '--disable-updates', '--skip-release-notes',
-          '--extensionDevelopmentPath', extensionDevelopmentPath, '--extensionTestsPath', extensionTestsPath],
+          ...developmentPaths.map(directory => `--extensionDevelopmentPath=${directory}`), '--extensionTestsPath', extensionTestsPath],
         { stdio: 'inherit', env: { ...process.env, ...env }, timeout: 120000 });
       } else {
-        await runTests({ vscodeExecutablePath, extensionDevelopmentPath, extensionTestsPath, launchArgs, extensionTestsEnv: env });
+        await runTests({ vscodeExecutablePath, extensionDevelopmentPath: developmentPaths, extensionTestsPath, launchArgs, extensionTestsEnv: env });
       }
     }
 

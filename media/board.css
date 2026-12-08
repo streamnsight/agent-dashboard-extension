@@ -59,7 +59,7 @@ textarea { min-height: 78px; resize: vertical; }
 .lane-usage { flex-basis: 100%; color: var(--muted); font-size: 11px; margin: 0 5px; }
 .disclosure, .project-name, .text-button, .card-title, .close { border: 0; background: transparent; text-align: left; }
 .disclosure { padding: 0; width: 23px; text-align: center; color: var(--muted); font-size: 19px; }
-.project-name { font-size: inherit; font-weight: inherit; padding: 3px 5px; overflow-wrap: anywhere; }
+.project-name { color: var(--accent); font-size: inherit; font-weight: inherit; padding: 3px 5px; overflow-wrap: anywhere; }
 .planning-activity { font-size: 11px; color: var(--accent); padding-left: 3px; }
 .project-run-state { font-size: 11px; color: var(--green); }
 .project-run-state.held { color: var(--amber); }

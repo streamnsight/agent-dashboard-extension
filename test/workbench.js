@@ -1,3 +1,6 @@
+// Copyright (c) 2020-2022 Oracle and/or its affiliates. All rights reserved.
+// Licensed under the Universal Permissive License v 1.0 as shown at http://oss.oracle.com/licenses/upl.
+
 'use strict';
 
 const assert = require('node:assert/strict');
@@ -208,14 +211,95 @@ async function verifyReviewWorktree(runner, projectPath) {
   }
 }
 
-async function verifyLauncherSmoke(plan) {
+async function verifyBoardRouting(runner, first, second, worktree) {
   const browser = await connectWorkbench();
   try {
-    const page = browser.contexts().flatMap(context => context.pages()).find(candidate => candidate.url().startsWith('vscode-file:'));
-    assert.ok(page, 'the VS Code workbench is available');
-    await verifyBoardLaunchers(page, await vscode.workspace.openTextDocument(plan));
-    const { frame } = await findBoard(browser);
-    await frame.getByRole('button', { name: 'Start Runner', exact: true }).waitFor();
+    const master = browser.contexts().flatMap(context => context.pages()).find(page => page.url().startsWith('vscode-file:'));
+    assert.ok(master, 'the VS Code workbench is available');
+    const document = await vscode.workspace.openTextDocument(path.join(first, 'PLAN.md'));
+    await verifyBoardLaunchers(master, document);
+    const { frame: global } = await findBoard(browser, master, '');
+    await global.getByRole('button', { name: 'Start Runner', exact: true }).click();
+    await until(() => runner.health(), 'the runner did not start from the Global Board');
+    const site = await runner.call('register', { path: first, agent: 'codex' });
+    const empty = await runner.call('register', { path: second, agent: 'codex' });
+    const pinned = await runner.call('planning', { projectId: site.id });
+    assert.ok(pinned.id, 'the fixture has an existing pinned Codex chat');
+    await fs.writeFile(document.uri.fsPath, draft);
+    const { revision } = await runner.call('preview', { projectId: site.id });
+    await runner.call('publish', { projectId: site.id, revision });
+
+    const siteLane = lane(global, site.name);
+    await siteLane.getByRole('button', { name: 'Sample task', exact: true }).waitFor();
+    await capture(master, 'board-routing-global.png');
+    assert.equal(await siteLane.getByRole('button', { name: 'Open Project Window', exact: true }).count(), 0);
+    await siteLane.getByText('More', { exact: true }).click();
+    await siteLane.getByRole('button', { name: 'Open Plan', exact: true }).click();
+    await until(() => vscode.window.activeTextEditor?.document.uri.fsPath === document.uri.fsPath);
+    await verifyBoardLaunchers(master, document);
+
+    const showProject = async (page, project) => {
+      const { frame } = await findBoard(browser, page, project.id);
+      await frame.getByRole('heading', { name: project.name, level: 1, exact: true }).waitFor();
+      assert.equal(await frame.locator('body').getAttribute('data-project-id'), project.id);
+      const tabName = new RegExp(`^${project.name} Board\\b`);
+      await page.locator('.editor-group-container').first().getByRole('tab', { name: tabName, selected: true }).waitFor();
+      assert.equal(await page.getByRole('tab', { name: tabName }).count(), 1);
+      return frame;
+    };
+    const clickTitle = async (source, project, expected) => {
+      await source.bringToFront();
+      const { frame } = await findBoard(browser, source, '');
+      await lane(frame, project.name).getByRole('button', { name: project.name, exact: true }).click();
+      const page = await projectWindow(browser, project.path, source);
+      if (expected) assert.equal(page, expected, 'the existing folder window was reused');
+      await until(() => page.evaluate(() => document.hasFocus()), `VS Code did not focus ${project.name}`);
+      return { page, frame: await showProject(page, project) };
+    };
+    const verifyPinnedChat = async (page, opens) => {
+      await page.locator('[id="workbench.parts.auxiliarybar"]').waitFor();
+      await until(async () => {
+        for (const frame of page.frames()) {
+          const thread = frame.locator(`body[data-opens="${opens}"]`).getByText(pinned.id, { exact: true });
+          if (await thread.isVisible().catch(() => false)) return true;
+        }
+        return false;
+      }, 'the exact pinned chat did not open in the destination Codex sidebar');
+    };
+
+    const { page: sitePage } = await clickTitle(master, site);
+    await verifyPinnedChat(sitePage, 1);
+    await sitePage.keyboard.press('F1');
+    const picker = sitePage.locator('.quick-input-widget');
+    await picker.locator('input:visible').fill('>Agent Dashboard: Open Global Board');
+    await picker.getByText('Agent Dashboard: Open Global Board', { exact: true }).click();
+    const siteGlobal = (await findBoard(browser, sitePage, '')).frame;
+    await siteGlobal.getByRole('heading', { name: 'Global Board', level: 1, exact: true }).waitFor();
+
+    const { frame: siteBoard } = await clickTitle(master, site, sitePage);
+    await verifyPinnedChat(sitePage, 2);
+    await siteBoard.getByRole('button', { name: 'Sample task', exact: true }).waitFor();
+    await capture(sitePage, 'board-routing-project.png');
+    await siteBoard.getByRole('button', { name: 'Open Global Board', exact: true }).click();
+    const { page: emptyPage, frame: emptyBoard } = await clickTitle(sitePage, empty);
+    assert.equal(await emptyBoard.locator('article.card').count(), 0);
+    await emptyBoard.getByRole('button', { name: 'Planning Chat', exact: true }).waitFor();
+    await emptyBoard.getByRole('button', { name: 'Open Global Board', exact: true }).click();
+    await emptyPage.getByRole('tab', { name: /^Global Board\b/, selected: true }).waitFor();
+    await boardLauncher(emptyPage).click();
+    const reopened = await showProject(emptyPage, empty);
+    await capture(emptyPage, 'board-routing-empty.png');
+    await reopened.getByRole('button', { name: 'Open Global Board', exact: true }).click();
+    await clickTitle(emptyPage, site, sitePage);
+    await clickTitle(master, empty, emptyPage);
+    assert.equal((await runner.call('resolveProject', { path: site.path })).planningSession, pinned.id);
+    assert.equal((await runner.call('resolveProject', { path: empty.path })).planningSession || '', '');
+
+    await vscode.commands.executeCommand('vscode.openFolder', vscode.Uri.file(worktree), { forceNewWindow: true });
+    const worker = await projectWindow(browser, worktree);
+    await boardLauncher(worker).click();
+    await showProject(worker, site);
+    await capture(worker, 'board-routing-worktree.png');
   } finally {
     await browser.close();
   }
@@ -276,9 +360,12 @@ async function verifyPackageSmoke(runner, directory, version, previousVersion, u
   }
 }
 
+function boardLauncher(page) {
+  return page.locator('[id="workbench.parts.activitybar"]').getByRole('tab', { name: /^Agent Dashboard\b/ });
+}
+
 async function verifyBoardLaunchers(page, document) {
-  const activityBar = page.locator('[id="workbench.parts.activitybar"]');
-  const icon = activityBar.getByRole('tab', { name: /^Agent Dashboard\b/ });
+  const icon = boardLauncher(page);
   await icon.waitFor();
   assert.equal(await icon.count(), 1);
   for (let click = 0; click < 2; click++) {
@@ -855,13 +942,8 @@ async function verifyImportedApproval(frame, runner, browser, project) {
     webview.postMessage = postMessage;
   }
 
-  await lane(frame, project.name).getByRole('button', { name: 'Open Project Window', exact: true }).click();
+  await lane(frame, project.name).getByRole('button', { name: project.name, exact: true }).click();
   const projectPage = await projectWindow(browser, project.path);
-  await projectPage.bringToFront();
-  await projectPage.keyboard.press('F1');
-  const picker = projectPage.locator('.quick-input-widget');
-  await picker.locator('input:visible').fill('>Agent Dashboard: Open Board');
-  await picker.getByText('Agent Dashboard: Open Board', { exact: true }).click();
   const { frame: projectBoard } = await findBoard(browser, projectPage);
   await projectBoard.getByRole('button', { name: 'Open Global Board', exact: true }).waitFor();
 
@@ -1201,7 +1283,7 @@ async function projectWindow(browser, directory, source) {
     for (const page of browser.contexts().flatMap(context => context.pages())) {
       if (page === source || !page.url().startsWith('vscode-file:')) continue;
       const title = await page.title().catch(() => '');
-      if (title.replace(/^\[Extension Development Host\] /, '') === root) {
+      if (title.replace(/^\[Extension Development Host\] /, '').replace(/ \[Superuser\]$/, '') === root) {
         target = page;
         return true;
       }
@@ -1345,12 +1427,13 @@ async function publishPlan(frame, project) {
   await dialog.getByRole('button', { name: 'Close details' }).click();
 }
 
-async function findBoard(browser, targetPage) {
+async function findBoard(browser, targetPage, scope) {
+  const selector = scope === undefined ? 'main#board' : `body[data-project-id="${scope}"] main#board`;
   let result;
   await until(async () => {
     for (const page of targetPage ? [targetPage] : browser.contexts().flatMap(context => context.pages())) {
       for (const frame of page.frames()) {
-        if (await frame.locator('main#board').isVisible().catch(() => false)) {
+        if (await frame.locator(selector).isVisible().catch(() => false)) {
           result = { page, frame };
           return true;
         }
@@ -1377,7 +1460,7 @@ async function until(condition, message = 'the real VS Code webview did not load
 }
 
 module.exports = {
-  verifyLauncherSmoke, verifyChatIntakeWorkbench, verifyPackageSmoke, verifyWorkerInputWorkbench,
+  verifyBoardRouting, verifyChatIntakeWorkbench, verifyPackageSmoke, verifyWorkerInputWorkbench,
   verifyProjectRunWorkbench, verifyWorkbench, verifyPlanningReopen, verifyPlanningChatFailure,
   verifyReviewPolicy, verifyReviewWorktree, until, importedFixtureId
 };
