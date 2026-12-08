@@ -7,7 +7,8 @@ const vscode = require('vscode');
 const { Runner } = require('../extension/runner');
 const {
   verifyLauncherSmoke, verifyChatIntakeWorkbench, verifyPackageSmoke, verifyWorkerInputWorkbench,
-  verifyProjectRunWorkbench, verifyWorkbench, verifyPlanningReopen, verifyReviewPolicy, verifyReviewWorktree, until, importedFixtureId
+  verifyProjectRunWorkbench, verifyProjectAgentLimit, verifyWorkbench, verifyPlanningReopen,
+  verifyReviewPolicy, verifyReviewWorktree, until, importedFixtureId
 } = require('./workbench');
 
 async function run() {
@@ -63,6 +64,10 @@ async function run() {
     return;
   }
   const second = process.env.AGENT_DASHBOARD_TEST_SECOND;
+  if (scope === 'projectAgentLimit') {
+    await verifyProjectAgentLimit(runner, first, second);
+    return;
+  }
   if (scope === 'projectRun' || scope === 'projectRunReopen') {
     await verifyProjectRunWorkbench(runner, first, second, scope === 'projectRunReopen');
     return;

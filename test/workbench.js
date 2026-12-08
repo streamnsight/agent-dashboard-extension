@@ -19,6 +19,58 @@ function reviewSettingControl(page) {
   return page.locator(`.settings-editor [data-key="${reviewSetting}"]`).getByRole('checkbox');
 }
 
+async function verifyProjectAgentLimit(runner, first, second) {
+  const setting = 'agentDashboard.maximumConcurrentProjectAgents';
+  const browser = await connectWorkbench();
+  try {
+    await vscode.commands.executeCommand('agentDashboard.startRunner');
+    const site = await runner.call('register', { path: first, agent: 'claude' });
+    const tool = await runner.call('register', { path: second, agent: 'claude' });
+    const [siteFolder] = vscode.workspace.workspaceFolders;
+    const config = () => vscode.workspace.getConfiguration(undefined, siteFolder.uri);
+    const haveLimits = async (user, workspace, folder) => {
+      const board = await runner.call('board');
+      return board.projectAgentLimitDefault === user && board.projects[site.id].agentLimit.folder === folder &&
+        board.projects[site.id].agentLimit.workspace === workspace && board.projects[tool.id].agentLimit.workspace === workspace;
+    };
+
+    await vscode.commands.executeCommand('agentDashboard.openGlobalBoard');
+    const { page } = await findBoard(browser);
+    const row = page.locator(`.settings-editor [data-key="${setting}"]`);
+    const input = row.locator('input');
+    const byExtension = { query: '@ext:local-agent-tools.agent-dashboard' };
+    const bySetting = { query: `@id:${setting}` };
+    const setLimit = async value => {
+      await input.fill(String(value));
+      await input.press('Tab');
+    };
+
+    await vscode.commands.executeCommand('workbench.action.openSettings2', byExtension);
+    await row.getByText('Maximum Concurrent Project Agents', { exact: true }).waitFor();
+    assert.equal(await input.inputValue(), '0');
+    await setLimit(3);
+    await until(() => haveLimits(3, undefined, undefined), 'the native User limit did not synchronize');
+
+    await vscode.commands.executeCommand('workbench.action.openWorkspaceSettings', bySetting);
+    await page.locator('.settings-tabs-widget').getByRole('tab', { name: /Workspace|Dashboard/, selected: true }).waitFor();
+    await setLimit(2);
+    await until(() => haveLimits(3, 2, undefined), 'the native Workspace limit did not apply to both projects');
+
+    await vscode.commands.executeCommand('_workbench.action.openFolderSettings', siteFolder.uri);
+    await page.locator('.settings-tabs-widget .folder-settings.checked').getByText(siteFolder.name, { exact: true }).waitFor();
+    await setLimit(1);
+    await until(() => haveLimits(3, 2, 1), 'the native folder limit did not override the Workspace limit');
+
+    await config().update(setting, undefined, vscode.ConfigurationTarget.Workspace);
+    await until(() => haveLimits(3, undefined, 1), 'clearing the Workspace limit did not restore the User setting');
+    assert.equal(config().get(setting), 1);
+    assert.equal(vscode.workspace.getConfiguration(undefined, vscode.workspace.workspaceFolders[1].uri).get(setting), 3);
+    console.log('Native User, Workspace, and folder project limits passed');
+  } finally {
+    await browser.close();
+  }
+}
+
 async function verifyReviewPolicy(runner, first, second) {
   const browser = await connectWorkbench();
   try {
@@ -264,8 +316,10 @@ async function verifyPackageSmoke(runner, directory, version, previousVersion, u
     assert.equal(tasks[completedKey].deliverable, evidence);
     assert.deepEqual(settings, retainedSettings);
     const registered = { paused: false, ...projects[project.id] };
-    // Earlier VSIXs omit the review override and project run state.
-    if (registered.reviewPolicy && Object.keys(registered.reviewPolicy).length === 0) delete registered.reviewPolicy;
+    // Earlier VSIXs omit empty project overrides and project run state.
+    for (const setting of ['reviewPolicy', 'agentLimit']) {
+      if (registered[setting] && Object.keys(registered[setting]).length === 0) delete registered[setting];
+    }
     const state = { database, project: registered, queued: tasks[key], completed: tasks[completedKey], settings, claude: runtime.claude };
     if (previousVersion) {
       assert.deepEqual(state, JSON.parse(await fs.readFile(upgradeState, 'utf8')), 'the upgrade preserved stored board data and settings');
@@ -1344,5 +1398,6 @@ async function until(condition, message = 'the real VS Code webview did not load
 
 module.exports = {
   verifyLauncherSmoke, verifyChatIntakeWorkbench, verifyPackageSmoke, verifyWorkerInputWorkbench,
-  verifyProjectRunWorkbench, verifyWorkbench, verifyPlanningReopen, verifyReviewPolicy, verifyReviewWorktree, until, importedFixtureId
+  verifyProjectRunWorkbench, verifyProjectAgentLimit, verifyWorkbench, verifyPlanningReopen,
+  verifyReviewPolicy, verifyReviewWorktree, until, importedFixtureId
 };
