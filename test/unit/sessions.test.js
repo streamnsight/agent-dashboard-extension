@@ -2,6 +2,7 @@
 
 const assert = require('node:assert/strict');
 const { readFileSync } = require('node:fs');
+const path = require('node:path');
 const test = require('node:test');
 const { compileFunction } = require('node:vm');
 
@@ -71,12 +72,67 @@ test('a saved Codex CLI planning chat resumes by ID in its original directory', 
     },
     ViewColumn: { Beside: -2 }
   });
-  const session = { id: 'saved-thread', agent: 'codex', launcher: 'codex-cli', status: 'unknown', cwd: '/project/docs' };
-  const runtime = { codex: '/bin/codex' };
+  const session = { id: 'saved-thread', agent: 'codex', launcher: 'codex-cli', status: 'unknown', cwd: __dirname };
+  const runtime = { codex: process.execPath };
   const planning = { planning: true };
   assert.equal(await launcher.open({ ...session, status: 'active' }, runtime, planning), false);
   assert.equal(await launcher.open(session, runtime, planning), true);
   assert.deepEqual(launches.map(({ shellArgs, cwd }) => ({ shellArgs, cwd })), [{ shellArgs: ['resume', session.id], cwd: session.cwd }]);
+});
+
+test('Planning Chat checks the original directory, executable, and managed endpoint before creating a terminal', async () => {
+  const launcher = createLauncher({
+    window: { onDidCloseTerminal: () => ({ dispose() {} }), createTerminal: () => assert.fail('opened a terminal') }
+  });
+  const session = { id: 'pinned-thread', agent: 'codex', owned: true, cwd: __dirname };
+  const runtime = { codex: process.execPath, codexSocket: __filename };
+  const options = { planning: true };
+  await assert.rejects(launcher.open({ ...session, cwd: __filename }, runtime, options), /working directory is unavailable/);
+  await assert.rejects(launcher.open(session, { ...runtime, codex: path.join(__dirname, 'missing-codex') }, options), /executable is unavailable/);
+  await assert.rejects(launcher.open(session, runtime, options), /App Server socket is unavailable/);
+});
+
+test('an immediate Planning Chat terminal exit is reported even with code zero', async () => {
+  const launches = [];
+  const failures = [];
+  let closed;
+  const exit = { Unknown: 0, Process: 2, User: 3 };
+  const launcher = createLauncher({
+    window: {
+      onDidCloseTerminal: listener => { closed = listener; return { dispose() {} }; },
+      createTerminal(options) {
+        const terminal = { creationOptions: options, show() {} };
+        launches.push(terminal);
+        return terminal;
+      }
+    },
+    TerminalExitReason: exit,
+    ViewColumn: { Beside: -2 }
+  });
+  const session = { id: 'pinned-thread', agent: 'codex', status: 'idle', cwd: __dirname };
+  const options = { planning: true, onLaunchFailure: reason => failures.push(reason) };
+  for (const status of [{ code: 0, reason: exit.Process }, { reason: exit.User }]) {
+    assert.equal(await launcher.open(session, { codex: process.execPath }, options), true);
+    const terminal = launches.at(-1);
+    terminal.exitStatus = status;
+    closed(terminal);
+  }
+  assert.deepEqual(failures, ['The Codex terminal exited during startup (exit code 0).']);
+  assert.deepEqual(launches.map(terminal => terminal.creationOptions.shellArgs), [['resume', session.id], ['resume', session.id]]);
+});
+
+test('activating the Codex sidebar can establish the bridge before opening the pinned thread', async () => {
+  const calls = [];
+  const launcher = createLauncher({
+    window: { onDidCloseTerminal: () => ({ dispose() {} }), createTerminal: () => assert.fail('opened a terminal') },
+    workspace: { getConfiguration: () => ({ get: () => path.join(__dirname, 'bin', 'codex-sidebar') }) },
+    commands: { executeCommand: async (...args) => calls.push(args) },
+    Uri: { parse: uri => uri },
+    env: { uriScheme: 'vscode', asExternalUri: async uri => uri }
+  });
+  launcher.sharedCodex = async () => calls.some(([command]) => command === 'chatgpt.openSidebar');
+  assert.equal(await launcher.openManagedPlanningSidebar('pinned-thread', { dataDir: __dirname }), true);
+  assert.deepEqual(calls, [['chatgpt.openSidebar'], ['vscode.open', 'vscode://openai.chatgpt/local/pinned-thread']]);
 });
 
 test('a runner-owned Codex review falls back to board details while native IDE chats open in the sidebar', async () => {

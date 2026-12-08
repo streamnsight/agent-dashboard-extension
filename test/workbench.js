@@ -1160,6 +1160,40 @@ async function verifyPlanningReopen(runner, first) {
   }
 }
 
+async function verifyPlanningChatFailure(runner, first, runtime) {
+  const project = await runner.call('register', { path: first, agent: 'codex' });
+  const pinned = await runner.call('planning', { projectId: project.id });
+  const browser = await connectWorkbench();
+  const plans = frame => lane(frame, project.name).getByRole('button', { name: 'Planning Chat', exact: true });
+  const receipt = process.env.AGENT_DASHBOARD_TEST_PLANNING_RESUME;
+  const launches = async () => (await fs.readFile(receipt, 'utf8')).trim().split('\n').map(line => JSON.parse(line));
+  try {
+    await vscode.commands.executeCommand('agentDashboard.openGlobalBoard');
+    const { page, frame } = await findBoard(browser);
+    await plans(frame).click();
+    const target = await projectWindow(browser, project.path, page);
+    const failure = target.getByRole('dialog').filter({ hasText: 'Could not open Planning Chat.' });
+    await failure.getByText('The Codex terminal exited during startup (exit code 1).', { exact: true }).waitFor();
+    await failure.getByRole('button', { name: 'Retry', exact: true }).click();
+    await until(async () => (await launches()).length === 2, 'retry did not start the same Planning Chat');
+    const resume = { args: ['resume', '--remote', `unix://${runtime.codexSocket}`, pinned.id], cwd: project.path };
+    assert.deepEqual(await launches(), [resume, resume]);
+
+    await target.keyboard.press('F1');
+    const picker = target.locator('.quick-input-widget');
+    await picker.locator('input:visible').fill('>Agent Dashboard: Open Board');
+    await picker.getByText('Agent Dashboard: Open Board', { exact: true }).click();
+    const { frame: projectBoard } = await findBoard(browser, target);
+    await projectBoard.getByRole('button', { name: 'Open Global Board', exact: true }).waitFor();
+    await plans(projectBoard).click();
+    await target.locator('.editor-group-container.active .tab.active').getByText(pinned.title, { exact: true }).waitFor();
+    assert.deepEqual(await launches(), [resume, resume]);
+    assert.equal((await runner.call('resolveProject', { path: first })).planningSession, pinned.id);
+  } finally {
+    await browser.close();
+  }
+}
+
 async function projectWindow(browser, directory, source) {
   let target;
   const root = await fs.realpath(directory);
@@ -1344,5 +1378,6 @@ async function until(condition, message = 'the real VS Code webview did not load
 
 module.exports = {
   verifyLauncherSmoke, verifyChatIntakeWorkbench, verifyPackageSmoke, verifyWorkerInputWorkbench,
-  verifyProjectRunWorkbench, verifyWorkbench, verifyPlanningReopen, verifyReviewPolicy, verifyReviewWorktree, until, importedFixtureId
+  verifyProjectRunWorkbench, verifyWorkbench, verifyPlanningReopen, verifyPlanningChatFailure,
+  verifyReviewPolicy, verifyReviewWorktree, until, importedFixtureId
 };

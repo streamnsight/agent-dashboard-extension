@@ -216,6 +216,8 @@ func (api *localAPI) invoke(ctx context.Context, in apiRequest) (any, error) {
 		return nil, e.resetTokenBudget(ctx)
 	case "planning":
 		return e.Planning(ctx, in.ProjectID, in.Agent, in.SessionID, in.Instructions, in.Replace)
+	case "codexPlanningSession":
+		return e.codexPlanningSession(ctx, in.ProjectID, in.SessionID)
 	case "planningChoices":
 		return e.SessionsForPlanning(ctx, in.ProjectID, in.Path)
 	case "details":

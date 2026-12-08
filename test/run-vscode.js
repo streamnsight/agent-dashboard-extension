@@ -11,16 +11,16 @@ const { downloadAndUnzipVSCode, runTests, resolveCliPathFromVSCodeExecutablePath
 const { Runner } = require('../extension/runner');
 
 async function main() {
-  const flags = ['launcher', 'chat-intake', 'package-smoke', 'review-policy', 'worker-input', 'project-run'];
+  const flags = ['launcher', 'chat-intake', 'package-smoke', 'review-policy', 'worker-input', 'project-run', 'planning-chat'];
   const { values: { launcher, 'chat-intake': chatIntake, 'package-smoke': smoke,
-    'review-policy': reviewPolicy, 'worker-input': workerInput, 'project-run': projectRun }, positionals } = parseArgs({
+    'review-policy': reviewPolicy, 'worker-input': workerInput, 'project-run': projectRun, 'planning-chat': planningChat }, positionals } = parseArgs({
     options: Object.fromEntries(flags.map(flag => [flag, { type: 'boolean' }])),
     allowPositionals: true
   });
-  if ([launcher, chatIntake, smoke, reviewPolicy, workerInput, projectRun].filter(Boolean).length > 1 ||
+  if ([launcher, chatIntake, smoke, reviewPolicy, workerInput, projectRun, planningChat].filter(Boolean).length > 1 ||
       positionals.length > (launcher || chatIntake ? 1 : 2) ||
-      (smoke && !positionals.length) || ((reviewPolicy || workerInput || projectRun) && positionals.length)) {
-    throw new Error('Usage: test/run-vscode.js [--launcher | --chat-intake | --package-smoke | --review-policy | --worker-input | --project-run] [initial.vsix] [update.vsix]');
+      (smoke && !positionals.length) || ((reviewPolicy || workerInput || projectRun || planningChat) && positionals.length)) {
+    throw new Error('Usage: test/run-vscode.js [--launcher | --chat-intake | --package-smoke | --review-policy | --worker-input | --project-run | --planning-chat] [initial.vsix] [update.vsix]');
   }
   const [initialPackage, updatePackage] = positionals.map(filename => path.resolve(filename));
   const windows = process.platform === 'win32';
@@ -43,7 +43,8 @@ async function main() {
   const electronAsNode = process.env.ELECTRON_RUN_AS_NODE;
   delete process.env.ELECTRON_RUN_AS_NODE;
   process.env.AGENT_DASHBOARD_DATA_DIR = dataDir;
-  const runner = new Runner(sourcePath, () => ({ codex: workerInput ? codex : path.join(root, 'no-codex'), claude }));
+  const codexExecutable = workerInput || planningChat ? codex : path.join(root, 'no-codex');
+  const runner = new Runner(sourcePath, () => ({ codex: codexExecutable, claude }));
   let fixture, fixtureExited;
   try {
     const vscodeExecutablePath = process.env.VSCODE_EXECUTABLE_PATH || (smoke
@@ -64,7 +65,7 @@ async function main() {
     if (launcher) {
       await fs.mkdir(first);
       await fs.writeFile(path.join(first, 'PLAN.md'), '# Launcher smoke test\n');
-    } else if (workerInput) {
+    } else if (workerInput || planningChat) {
       await fs.mkdir(first);
       git(first, ['init', '-b', 'main']);
       git(first, ['-c', 'user.name=Dashboard test', '-c', 'user.email=dashboard-test@example.invalid',
@@ -86,7 +87,7 @@ async function main() {
       await fs.mkdir(path.join(worktree, '.vscode'));
       await fs.writeFile(path.join(worktree, '.vscode', 'settings.json'), '{"agentDashboard.requireReviewOfFinishedWork":true}');
     }
-    const scopes = smoke ? [['packageSmoke', first]] : launcher ? [['launcher', first]] :
+    const scopes = smoke ? [['packageSmoke', first]] : launcher ? [['launcher', first]] : planningChat ? [['planningChat', master]] :
       chatIntake ? [['chatIntake', master]] : workerInput ? [['workerInput', first]] :
       projectRun ? [['projectRun', first], ['projectRunReopen', first]] :
       reviewPolicy ? [['reviewMaster', master], ['reviewWorktree', worktree]] :
@@ -95,7 +96,7 @@ async function main() {
       AGENT_DASHBOARD_TEST_RUNNER_RACE: root,
       AGENT_DASHBOARD_TEST_CLAUDE_STATE: claudeState, CLAUDE_CONFIG_DIR: claudeConfig,
       CODEX_HOME: path.join(root, 'codex-config') };
-    if (!launcher && !chatIntake && !workerInput && !projectRun && !initialPackage && !reviewPolicy) {
+    if (!launcher && !chatIntake && !workerInput && !projectRun && !initialPackage && !reviewPolicy && !planningChat) {
       const peers = await Promise.allSettled([runWindow('peer1', first), runWindow('peer2', second)]);
       for (const peer of peers) if (peer.status === 'rejected') throw peer.reason;
     }
@@ -127,12 +128,13 @@ async function main() {
       await fs.mkdir(path.join(userData, 'User'), { recursive: true });
       if (!previousVersion && scope !== 'reviewWorktree') {
         await fs.writeFile(path.join(userData, 'User', 'settings.json'), JSON.stringify({
-          'agentDashboard.codexExecutable': workerInput ? codex : path.join(root, 'no-codex'),
+          'agentDashboard.codexExecutable': codexExecutable,
           'agentDashboard.claudeExecutable': claude,
           'workbench.startupEditor': 'none', 'telemetry.telemetryLevel': 'off', 'window.restoreWindows': 'none', 'window.title': '${rootPath}',
           'files.simpleDialog.enable': true,
           'git.openRepositoryInParentFolders': 'never',
-          ...(chatIntake && { 'extensions.confirmedUriHandlerExtensionIds': ['local-agent-tools.agent-dashboard'] })
+          ...(chatIntake && { 'extensions.confirmedUriHandlerExtensionIds': ['local-agent-tools.agent-dashboard'] }),
+          ...(planningChat && { 'window.dialogStyle': 'custom' })
         }));
       }
       let updatedVersion = '';
@@ -148,12 +150,13 @@ async function main() {
       const env = { ...common, AGENT_DASHBOARD_TEST_SCOPE: scope, AGENT_DASHBOARD_TEST_WINDOW: folder,
         AGENT_DASHBOARD_TEST_UPDATED_VERSION: updatedVersion };
       if (scope === 'chatIntake') env.AGENT_DASHBOARD_TEST_PROFILE = userData;
+      if (scope === 'planningChat') env.AGENT_DASHBOARD_TEST_PLANNING_RESUME = path.join(root, 'planning-resume.jsonl');
       if (scope === 'packageSmoke') {
         env.AGENT_DASHBOARD_TEST_RUNTIME_PATH = runtimePath;
         env.AGENT_DASHBOARD_TEST_PREVIOUS_VERSION = previousVersion;
         env.AGENT_DASHBOARD_TEST_UPGRADE_STATE = updatePackage ? upgradeState : '';
       }
-      if (['launcher', 'chatIntake', 'workerInput', 'projectRun', 'projectRunReopen', 'master', 'project', 'masterWithFolder', 'reviewMaster', 'reviewWorktree'].includes(scope)) {
+      if (['launcher', 'chatIntake', 'workerInput', 'planningChat', 'projectRun', 'projectRunReopen', 'master', 'project', 'masterWithFolder', 'reviewMaster', 'reviewWorktree'].includes(scope)) {
         const port = await loopbackPort();
         launchArgs.push('--remote-debugging-address=127.0.0.1', `--remote-debugging-port=${port}`);
         env.AGENT_DASHBOARD_TEST_UI_PORT = String(port);

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -53,6 +54,30 @@ func run(args []string) error {
 			return err
 		}
 		return os.WriteFile(os.Getenv("AGENT_DASHBOARD_TEST_CODEX_ARGS"), data, 0o600)
+	case "resume":
+		receipt := os.Getenv("AGENT_DASHBOARD_TEST_PLANNING_RESUME")
+		if receipt == "" {
+			return errors.New("unexpected Codex resume")
+		}
+		cwd, err := os.Getwd()
+		if err != nil {
+			return err
+		}
+		_, previous := os.Stat(receipt)
+		file, err := os.OpenFile(receipt, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o600)
+		if err != nil {
+			return err
+		}
+		err = json.NewEncoder(file).Encode(map[string]any{"args": args, "cwd": cwd})
+		_ = file.Close()
+		if err != nil {
+			return err
+		}
+		if os.IsNotExist(previous) {
+			return errors.New("fixture terminal failed during startup")
+		}
+		fmt.Println("Codex fixture resumed")
+		_ = bufio.NewScanner(os.Stdin).Scan()
 	default:
 		return errors.New("unexpected agent command")
 	}

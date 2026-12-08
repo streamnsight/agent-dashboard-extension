@@ -224,8 +224,7 @@ class Dashboard {
   }
 
   async newProject() {
-    const runtime = await this.requireRunner();
-    if (!runtime) return;
+    if (!await this.requireRunner()) return;
     const location = await vscode.window.showQuickPick([
       { label: 'Use an existing folder', existing: true }, { label: 'Create a project folder', existing: false }
     ], { title: 'New Project Plan' });
@@ -243,7 +242,7 @@ class Dashboard {
     if (!agent) return;
     if (!location.existing) await fs.mkdir(directory);
     const project = await this.runner.call('register', { path: directory, agent: agent.id });
-    return this.showEnrolledProject({ project, agent: agent.id }, runtime);
+    return this.showEnrolledProject({ project, agent: agent.id });
   }
 
   async adoptFromChat(uri) {
@@ -257,8 +256,7 @@ class Dashboard {
   }
 
   async adoptProject({ folder, preferredSession } = {}) {
-    const runtime = await this.requireRunner();
-    if (!runtime) return;
+    if (!await this.requireRunner()) return;
     const fromChat = Boolean(folder);
     folder ||= await this.chooseFolder('Select Project Folder');
     if (!folder) return;
@@ -271,7 +269,7 @@ class Dashboard {
     const project = await this.runner.call('register', { path: directory, agent: selection.agent });
     const instructions = await this.planningInstructions(project.path);
     await this.runner.call('planning', { ...selection, projectId: project.id, instructions });
-    return this.showEnrolledProject({ project, adopting: true }, runtime);
+    return this.showEnrolledProject({ project, adopting: true });
   }
 
   async chooseFolder(openLabel) {
@@ -281,7 +279,7 @@ class Dashboard {
     return folder?.scheme === 'file' ? folder.fsPath : undefined;
   }
 
-  async showEnrolledProject(pending, runtime) {
+  async showEnrolledProject(pending) {
     const { project } = pending;
     this.syncedReviewPolicy = undefined;
     await this.syncReviewPolicy();
@@ -298,7 +296,7 @@ class Dashboard {
         await this.context.workspaceState.update('pendingProjectPlan', undefined);
       }
     }
-    await this.openEnrolledPlan(pending, runtime);
+    await this.openEnrolledPlan(pending);
     return project;
   }
 
@@ -307,21 +305,20 @@ class Dashboard {
     if (!pending || !this.isMaster() || this.resumingProject) return;
     this.resumingProject = true;
     try {
-      const runtime = await this.runner.health();
-      if (runtime) {
+      if (await this.runner.health()) {
         await this.context.workspaceState.update('pendingProjectPlan', undefined);
-        await this.openEnrolledPlan(pending, runtime);
+        await this.openEnrolledPlan(pending);
       }
     } finally {
       this.resumingProject = false;
     }
   }
 
-  async openEnrolledPlan({ project, agent, adopting }, runtime) {
+  async openEnrolledPlan({ project, agent, adopting }) {
     if (adopting) return this.preview(await this.open(''), project.id);
     project = await this.resolvePlanningProject(project.path, project.id);
     const selection = await this.choosePlanning(project, { agent });
-    if (selection) await this.openPlanning(project, runtime, selection, { showPlan: true });
+    if (selection) await this.openPlanning(project, selection, { showPlan: true });
   }
 
   async openFile(filename, options) {
@@ -370,14 +367,17 @@ class Dashboard {
   }
 
   async planning(project, choose) {
-    const runtime = await this.runner.health();
-    if (!runtime) throw new Error('Start the runner to open the planning chat.');
-    project = await this.resolvePlanningProject(project.path, project.id);
-    const selection = await this.choosePlanning(project, { confirm: choose });
-    if (selection) await this.openPlanning(project, runtime, selection);
+    try {
+      if (!await this.runner.health()) throw new Error('Start the runner and retry.');
+      project = await this.resolvePlanningProject(project.path, project.id);
+      const selection = await this.choosePlanning(project, { confirm: choose });
+      if (selection) return this.openPlanning(project, selection);
+    } catch (error) {
+      return this.planningLaunchError(error.message, () => this.planning(project, choose));
+    }
   }
 
-  async choosePlanning(project, { confirm, title = `Pin a planning chat for ${project.name}`, agent, preferredSession } = {}) {
+  async choosePlanning(project, { confirm, title = `Pin a planning chat for ${project.name}`, agent, preferredSession, unavailableSession } = {}) {
     if (!confirm && project.planningSession) return {};
     const sessions = await this.runner.call('planningChoices', { projectId: project.id, path: project.path }) || [];
     if (!confirm && !sessions.length) return { agent };
@@ -393,7 +393,7 @@ class Dashboard {
       item.description = 'Originating Codex chat';
       items.unshift(item);
     }
-    if (project.planningSession) {
+    if (project.planningSession && !(project.planningAgent === 'codex' && project.planningSession === unavailableSession)) {
       const pinned = sessions.find(isPinned);
       items.unshift({ label: 'Use the pinned planning chat', description: pinned?.title,
         detail: `${pinned?.cwd || project.path} · ${project.planningSession}`,
@@ -412,14 +412,23 @@ class Dashboard {
     if (root.scheme === 'file') return fs.realpath(root.fsPath).catch(() => undefined);
   }
 
-  async openPlanning(project, runtime, selection, { showPlan, draftRequest } = {}) {
-    const request = { projectId: project.id, selection, showPlan, draftRequest };
+  async openPlanning(project, selection, { showPlan, draftRequest } = {}) {
+    const pinnedCodex = project.planningAgent === 'codex' && !selection.sessionId && !selection.replace ? project.planningSession : undefined;
+    const request = { projectId: project.id, pinnedCodex, selection, showPlan, draftRequest };
+    return this.routePlanning(project, request);
+  }
+
+  async routePlanning(project, request) {
     if (await this.projectWindowRoot() === project.path) {
-      return this.showPlanning(project, runtime, request);
+      return this.showPlanning(project, request);
     }
-    // VS Code focuses an existing folder window or opens it in a new extension host.
-    await this.runner.queueWindowOpen('planning', project.path, request);
-    await this.openFolder(project.path);
+    try {
+      // VS Code focuses an existing folder window or opens it in a new extension host.
+      await this.runner.queueWindowOpen('planning', project.path, request);
+      await this.openFolder(project.path);
+    } catch (error) {
+      return this.planningLaunchError(error.message, () => this.routePlanning(project, request));
+    }
   }
 
   async watchWindowOpens() {
@@ -433,6 +442,11 @@ class Dashboard {
       const resume = () => void this.guard(() => this.resumeWindowOpens());
       this.context.subscriptions.push(watcher, watcher.onDidCreate(resume), watcher.onDidChange(resume));
     }
+    const pending = this.context.workspaceState.get('planningReload');
+    if (pending) {
+      await this.context.workspaceState.update('planningReload', undefined);
+      if (pending.path === root) await this.showPlanning({ path: root }, pending.request);
+    }
     await this.resumeWindowOpens();
   }
 
@@ -445,10 +459,7 @@ class Dashboard {
     }
     const request = await this.runner.takeWindowOpen('planning', root);
     if (!request) return;
-    const runtime = await this.runner.health();
-    if (!runtime) throw new Error('Start the runner to open the planning chat.');
-    const project = await this.resolvePlanningProject(root, request.projectId);
-    await this.showPlanning(project, runtime, request);
+    await this.showPlanning({ path: root }, request);
   }
 
   watchReviewPolicy() {
@@ -506,19 +517,69 @@ class Dashboard {
     return project;
   }
 
-  async showPlanning(project, runtime, { selection, showPlan, draftRequest }) {
-    if (draftRequest) this.requireSavedPlan(project);
-    const instructions = await this.planningInstructions(project.path);
-    const session = await this.runner.call('planning', { ...selection, projectId: project.id, instructions });
-    if (showPlan) await this.openFile(path.join(project.path, 'PLAN.md'), { preview: false });
-    if (showPlan || session.id !== project.planningSession || selection.sessionId) await this.showPlanningInstructions(project);
-    if (draftRequest) await vscode.env.clipboard.writeText(`${draftRequest}\n\n${instructions}`);
-    const opened = await this.sessions.open(session, runtime, {
-      planning: true, projectPath: project.path, planningInstructions: instructions
-    }).catch(error => {
-      if (!draftRequest) throw error;
-      return false;
-    });
+  async showPlanning(project, request, terminal = false) {
+    const { selection, showPlan, draftRequest, pinnedCodex } = request;
+    const retry = () => this.showPlanning(project, request, terminal);
+    try {
+      const runtime = await this.runner.health();
+      if (!runtime) throw new Error('Start the runner and retry.');
+      project = await this.resolvePlanningProject(project.path, request.projectId);
+      if (draftRequest) this.requireSavedPlan(project);
+      const instructions = await this.planningInstructions(project.path);
+      request.session ??= pinnedCodex ? { agent: 'codex', id: pinnedCodex } :
+        await this.runner.call('planning', { ...selection, projectId: project.id, instructions });
+      let session = request.session;
+      if (session.agent === 'codex') {
+        session = await this.runner.call('codexPlanningSession', { projectId: project.id, sessionId: session.id });
+        if (!session) {
+          return this.planningLaunchError(`The pinned Codex chat ${request.session.id} is unavailable.`, retry, async () => {
+            const current = await this.resolvePlanningProject(project.path, project.id);
+            const choice = await this.choosePlanning(current, { confirm: true, unavailableSession: request.session.id });
+            if (choice) await this.openPlanning(current, choice, { showPlan, draftRequest });
+          });
+        }
+      }
+      if (showPlan) await this.openFile(path.join(project.path, 'PLAN.md'), { preview: false });
+      if (showPlan || session.id !== project.planningSession || selection.sessionId) await this.showPlanningInstructions(project);
+      if (draftRequest) await vscode.env.clipboard.writeText(`${draftRequest}\n\n${instructions}`);
+      if (!terminal && session.agent === 'codex' && session.owned && vscode.extensions.getExtension('openai.chatgpt')) {
+        const opened = await this.sessions.openManagedPlanningSidebar(session.id, runtime).catch(() => false);
+        if (opened) return this.planningOpened(session, true, draftRequest);
+        if (codexBundle) return this.reconnectPlanningSidebar(project, request, runtime);
+      }
+      const opened = await this.sessions.open(session, runtime, {
+        planning: true, terminal, projectPath: project.path, planningInstructions: instructions,
+        onLaunchFailure: session.agent === 'codex' ? reason => this.guard(() => this.planningLaunchError(reason, retry)) : undefined
+      });
+      this.planningOpened(session, opened, draftRequest);
+    } catch (error) {
+      return this.planningLaunchError(error.message, retry);
+    }
+  }
+
+  async reconnectPlanningSidebar(project, request, runtime) {
+    const configured = this.sessions.configuredCodexSidebar(runtime);
+    const reload = configured ? 'Reload Window' : 'Connect Sidebar';
+    const action = await vscode.window.showWarningMessage(
+      'This window’s Codex sidebar is separate from the runner.',
+      { modal: true, detail: 'Connect the sidebar to the runner’s Codex App Server to open the pinned Planning Chat here.' },
+      reload, 'Open in Terminal');
+    if (action === 'Open in Terminal') return this.showPlanning(project, request, true);
+    if (action !== reload) return;
+    const save = () => this.context.workspaceState.update('planningReload', { path: project.path, request });
+    if (!configured) return this.configureCodexSidebar(save);
+    await save();
+    await vscode.commands.executeCommand('workbench.action.reloadWindow');
+  }
+
+  async planningLaunchError(reason, retry, chooseChat) {
+    const actions = chooseChat ? ['Retry', 'Choose Chat'] : ['Retry'];
+    const action = await vscode.window.showErrorMessage('Could not open Planning Chat.', { modal: true, detail: reason }, ...actions);
+    if (action === 'Retry') return retry();
+    if (action === 'Choose Chat') return chooseChat();
+  }
+
+  planningOpened(session, opened, draftRequest) {
     if (opened) {
       if (draftRequest) void vscode.window.showInformationMessage('Paste the copied request into the planning chat. Run Check Plan after the draft is saved.');
       return;
@@ -544,8 +605,6 @@ class Dashboard {
       return;
     }
     if (!plan.issues.length && plan.tasks.length) return;
-    const runtime = await this.runner.health();
-    if (!runtime) throw new Error('Start the runner to open the planning chat.');
     this.requireSavedPlan(project);
     project = await this.resolvePlanningProject(project.path, project.id);
     const selection = project.planningSession ? {} : await this.choosePlanning(project, {
@@ -561,7 +620,7 @@ class Dashboard {
       'If an item needs a decision or its status or scope is unclear, keep it visible with a specific Hold reason. Keep completed work in the project history and use only supported criteria and prerequisites. If you find no work to import, explain the gap in this chat and keep a valid empty Tasks section.',
       'On a retry, leave an already valid, populated task list intact. Save the draft and tell me to use Check Plan to review it. This request covers drafting only. Leave publication and dispatch to me.'
     ].join('\n\n');
-    await this.openPlanning(project, runtime, selection, { draftRequest: request });
+    await this.openPlanning(project, selection, { draftRequest: request });
   }
 
   requireSavedPlan(project) {
@@ -638,7 +697,7 @@ class Dashboard {
     }
   }
 
-  async configureCodexSidebar() {
+  async configureCodexSidebar(beforeReload) {
     if (!codexBundle) throw new Error('On Windows, open managed Codex sessions with Open in Terminal or Review.');
     const codex = vscode.extensions.getExtension('openai.chatgpt');
     if (!codex) throw new Error('Install the official Codex VS Code extension to connect its sidebar.');
@@ -675,6 +734,7 @@ class Dashboard {
       await this.context.globalState.update(restoreKey, previous);
       await config.update('cliExecutable', launcher, vscode.ConfigurationTarget.Global);
     }
+    await beforeReload?.();
     await vscode.commands.executeCommand('workbench.action.reloadWindow');
   }
 
