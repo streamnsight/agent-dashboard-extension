@@ -139,6 +139,7 @@ function renderBoard() {
 
   const pageScroll = document.scrollingElement.scrollTop;
   const focusedHandle = document.activeElement?.dataset.laneResize;
+  const focusedRunControl = document.activeElement?.dataset?.projectRun;
   for (const grid of root.querySelectorAll('.columns')) {
     laneScroll.set(grid.dataset.lane, {
       left: grid.scrollLeft,
@@ -180,6 +181,7 @@ function renderBoard() {
   }
   document.scrollingElement.scrollTop = pageScroll;
   if (focusedHandle !== undefined) findResizeHandle(focusedHandle)?.focus({ preventScroll: true });
+  else if (focusedRunControl) root.querySelector(`[data-project-run="${focusedRunControl}"]`)?.focus({ preventScroll: true });
 }
 
 function lane(project, tasks, collapsible) {
@@ -202,6 +204,12 @@ function lane(project, tasks, collapsible) {
   const name = node('h2', '', project.id ? undefined : project.name);
   if (project.id) name.append(button(project.name, () => send('plan', { projectId: project.id }), 'project-name'));
   label.append(name);
+  const hasRunState = Object.hasOwn(project, 'paused');
+  if (hasRunState) {
+    const pausing = state.projectPausing?.[project.id];
+    label.append(node('span', `project-run-state ${project.paused ? 'held' : ''}`,
+      pausing ? `Pausing · ${pausing}` : project.paused ? 'Paused' : 'Running'));
+  }
   const planningSession = project.planningSession && state.sessions[`${project.planningAgent}:${project.planningSession}`];
   if (planningSession?.status === 'active' || planningSession?.status === 'waiting') {
     label.append(node('span', 'planning-activity', planningSession.status === 'active' ? 'Planning active' : 'Planning needs input'));
@@ -214,6 +222,12 @@ function lane(project, tasks, collapsible) {
   }
   if (project.id) {
     const actions = node('div', 'actions lane-actions');
+    if (hasRunState) {
+      const action = button(project.paused ? 'Run' : 'Pause',
+        () => send('projectRunState', { projectId: project.id, paused: !project.paused }));
+      action.dataset.projectRun = project.id;
+      actions.append(action);
+    }
     actions.append(button('Planning Chat', () => send('planning', { projectId: project.id })),
       button('Check Plan', () => send('preview', { projectId: project.id })));
     if (!projectId) actions.append(button('Open Project Window', () => send('projectWindow', { projectId: project.id })));

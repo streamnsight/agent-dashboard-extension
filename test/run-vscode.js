@@ -11,13 +11,14 @@ const { downloadAndUnzipVSCode, runTests, resolveCliPathFromVSCodeExecutablePath
 const { Runner } = require('../extension/runner');
 
 async function main() {
-  const { values: { launcher, 'chat-intake': chatIntake, 'package-smoke': smoke, 'worker-input': workerInput }, positionals } = parseArgs({
-    options: { launcher: { type: 'boolean' }, 'chat-intake': { type: 'boolean' }, 'package-smoke': { type: 'boolean' }, 'worker-input': { type: 'boolean' } },
+  const { values: { launcher, 'chat-intake': chatIntake, 'package-smoke': smoke, 'worker-input': workerInput, 'project-run': projectRun }, positionals } = parseArgs({
+    options: { launcher: { type: 'boolean' }, 'chat-intake': { type: 'boolean' }, 'package-smoke': { type: 'boolean' },
+      'worker-input': { type: 'boolean' }, 'project-run': { type: 'boolean' } },
     allowPositionals: true
   });
-  if ([launcher, chatIntake, smoke, workerInput].filter(Boolean).length > 1 || positionals.length > (launcher || chatIntake ? 1 : 2) ||
-      (smoke && !positionals.length) || (workerInput && positionals.length)) {
-    throw new Error('Usage: test/run-vscode.js [--launcher | --chat-intake | --package-smoke | --worker-input] [initial.vsix] [update.vsix]');
+  if ([launcher, chatIntake, smoke, workerInput, projectRun].filter(Boolean).length > 1 || positionals.length > (launcher || chatIntake ? 1 : 2) ||
+      (smoke && !positionals.length) || ((workerInput || projectRun) && positionals.length)) {
+    throw new Error('Usage: test/run-vscode.js [--launcher | --chat-intake | --package-smoke | --worker-input | --project-run] [initial.vsix] [update.vsix]');
   }
   const [initialPackage, updatePackage] = positionals.map(filename => path.resolve(filename));
   const windows = process.platform === 'win32';
@@ -27,7 +28,7 @@ async function main() {
   const extensionTestsPath = path.join(__dirname, 'vscode.js');
   const dataDir = path.join(root, 'state');
   const master = path.join(dataDir, 'Dashboard.code-workspace');
-  const first = path.join(root, 'site');
+  const first = path.join(root, smoke ? 'project with spaces' : 'site');
   const second = path.join(root, 'elsewhere', 'tool');
   const worktree = path.join(root, 'site-worktree');
   const extensions = path.join(root, 'extensions');
@@ -35,6 +36,7 @@ async function main() {
   const codex = path.join(root, windows ? 'codex-fixture.exe' : 'codex-fixture');
   const claudeConfig = path.join(root, 'claude-config');
   const claudeState = path.join(root, 'claude-state.json');
+  const upgradeState = path.join(root, 'package-upgrade.json');
   const prior = process.env.AGENT_DASHBOARD_DATA_DIR;
   const electronAsNode = process.env.ELECTRON_RUN_AS_NODE;
   delete process.env.ELECTRON_RUN_AS_NODE;
@@ -75,15 +77,17 @@ async function main() {
       ]);
     } else if (!smoke) {
       await prepareWorkflow();
+      if (projectRun) await fs.writeFile(claudeState, '[]');
     }
     const scopes = smoke ? [['packageSmoke', first]] : launcher ? [['launcher', first]] :
       chatIntake ? [['chatIntake', master]] : workerInput ? [['workerInput', first]] :
+      projectRun ? [['projectRun', first], ['projectRunReopen', first]] :
       [['master', master], ['project', first], ['worktree', worktree], ['masterWithFolder', master]];
     const common = { AGENT_DASHBOARD_DATA_DIR: dataDir, AGENT_DASHBOARD_TEST_FIRST: first, AGENT_DASHBOARD_TEST_SECOND: second,
       AGENT_DASHBOARD_TEST_RUNNER_RACE: root,
       AGENT_DASHBOARD_TEST_CLAUDE_STATE: claudeState, CLAUDE_CONFIG_DIR: claudeConfig,
       CODEX_HOME: path.join(root, 'codex-config') };
-    if (!launcher && !chatIntake && !workerInput && !initialPackage) {
+    if (!launcher && !chatIntake && !workerInput && !projectRun && !initialPackage) {
       const peers = await Promise.allSettled([runWindow('peer1', first), runWindow('peer2', second)]);
       for (const peer of peers) if (peer.status === 'rejected') throw peer.reason;
     }
@@ -100,14 +104,16 @@ async function main() {
       console.log(`Testing VS Code ${scope} window`);
       const userData = path.join(root, `profile-${scope}`);
       await fs.mkdir(path.join(userData, 'User'), { recursive: true });
-      await fs.writeFile(path.join(userData, 'User', 'settings.json'), JSON.stringify({
-        'agentDashboard.codexExecutable': workerInput ? codex : path.join(root, 'no-codex'),
-        'agentDashboard.claudeExecutable': claude,
-        'workbench.startupEditor': 'none', 'telemetry.telemetryLevel': 'off', 'window.restoreWindows': 'none', 'window.title': '${rootPath}',
-        'files.simpleDialog.enable': true,
-        'git.openRepositoryInParentFolders': 'never',
-        ...(chatIntake && { 'extensions.confirmedUriHandlerExtensionIds': ['local-agent-tools.agent-dashboard'] })
-      }));
+      if (!previousVersion) {
+        await fs.writeFile(path.join(userData, 'User', 'settings.json'), JSON.stringify({
+          'agentDashboard.codexExecutable': workerInput ? codex : path.join(root, 'no-codex'),
+          'agentDashboard.claudeExecutable': claude,
+          'workbench.startupEditor': 'none', 'telemetry.telemetryLevel': 'off', 'window.restoreWindows': 'none', 'window.title': '${rootPath}',
+          'files.simpleDialog.enable': true,
+          'git.openRepositoryInParentFolders': 'never',
+          ...(chatIntake && { 'extensions.confirmedUriHandlerExtensionIds': ['local-agent-tools.agent-dashboard'] })
+        }));
+      }
       let updatedVersion = '';
       if (scope === 'masterWithFolder') {
         await fs.writeFile(master, JSON.stringify({ folders: [{ path: first }] }));
@@ -124,8 +130,9 @@ async function main() {
       if (scope === 'packageSmoke') {
         env.AGENT_DASHBOARD_TEST_RUNTIME_PATH = runtimePath;
         env.AGENT_DASHBOARD_TEST_PREVIOUS_VERSION = previousVersion;
+        env.AGENT_DASHBOARD_TEST_UPGRADE_STATE = updatePackage ? upgradeState : '';
       }
-      if (['launcher', 'chatIntake', 'workerInput', 'master', 'project', 'masterWithFolder'].includes(scope)) {
+      if (['launcher', 'chatIntake', 'workerInput', 'projectRun', 'projectRunReopen', 'master', 'project', 'masterWithFolder'].includes(scope)) {
         const port = await loopbackPort();
         launchArgs.push('--remote-debugging-address=127.0.0.1', `--remote-debugging-port=${port}`);
         env.AGENT_DASHBOARD_TEST_UI_PORT = String(port);

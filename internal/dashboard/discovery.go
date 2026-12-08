@@ -82,6 +82,9 @@ func (e *Engine) applySnapshot(ctx context.Context, snapshot providerSnapshot) e
 					}
 					fallthrough
 				case phaseActive, phaseWaiting:
+					if run.ProjectPauseTurn != "" && run.Phase == phaseActive {
+						continue
+					}
 					run.Phase, run.Updated = phaseUncertain, nowMillis()
 					task.Status, task.ReviewKind, task.Reason = Review, "interrupted", "Session status is unknown. Open the recorded session to inspect it."
 					if session := state.Sessions[sessionKey(run.Agent, run.SessionID)]; session != nil {
@@ -279,7 +282,15 @@ func observeRun(state *State, task *Task, run *Run, session Session, projectID s
 		delete(state.Sessions, sessionKey(run.Agent, run.SessionID))
 		run.SessionID = session.ID
 	}
-	state.Sessions[sessionKey(session.Agent, session.ID)] = &session
+	key := sessionKey(session.Agent, session.ID)
+	if run.ProjectPauseTurn != "" && (run.Phase == phasePaused || run.Phase == phaseStarting) &&
+		(session.TurnID == run.ProjectPauseTurn || session.TurnID == "") && session.Status == SessionActive {
+		// A poll that began before the interruption can race its completion.
+		if previous := state.Sessions[key]; previous != nil && previous.TurnInterrupted && previous.TurnID == run.ProjectPauseTurn {
+			return nil
+		}
+	}
+	state.Sessions[key] = &session
 	updateRunFromSession(state, task, run, session)
 	return nil
 }
@@ -315,6 +326,36 @@ func updateRunFromSession(state *State, task *Task, run *Run, session Session) {
 	}
 	repair := run.currentRepair()
 	observed := session.taskStatus()
+	if run.ProjectPauseTurn != "" {
+		if session.TurnID != "" && session.TurnID != run.ProjectPauseTurn {
+			run.ProjectPauseTurn = ""
+		} else {
+			switch run.Phase {
+			case phasePaused:
+				return
+			case phaseStarting:
+				// Only a different native turn can confirm delivery of a resume.
+				if run.StartRequested && nowMillis()-run.Updated >= 45000 {
+					run.Phase, run.Updated = phaseUncertain, nowMillis()
+					task.Status, task.ReviewKind, task.Reason = Review, "interrupted", "Could not confirm resume. Open the recorded session."
+				}
+				return
+			case phaseUncertain:
+				return
+			}
+			if observed == SessionFailed && session.TurnInterrupted && session.TurnID == run.ProjectPauseTurn {
+				run.Phase, run.Updated, run.StartRequested = phasePaused, max(nowMillis(), run.Updated+1), false
+				task.Status, task.ReviewKind, task.Reason, task.RetryAt = InProgress, "", "", 0
+				return
+			}
+			if observed == SessionUnknown {
+				return
+			}
+			if session.TurnID == run.ProjectPauseTurn && (observed == SessionDone || observed == SessionFailed) {
+				run.ProjectPauseTurn = ""
+			}
+		}
+	}
 	if repair != nil && (observed == SessionDone || observed == SessionIdle || observed == SessionFailed) {
 		if repair.State == repairSent || (repair.State == repairManual &&
 			(run.Phase == phaseActive || run.Phase == phaseWaiting || session.Updated > repair.SessionUpdated)) {
@@ -340,7 +381,8 @@ func updateRunFromSession(state *State, task *Task, run *Run, session Session) {
 		if run.Phase == phasePreparing || run.Phase == phaseSetup {
 			return
 		}
-		if run.Phase == phaseStarting && !(run.Agent == ClaudeAgent && session.Status == SessionDone) {
+		if run.Phase == phaseStarting && !(session.Status == SessionDone &&
+			(run.Agent == ClaudeAgent || (run.StartRequested && session.TurnID != ""))) {
 			if nowMillis()-run.Updated < 45000 {
 				return
 			}

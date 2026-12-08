@@ -202,7 +202,7 @@ func (e *Engine) acceptIntegratedReviews(ctx context.Context) {
 		run := state.Runs[task.RunID]
 		project := state.Projects[task.ProjectID]
 		if task.Status != Review || task.ReviewKind != "final" || !hasTaskWorktree(run) ||
-			project == nil || project.coordinates() || run.currentProjectReview() != nil ||
+			project == nil || project.Paused || project.coordinates() || run.currentProjectReview() != nil ||
 			run.Base == "" || len(run.ApprovalRepairs) != 0 {
 			continue
 		}
@@ -228,7 +228,7 @@ func (e *Engine) acceptIntegratedReviews(ctx context.Context) {
 			continue
 		}
 		_ = e.accept(ctx, task.Key, acceptance{
-			RunID: run.ID, RunUpdated: &run.Updated, Commit: commit, Handoff: details.HandoffDraft,
+			RunID: run.ID, RunUpdated: &run.Updated, Commit: commit, Handoff: details.HandoffDraft, automatic: true,
 		})
 	}
 }

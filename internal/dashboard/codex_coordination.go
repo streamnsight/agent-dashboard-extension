@@ -116,6 +116,9 @@ func (e *Engine) sendCoordination(ctx context.Context, dispatch coordinationDisp
 			turn := project.coordinationTurn()
 			key := sessionKey(CodexAgent, session.ID)
 			_, _, occupied := activeCounts(*state)
+			if project != nil && project.Paused {
+				return errProjectPaused
+			}
 			if turn == nil || turn.ID != dispatch.Turn.ID || turn.Phase != coordinationReserved ||
 				project.PlanningSession != session.ID || !state.Settings.DispatchEnabled ||
 				!state.Providers[CodexAgent].Ready || state.tokenBudgetHold(CodexAgent) != "" ||

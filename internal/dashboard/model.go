@@ -32,6 +32,7 @@ type Project struct {
 	Name                  string               `json:"name"`
 	Path                  string               `json:"path"`
 	DefaultAgent          string               `json:"defaultAgent"`
+	Paused                bool                 `json:"paused"`
 	IntegrationBranch     string               `json:"integrationBranch,omitempty"`
 	Revision              string               `json:"revision,omitempty"`
 	PlanningAgent         string               `json:"planningAgent,omitempty"`
@@ -89,6 +90,9 @@ type Run struct {
 	AcceptedAt     int64                `json:"acceptedAt,omitempty"`
 	TokensUsed     int64                `json:"tokensUsed,omitempty"`
 
+	// Retain the interrupted native turn until the original session advances.
+	ProjectPauseTurn string `json:"projectPauseTurn,omitempty"`
+
 	ApprovalRepairs []approvalRepair `json:"approvalRepairs,omitempty"`
 	ProjectReviews  []projectReview  `json:"projectReviews,omitempty"`
 
@@ -115,7 +119,9 @@ type Session struct {
 	FromHook     bool   `json:"fromHook,omitempty"`
 	QuotaLimited bool   `json:"quotaLimited,omitempty"`
 
-	Input *codexInput `json:"input,omitempty"`
+	Input           *codexInput `json:"input,omitempty"`
+	TurnID          string      `json:"turnId,omitempty"`
+	TurnInterrupted bool        `json:"turnInterrupted,omitempty"`
 }
 
 const (

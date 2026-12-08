@@ -5,7 +5,8 @@ const fs = require('node:fs/promises');
 const path = require('node:path');
 const vscode = require('vscode');
 const { Runner } = require('../extension/runner');
-const { verifyLauncherSmoke, verifyChatIntakeWorkbench, verifyPackageSmoke, verifyWorkerInputWorkbench, verifyWorkbench, verifyPlanningReopen, until, importedFixtureId } = require('./workbench');
+const { verifyLauncherSmoke, verifyChatIntakeWorkbench, verifyPackageSmoke, verifyWorkerInputWorkbench, verifyProjectRunWorkbench,
+  verifyWorkbench, verifyPlanningReopen, until, importedFixtureId } = require('./workbench');
 
 async function run() {
   const workspace = vscode.workspace.workspaceFile || vscode.workspace.workspaceFolders?.[0]?.uri;
@@ -36,7 +37,8 @@ async function run() {
     // The installed extension and its runner can find Git, but no build tools.
     process.env.PATH = process.env.AGENT_DASHBOARD_TEST_RUNTIME_PATH;
     try {
-      await verifyPackageSmoke(runner, first, extension.packageJSON.version, process.env.AGENT_DASHBOARD_TEST_PREVIOUS_VERSION);
+      await verifyPackageSmoke(runner, first, extension.packageJSON.version, process.env.AGENT_DASHBOARD_TEST_PREVIOUS_VERSION,
+        process.env.AGENT_DASHBOARD_TEST_UPGRADE_STATE);
     } finally {
       process.env.PATH = originalPath;
     }
@@ -59,6 +61,10 @@ async function run() {
     return;
   }
   const second = process.env.AGENT_DASHBOARD_TEST_SECOND;
+  if (scope === 'projectRun' || scope === 'projectRunReopen') {
+    await verifyProjectRunWorkbench(runner, first, second, scope === 'projectRunReopen');
+    return;
+  }
   if (scope === 'chatIntake') {
     await vscode.commands.executeCommand('agentDashboard.startRunner');
     await verifyChatIntakeWorkbench(runner, first, second);

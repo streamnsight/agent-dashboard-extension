@@ -41,7 +41,7 @@ func (s *Store) Register(ctx context.Context, dir, agent string) (Project, error
 		return Project{}, fmt.Errorf("create plan: %w", err)
 	}
 	id := revisionOf([]byte(root))[:20]
-	proposed := Project{ID: id, Name: filepath.Base(root), Path: root, DefaultAgent: agent, IntegrationBranch: defaultIntegration(ctx, root)}
+	proposed := Project{ID: id, Name: filepath.Base(root), Path: root, DefaultAgent: agent, Paused: true, IntegrationBranch: defaultIntegration(ctx, root)}
 	if state.Projects[id] == nil {
 		state.Projects[id] = &proposed
 	}

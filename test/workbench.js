@@ -26,7 +26,7 @@ async function verifyLauncherSmoke(plan) {
   }
 }
 
-async function verifyPackageSmoke(runner, directory, version, previousVersion) {
+async function verifyPackageSmoke(runner, directory, version, previousVersion, upgradeState) {
   assert.equal(await runner.health(), null, 'there is no runner before opening the board');
   const board = await vscode.commands.executeCommand('agentDashboard.openGlobalBoard');
   assert.ok(board, 'the installed extension opened its webview');
@@ -41,16 +41,41 @@ async function verifyPackageSmoke(runner, directory, version, previousVersion) {
     : await runner.call('register', { path: directory, agent: 'claude' });
   assert.ok(project, 'the board has the test project');
   assert.equal(project.integrationBranch, 'main', 'the runner used Git to register the test project');
+  const key = `${project.id}:TEST-01`;
+  const completedKey = `${project.id}:TEST-02`;
+  const retainedSettings = { maxConcurrent: 7, dispatchEnabled: false, tokenLimit: 12345, allowCodexWorkspaceCredits: false };
+  const evidence = 'Verified the initial project commit.';
+  const commit = upgradeState && execFileSync('git', ['rev-parse', 'HEAD'], { cwd: directory, encoding: 'utf8' }).trim();
   if (previousVersion) {
     assert.notEqual(runtime.version, previousVersion, 'the updated VSIX starts its own runner');
   } else {
-    await fs.writeFile(path.join(directory, 'PLAN.md'), draft);
+    const history = '\n### TEST-02 Earlier task\n\nRecorded before upgrading.\n\n#### Acceptance criteria\n- The initial project commit is on main.\n';
+    await fs.writeFile(path.join(directory, 'PLAN.md'), upgradeState ? draft + history : draft);
     const { revision } = await runner.call('preview', { projectId: project.id });
     await runner.call('publish', { projectId: project.id, revision });
+    if (upgradeState) {
+      await runner.call('recordCompleted', { taskKey: completedKey, revision, commit, deliverable: evidence });
+      await runner.call('settings', { settings: retainedSettings });
+    }
   }
-  const key = `${project.id}:TEST-01`;
   await until(() => board.state?.providers?.claude?.ready && board.state.tasks?.[key]?.status === 'todo',
     'the board did not load the native agent status and published task');
+  if (upgradeState) {
+    const { settings, projects, tasks } = await runner.call('board');
+    const database = path.join(runtime.dataDir, 'dashboard.sqlite');
+    assert.ok((await fs.stat(database)).isFile(), 'the runner has a SQLite database');
+    assert.equal(tasks[completedKey]?.status, 'done');
+    assert.equal(tasks[completedKey].integration, commit);
+    assert.equal(tasks[completedKey].deliverable, evidence);
+    assert.deepEqual(settings, retainedSettings);
+    const state = { database, project: projects[project.id], queued: tasks[key], completed: tasks[completedKey], settings, claude: runtime.claude };
+    if (previousVersion) {
+      assert.deepEqual(state, JSON.parse(await fs.readFile(upgradeState, 'utf8')), 'the upgrade preserved stored board data and settings');
+      console.log(`Installed VSIX upgrade ${previousVersion} to ${version} preserved the database, project path, task history and settings`);
+    } else {
+      await fs.writeFile(upgradeState, JSON.stringify(state));
+    }
+  }
 }
 
 async function verifyBoardLaunchers(page, document) {
@@ -101,6 +126,7 @@ async function verifyWorkerInputWorkbench(runner, directory, socket) {
   const project = await runner.call('register', { path: directory, agent: 'codex' });
   const { revision } = await runner.call('preview', { projectId: project.id });
   await runner.call('publish', { projectId: project.id, revision });
+  await runner.call('projectRunState', { projectId: project.id, paused: false });
   await runner.call('settings', { settings: { maxConcurrent: 1, dispatchEnabled: true } });
   const key = `${project.id}:TEST-01`;
   const browser = await connectWorkbench();
@@ -182,6 +208,97 @@ async function verifyWorkerInputWorkbench(runner, directory, socket) {
   }
 }
 
+async function verifyProjectRunWorkbench(runner, first, second, reopened) {
+  const runtime = await vscode.commands.executeCommand('agentDashboard.startRunner');
+  const projects = [];
+  for (const directory of [first, second]) {
+    const project = reopened
+      ? await runner.call('resolveProject', { path: directory })
+      : await runner.call('register', { path: directory, agent: 'claude' });
+    projects.push(project);
+    if (!reopened) {
+      assert.equal(project.paused, true);
+      await fs.writeFile(path.join(directory, 'PLAN.md'), draft);
+      const { revision } = await runner.call('preview', { projectId: project.id });
+      await runner.call('publish', { projectId: project.id, revision });
+    }
+  }
+  const [site, tool] = projects;
+  const siteKey = `${site.id}:TEST-01`;
+  const toolKey = `${tool.id}:TEST-01`;
+  const browser = await connectWorkbench();
+  try {
+    async function show(global) {
+      await vscode.commands.executeCommand(global ? 'agentDashboard.openGlobalBoard' : 'agentDashboard.openBoard');
+      let view;
+      await until(async () => {
+        view = await findBoard(browser);
+        return view.frame.locator(`body[data-project-id="${global ? '' : site.id}"]`).isVisible();
+      }, 'the expected board did not open');
+      return view;
+    }
+    const action = (view, project, name) => lane(view.frame, project.name).getByRole('button', { name, exact: true });
+    const status = (view, project, name) => lane(view.frame, project.name).locator('.project-run-state').filter({ hasText: name });
+    const board = () => runner.call('board');
+    let projectView = await show(false);
+    await status(projectView, site, 'Paused').waitFor();
+    await action(projectView, site, 'Run').waitFor();
+    if (reopened) {
+      const global = await show(true);
+      await status(global, site, 'Paused').waitFor();
+      await status(global, tool, 'Running').waitFor();
+      assert.equal((await board()).tasks[siteKey].status, 'review');
+      console.log('Project Run state persisted across VS Code restart in both boards');
+      return;
+    }
+
+    await runner.call('settings', { settings: { maxConcurrent: 1, dispatchEnabled: true } });
+    await action(projectView, site, 'Run').click();
+    await status(projectView, site, 'Running').waitFor();
+    await until(async () => (await board()).tasks[siteKey].status === 'in_progress');
+    const original = (await board()).tasks[siteKey].runId;
+
+    let global = await show(true);
+    await action(global, tool, 'Run').click();
+    await lane(global.frame, tool.name).getByText('Ready · waiting for a slot', { exact: true }).waitFor();
+    await action(global, site, 'Pause').click();
+    await status(global, site, /Pausing.*finishing its current turn/).waitFor();
+    assert.equal((await board()).available, 0);
+    await capture(global.page, 'project-pausing-global.png');
+
+    projectView = await show(false);
+    await action(projectView, site, 'Run').click();
+    await status(projectView, site, 'Running').waitFor();
+    await action(projectView, site, 'Pause').click();
+    await status(projectView, site, /Pausing.*finishing its current turn/).waitFor();
+    const inventory = process.env.AGENT_DASHBOARD_TEST_CLAUDE_STATE;
+    const workers = JSON.parse(await fs.readFile(inventory, 'utf8'));
+    assert.equal(workers.length, 1);
+    workers[0].state = 'done';
+    workers[0].updatedAt = Date.now();
+    await fs.writeFile(inventory, JSON.stringify(workers));
+    await until(async () => (await board()).tasks[toolKey].status === 'in_progress', 'the second project did not get the released slot');
+    await status(projectView, site, 'Paused').waitFor();
+
+    await runner.stop();
+    await projectView.frame.getByRole('button', { name: 'Start Runner', exact: true }).click();
+    await status(projectView, site, 'Paused').waitFor();
+    assert.notEqual((await runner.health()).pid, runtime.pid);
+    global = await show(true);
+    await status(global, site, 'Paused').waitFor();
+    await status(global, tool, 'Running').waitFor();
+    const restored = await board();
+    assert.equal(restored.tasks[siteKey].runId, original);
+    assert.equal(restored.tasks[siteKey].status, 'review');
+    assert.equal(restored.tasks[toolKey].status, 'in_progress');
+    assert.equal(restored.settings.maxConcurrent, 1);
+    await capture(global.page, 'project-paused-global.png');
+    console.log('Run and Pause passed in both VS Code boards with a shared slot and runner restart');
+  } finally {
+    await browser.close();
+  }
+}
+
 function advanceInputFixture(socketPath) {
   return new Promise((resolve, reject) => {
     const request = http.request({ socketPath, path: '/advance', method: 'POST', timeout: 3000 }, response => {
@@ -255,6 +372,9 @@ async function verifyWorkbench(runner, first, second, currentVersion) {
     await publishPlan(frame, site.name);
     await publishPlan(frame, tool.name);
     if (currentVersion) await verifyTaskIntake(frame, site.name, firstPlan);
+    for (const project of [site, tool]) {
+      if (project.paused) await runner.call('projectRunState', { projectId: project.id, paused: false });
+    }
     await runner.call('settings', { settings: { maxConcurrent: 7, dispatchEnabled: true } });
     const key = `${site.id}:TEST-01`;
     const reviewCard = lane(frame, site.name).locator('.column.review article.card');
@@ -1024,4 +1144,5 @@ async function until(condition, message = 'the real VS Code webview did not load
   assert.fail(message);
 }
 
-module.exports = { verifyLauncherSmoke, verifyChatIntakeWorkbench, verifyPackageSmoke, verifyWorkerInputWorkbench, verifyWorkbench, verifyPlanningReopen, until, importedFixtureId };
+module.exports = { verifyLauncherSmoke, verifyChatIntakeWorkbench, verifyPackageSmoke, verifyWorkerInputWorkbench,
+  verifyProjectRunWorkbench, verifyWorkbench, verifyPlanningReopen, until, importedFixtureId };

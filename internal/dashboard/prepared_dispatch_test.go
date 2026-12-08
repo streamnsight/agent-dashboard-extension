@@ -16,6 +16,9 @@ func TestPreparedDispatchRechecksBoardBeforeStartingProvider(t *testing.T) {
 		{"pause", false, func(ctx context.Context, e *Engine, _ Project) error {
 			return e.Settings(ctx, Settings{MaxConcurrent: 1, DispatchEnabled: false})
 		}},
+		{"project paused", false, func(ctx context.Context, e *Engine, project Project) error {
+			return e.SetProjectPaused(ctx, project.ID, true)
+		}},
 		{"pause after authorization", true, func(ctx context.Context, e *Engine, _ Project) error {
 			return e.Settings(ctx, Settings{MaxConcurrent: 1, DispatchEnabled: false})
 		}},
@@ -66,6 +69,7 @@ func TestPreparedDispatchRechecksBoardBeforeStartingProvider(t *testing.T) {
 				t.Fatalf("prepared task was not returned to the queue without a provider start: starts=%d task=%+v run=%+v", codex.starts, task, run)
 			}
 			engine.providers[CodexAgent] = codex
+			must(t, engine.SetProjectPaused(ctx, project.ID, false))
 			must(t, engine.Settings(ctx, Settings{MaxConcurrent: 2, DispatchEnabled: true}))
 			must(t, engine.applySnapshot(ctx, providerSnapshot{agent: CodexAgent, health: ProviderHealth{Ready: true}}))
 			// Dispatch without updating inventory so the manually started session still occupies its slot.

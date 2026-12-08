@@ -754,6 +754,11 @@ class Dashboard {
       case 'planning': if (project) await this.planning(project, msg.choose === true); break;
       case 'planningInstructions': if (project) await this.showPlanningInstructions(project); break;
       case 'projectSettings': if (project) await this.projectSettings(project); break;
+      case 'projectRunState':
+        if (project && typeof msg.paused === 'boolean') {
+          await this.runner.call('projectRunState', { projectId: project.id, paused: msg.paused });
+        }
+        break;
       case 'projectCodexApprovals': if (project) await this.projectCodexApprovals(project); break;
       case 'preview': if (project) await this.preview(connection, project.id); break;
       case 'draftAdoption': if (project && connection.preview === project.id) await this.draftAdoption(connection, project, msg.revision); break;

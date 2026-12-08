@@ -250,12 +250,12 @@ func (e *Engine) resolveProjectReviews(ctx context.Context) {
 	for _, task := range state.Tasks {
 		run, project := state.Runs[task.RunID], state.Projects[task.ProjectID]
 		review := run.currentProjectReview()
-		if review == nil || (review.Status != projectReviewPending && review.Status != projectReviewManual) || project == nil {
+		if review == nil || (review.Status != projectReviewPending && review.Status != projectReviewManual) || project == nil || project.Paused {
 			continue
 		}
 		if err := e.applyProjectReview(ctx, state, task, run, *project, review); err != nil {
 			var repair *approvalRepairRequested
-			if errors.As(err, &repair) {
+			if errors.As(err, &repair) || errors.Is(err, errProjectPaused) {
 				continue
 			}
 			status := projectReviewBlocked
@@ -269,6 +269,9 @@ func (e *Engine) resolveProjectReviews(ctx context.Context) {
 }
 
 func (e *Engine) applyProjectReview(ctx context.Context, state State, task *Task, run *Run, project Project, review *projectReview) error {
+	if project.Paused {
+		return errProjectPaused
+	}
 	if !review.matches(task, run) || project.PlanningSession != review.SessionID {
 		return changedProjectResult("The worker run or pinned Planning Chat changed during review")
 	}
@@ -316,7 +319,7 @@ func (e *Engine) applyProjectReview(ctx context.Context, state State, task *Task
 		projectReviewer: project.CodexApprovalReviewer})
 	var changed changedProjectResult
 	var repair *approvalRepairRequested
-	if err != nil && !errors.As(err, &changed) && !errors.As(err, &repair) {
+	if err != nil && !errors.As(err, &changed) && !errors.As(err, &repair) && !errors.Is(err, errProjectPaused) {
 		return e.updateProjectReview(ctx, run.ID, review.ID, projectReviewManual, bounded(err.Error(), 1000))
 	}
 	return err

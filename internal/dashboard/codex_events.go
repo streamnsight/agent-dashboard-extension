@@ -51,6 +51,8 @@ func (c *Codex) event(client *rpcSocket, message rpcMessage) {
 	entry := c.threadEvents(event.ThreadID)
 	updateStatus := false
 	refreshCost := false
+	var turnID string
+	var interrupted bool
 	var updateInput func(*codexInput) *codexInput
 	if len(message.ID) != 0 {
 		request := requestFrom(message, client)
@@ -69,6 +71,7 @@ func (c *Codex) event(client *rpcSocket, message rpcMessage) {
 			entry.turnID, entry.lastAssistant = event.Turn.ID, ""
 			entry.status, entry.reason = SessionActive, ""
 			updateStatus = true
+			turnID = event.Turn.ID
 			updateInput = func(input *codexInput) *codexInput { return inputAfterTurnStart(input, event.Turn.ID) }
 		case "turn/completed":
 			if entry.client == client && entry.turnID != "" && event.Turn.ID != "" && event.Turn.ID != entry.turnID {
@@ -79,6 +82,7 @@ func (c *Codex) event(client *rpcSocket, message rpcMessage) {
 			clear(entry.requests)
 			entry.status, entry.reason = SessionDone, ""
 			updateStatus = true
+			turnID, interrupted = event.Turn.ID, event.Turn.Status == "interrupted"
 			if event.Turn.Status == "failed" || event.Turn.Status == "interrupted" {
 				entry.status, entry.reason = SessionFailed, "Codex turn "+event.Turn.Status
 				if event.Turn.Error != nil {
@@ -108,6 +112,9 @@ func (c *Codex) event(client *rpcSocket, message rpcMessage) {
 						entry.status, entry.reason = SessionWaiting, "Waiting for Codex input"
 					}
 				}
+			} else if event.Status.Type == "idle" && entry.status == SessionActive {
+				// Another client can own the turn and receive its completion.
+				entry.status, entry.reason = "", ""
 			}
 		case "serverRequest/resolved":
 			id := string(event.Request)
@@ -158,6 +165,9 @@ func (c *Codex) event(client *rpcSocket, message rpcMessage) {
 		err := c.recordWorkerState(ctx, event.ThreadID, func(session *Session) {
 			if status != "" {
 				session.Status, session.Reason = status, reason
+			}
+			if turnID != "" {
+				session.TurnID, session.TurnInterrupted = turnID, interrupted
 			}
 			if updateInput != nil {
 				session.Input = updateInput(session.Input)
