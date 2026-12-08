@@ -625,9 +625,10 @@ class Dashboard {
     await vscode.commands.executeCommand('vscode.diff', before, after, `${file.path} · ${task.spec.id}`, { viewColumn: vscode.ViewColumn.One });
   }
 
-  async accept(connection, task, { runId, runUpdated, handoff, resultId, verificationOnly }) {
+  async accept(connection, task, { runId, runUpdated, handoff, resultId, verificationOnly, drawerId }) {
     const result = await this.runner.call('accept', { taskKey: task.key, runId, runUpdated, handoff, resultId, verificationOnly, approve: true });
     if (result?.repairId) await this.post(connection, { type: 'notice', message: result.reason });
+    else await this.post(connection, { type: 'approved', taskKey: task.key, drawerId });
   }
 
   async showReviewedPatch(task, resultId) {
