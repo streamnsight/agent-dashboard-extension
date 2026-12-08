@@ -10,8 +10,8 @@ const vscode = require('vscode');
 const { Runner } = require('../extension/runner');
 const {
   verifyBoardRouting, verifyChatIntakeWorkbench, verifyPackageSmoke, verifyWorkerInputWorkbench,
-  verifyProjectRunWorkbench, verifyWorkbench, verifyPlanningReopen, verifyPlanningChatFailure,
-  verifyReviewPolicy, verifyReviewWorktree, until, importedFixtureId
+  verifyProjectRunWorkbench, verifyProjectAgentLimit, verifyWorkbench, verifyPlanningReopen,
+  verifyPlanningChatFailure, verifyReviewPolicy, verifyReviewWorktree, until, importedFixtureId
 } = require('./workbench');
 
 async function run() {
@@ -71,6 +71,10 @@ async function run() {
     await until(() => fs.access(pid(peer)).then(() => true, () => false), 'the second VS Code window did not connect to the runner');
     assert.equal(Number(await fs.readFile(pid(peer), 'utf8')), runtime.pid);
     console.log(`Agent Dashboard ${scope} shared the runner`);
+    return;
+  }
+  if (scope === 'projectAgentLimit') {
+    await verifyProjectAgentLimit(runner, first, second);
     return;
   }
   if (scope === 'projectRun' || scope === 'projectRunReopen') {
