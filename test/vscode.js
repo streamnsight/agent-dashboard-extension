@@ -5,7 +5,7 @@ const fs = require('node:fs/promises');
 const path = require('node:path');
 const vscode = require('vscode');
 const { Runner } = require('../extension/runner');
-const { verifyLauncherSmoke, verifyChatIntakeWorkbench, verifyWorkbench, verifyPlanningReopen, until, importedFixtureId } = require('./workbench');
+const { verifyLauncherSmoke, verifyChatIntakeWorkbench, verifyPackageSmoke, verifyWorkbench, verifyPlanningReopen, until, importedFixtureId } = require('./workbench');
 
 async function run() {
   const workspace = vscode.workspace.workspaceFile || vscode.workspace.workspaceFolders?.[0]?.uri;
@@ -26,6 +26,33 @@ async function run() {
     return;
   }
   const runner = dashboard?.runner || new Runner(extension.extensionPath, () => ({}));
+  if (scope === 'packageSmoke') {
+    const originalPath = process.env.PATH;
+    // The installed extension and its runner can find Git, but no build tools.
+    process.env.PATH = process.env.AGENT_DASHBOARD_TEST_RUNTIME_PATH;
+    try {
+      await verifyPackageSmoke(runner, first, extension.packageJSON.version, process.env.AGENT_DASHBOARD_TEST_PREVIOUS_VERSION);
+    } finally {
+      process.env.PATH = originalPath;
+    }
+    console.log('Installed VSIX opened the board with Git and the native agent fixture');
+    return;
+  }
+  if (scope === 'peer1' || scope === 'peer2') {
+    const barrier = process.env.AGENT_DASHBOARD_TEST_RUNNER_RACE;
+    const peer = scope === 'peer1' ? 'peer2' : 'peer1';
+    const ready = window => path.join(barrier, `${window}.ready`);
+    await fs.writeFile(ready(scope), '');
+    await until(() => fs.access(ready(peer)).then(() => true, () => false), 'the second VS Code window did not start');
+    const runtime = await vscode.commands.executeCommand('agentDashboard.startRunner');
+    assert.ok(runtime?.pid > 0);
+    const pid = window => path.join(barrier, `${window}.pid`);
+    await fs.writeFile(pid(scope), String(runtime.pid));
+    await until(() => fs.access(pid(peer)).then(() => true, () => false), 'the second VS Code window did not connect to the runner');
+    assert.equal(Number(await fs.readFile(pid(peer), 'utf8')), runtime.pid);
+    console.log(`Agent Dashboard ${scope} shared the runner`);
+    return;
+  }
   const second = process.env.AGENT_DASHBOARD_TEST_SECOND;
   if (scope === 'chatIntake') {
     await vscode.commands.executeCommand('agentDashboard.startRunner');

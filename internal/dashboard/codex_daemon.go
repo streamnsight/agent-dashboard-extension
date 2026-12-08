@@ -6,8 +6,9 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-	"syscall"
 	"time"
+
+	"agentdashboard/internal/runnerplatform"
 )
 
 func codexDaemonSocket() string {
@@ -37,8 +38,7 @@ func (c *Codex) connectDaemon(ctx context.Context) (*rpcSocket, error) {
 	if err != nil {
 		return nil, err
 	}
-	owner, ok := info.Sys().(*syscall.Stat_t)
-	if !ok || int(owner.Uid) != os.Getuid() || info.Mode()&os.ModeSocket == 0 {
+	if !runnerplatform.OwnedSocket(path, info) {
 		return nil, errors.New("the local Codex daemon socket is unavailable")
 	}
 	if managed, err := os.Stat(c.socket); err == nil && os.SameFile(info, managed) {

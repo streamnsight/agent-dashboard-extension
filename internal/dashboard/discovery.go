@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"agentdashboard/internal/runnerplatform"
 )
 
 const discoveryWindow = 10 * time.Minute
@@ -171,7 +173,8 @@ func recordObservation(state *State, session Session, projectID string) error {
 			continue
 		}
 		matchedByID := run.SessionID == session.ID || (run.SessionID != "" && run.Agent == ClaudeAgent && run.SessionID == session.Token)
-		sameCheckout := !run.Imported && run.Worktree != "" && session.CWD == run.Worktree
+		sameCheckout := !run.Imported && run.Worktree != "" && session.CWD != "" &&
+			inside(run.Worktree, session.CWD) && inside(session.CWD, run.Worktree)
 		matchedByCheckout := session.Agent != ClaudeAgent && sameCheckout && run.SessionID == "" && run.Phase == phaseStarting
 		unboundClaudeJob := run.SessionID == "" || run.SessionID == run.Token
 		matchedClaudeLaunch := session.Agent == ClaudeAgent && unboundClaudeJob && sameCheckout && run.StartRequested &&
@@ -473,8 +476,7 @@ func (e *Engine) readHooks(ctx context.Context) {
 }
 
 func DiscoveryConfig(binary, data string) map[string]any {
-	quote := func(value string) string { return "'" + strings.ReplaceAll(value, "'", "'\"'\"'") + "'" }
-	command := quote(binary) + " hook --data-dir " + quote(data)
+	command := runnerplatform.HookCommand(binary, data)
 	hooks := map[string][]any{}
 	for _, event := range []string{"SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "PermissionRequest", "Stop", "SessionEnd"} {
 		hooks[event] = []any{map[string]any{"hooks": []any{map[string]any{"type": "command", "command": command, "timeout": 3}}}}

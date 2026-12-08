@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -17,7 +18,7 @@ import (
 )
 
 func TestCodexWebSocketKeepsRequestOnOwningConnection(t *testing.T) {
-	root, err := os.MkdirTemp("/tmp", "dashboard-protocol-")
+	root, err := socketTestTemp("ade-rpc-")
 	must(t, err)
 	t.Cleanup(func() { _ = os.RemoveAll(root) })
 	t.Setenv("CODEX_HOME", root)
@@ -163,7 +164,7 @@ func TestCodexPlanningSeedsPinnedThreadWithoutATurn(t *testing.T) {
 	store, root := testStore(t)
 	project, err := store.Register(ctx, root, CodexAgent)
 	must(t, err)
-	socketDir, err := os.MkdirTemp("/tmp", "ade-planning-")
+	socketDir, err := socketTestTemp("ade-planning-")
 	must(t, err)
 	t.Cleanup(func() { _ = os.RemoveAll(socketDir) })
 	socket := filepath.Join(socketDir, "codex.sock")
@@ -320,7 +321,7 @@ func TestCodexDispatchWithTokenBudget(t *testing.T) {
 	ctx := context.Background()
 	store, root := testStore(t)
 	project := registerTestProject(t, store, filepath.Join(root, "app"), CodexAgent)
-	socketDir, err := os.MkdirTemp("/tmp", "ade-billing-")
+	socketDir, err := socketTestTemp("ade-billing-")
 	must(t, err)
 	t.Cleanup(func() { _ = os.RemoveAll(socketDir) })
 	t.Setenv("CODEX_HOME", socketDir)
@@ -515,18 +516,7 @@ func TestClaudeDetailsReturnsSavedConversation(t *testing.T) {
 
 func TestClaudeBindsTheJobIDAssignedByNativeLauncher(t *testing.T) {
 	directory := t.TempDir()
-	binary := filepath.Join(directory, "claude")
-	must(t, os.WriteFile(binary, []byte(`#!/bin/sh
-case "$1:$3" in
-  --version:) printf '%s\n' '2.1.337 (Claude Code)' ;;
-  --setting-sources:auth) printf '%s\n' '{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","subscriptionType":"max"}' ;;
-  --setting-sources:--bg)
-    case " $* " in *" --session-id "*) exit 2 ;; esac
-    printf '%s\n' 'backgrounded · 0b94fdbb · Dashboard fixture' '  claude attach 0b94fdbb    open in this terminal'
-    ;;
-  *) exit 1 ;;
-esac
-`), 0o700))
+	binary := nativeAgentFixture(t)
 	var bindings []Session
 	provider := newClaude(binary)
 	must(t, provider.Start(context.Background(), Launch{
@@ -593,7 +583,7 @@ func TestClaudeKeepsIndependentWorkInTheSameCheckoutSeparate(t *testing.T) {
 func TestCodexReadsOriginOfActiveHookSessionsMissingFromList(t *testing.T) {
 	ctx := context.Background()
 	store, _ := testStore(t)
-	root, err := os.MkdirTemp("/tmp", "dashboard-editor-")
+	root, err := socketTestTemp("ade-editor-")
 	must(t, err)
 	t.Cleanup(func() { _ = os.RemoveAll(root) })
 	t.Setenv("CODEX_HOME", root)
@@ -646,13 +636,17 @@ func TestCodexReadsOriginOfActiveHookSessionsMissingFromList(t *testing.T) {
 func TestCodexDaemonInventoryUsesLiveStateWithoutTakingOwnership(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	root, err := os.MkdirTemp("/tmp", "dashboard-daemon-")
+	root, err := socketTestTemp("ade-daemon-")
 	must(t, err)
 	t.Cleanup(func() { _ = os.RemoveAll(root) })
-	t.Setenv("CODEX_HOME", filepath.Join(root, "profile"))
+	t.Setenv("CODEX_HOME", root)
 	daemon, managed := filepath.Join(root, "outside.sock"), filepath.Join(root, "codex.sock")
 	must(t, os.MkdirAll(filepath.Dir(codexDaemonSocket()), 0o700))
-	must(t, os.Symlink(daemon, codexDaemonSocket()))
+	if runtime.GOOS == "windows" {
+		daemon = codexDaemonSocket()
+	} else {
+		must(t, os.Symlink(daemon, codexDaemonSocket()))
+	}
 
 	serveCodexFixture(t, daemon, func(message rpcMessage) string {
 		switch message.Method {

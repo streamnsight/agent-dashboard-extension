@@ -75,7 +75,7 @@ func TestCodexTaskUsageSurvivesReplayAndRestart(t *testing.T) {
 func TestCodexTaskCostsUseNativeThreadScope(t *testing.T) {
 	ctx := context.Background()
 	store, _ := testStore(t)
-	root, err := os.MkdirTemp("/tmp", "dashboard-usage-")
+	root, err := socketTestTemp("ade-usage-")
 	must(t, err)
 	t.Cleanup(func() { _ = os.RemoveAll(root) })
 	socket := filepath.Join(root, "codex.sock")

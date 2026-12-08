@@ -5,13 +5,11 @@ import (
 	"context"
 	"fmt"
 	"os"
-	"os/exec"
-	"os/signal"
 	"path/filepath"
 	"slices"
-	"syscall"
 	"time"
 
+	"agentdashboard/internal/runnerplatform"
 	"github.com/gorilla/websocket"
 )
 
@@ -19,7 +17,7 @@ import (
 // the dashboard already uses. Other CLI commands use the original executable.
 func CodexSidebar(dataDir, binary string, args []string) error {
 	if slices.Contains(args, "app-server") && slices.Contains(args, "--analytics-default-enabled") {
-		dir, err := SocketDirectory(dataDir)
+		dir, err := runnerplatform.SocketDirectory(dataDir)
 		if err != nil {
 			return err
 		}
@@ -28,7 +26,7 @@ func CodexSidebar(dataDir, binary string, args []string) error {
 		cancel()
 		if err == nil {
 			defer conn.Close()
-			shutdown, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+			shutdown, stop := runnerplatform.ShutdownContext()
 			defer stop()
 			go func() {
 				<-shutdown.Done()
@@ -42,14 +40,14 @@ func CodexSidebar(dataDir, binary string, args []string) error {
 			return relayCodexSidebar(conn)
 		}
 	}
-	native, err := exec.LookPath(defaultExecutable(CodexAgent, binary))
+	native, err := runnerplatform.LookPath(runnerplatform.Executable(CodexAgent, binary))
 	if err != nil && binary != "" {
-		native, err = exec.LookPath(defaultExecutable(CodexAgent, ""))
+		native, err = runnerplatform.LookPath(runnerplatform.Executable(CodexAgent, ""))
 	}
 	if err != nil {
 		return err
 	}
-	return syscall.Exec(native, append([]string{native}, args...), os.Environ())
+	return runnerplatform.RunInPlace(native, args)
 }
 
 func relayCodexSidebar(conn *websocket.Conn) error {

@@ -4,12 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 	"os/exec"
-	"path/filepath"
-	"slices"
 	"strings"
 	"time"
+
+	"agentdashboard/internal/runnerplatform"
 )
 
 type Provider interface {
@@ -86,35 +85,10 @@ type ProviderConfig struct {
 	Signal    func()
 }
 
-func defaultExecutable(agent, configured string) string {
-	if configured != "" {
-		return configured
-	}
-	if binary, err := exec.LookPath(agent); err == nil {
-		return binary
-	}
-	home, _ := os.UserHomeDir()
-	common := []string{filepath.Join(home, ".local", "bin", agent), filepath.Join("/opt/homebrew/bin", agent), filepath.Join("/usr/local/bin", agent)}
-	if agent == CodexAgent {
-		common = append(common, filepath.Join(home, ".codex", "bin", "codex"))
-		bundled, _ := filepath.Glob(filepath.Join(home, ".vscode", "extensions", "openai.chatgpt-*", "bin", "macos-aarch64", "codex"))
-		slices.Sort(bundled)
-		slices.Reverse(bundled)
-		common = append(common, bundled...)
-		common = append(common, "/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex")
-	}
-	for _, candidate := range common {
-		if info, err := os.Stat(candidate); err == nil && !info.IsDir() && info.Mode().Perm()&0o111 != 0 {
-			return candidate
-		}
-	}
-	return agent
-}
-
 func command(ctx context.Context, timeout time.Duration, binary, directory string, env []string, args ...string) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, binary, args...)
+	cmd := runnerplatform.Command(ctx, binary, args...)
 	cmd.Dir, cmd.Env = directory, env
 	out, err := cmd.Output()
 	if ctx.Err() != nil {

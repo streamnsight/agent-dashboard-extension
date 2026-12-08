@@ -10,8 +10,9 @@ import (
 	"net"
 	"net/http"
 	"os"
-	"path/filepath"
 	"time"
+
+	"agentdashboard/internal/runnerplatform"
 )
 
 // RunChatIntake is the bundled runner's entry point from a local Codex chat.
@@ -39,12 +40,8 @@ func RunChatIntake(dataDir string, args []string, input io.Reader, output io.Wri
 	if err != nil {
 		return errors.New("start the Agent Dashboard runner and retry chat intake")
 	}
-	socketDir, err := SocketDirectory(directory)
-	if err != nil {
-		return err
-	}
 	transport := &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-		return (&net.Dialer{}).DialContext(ctx, "unix", filepath.Join(socketDir, "runner.sock"))
+		return runnerplatform.DialRunner(ctx, directory)
 	}}
 	defer transport.CloseIdleConnections()
 	client := http.Client{Transport: transport, Timeout: 55 * time.Second}

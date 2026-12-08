@@ -12,7 +12,7 @@ async function main() {
   const directory = await fs.realpath(process.cwd());
   const runner = new Runner(path.join(__dirname, '..'), () => ({}));
   const project = await runner.call('resolveProject', { path: directory });
-  if (project?.path !== directory) throw new Error('Run this command from the registered project folder.');
+  if (!project || path.relative(project.path, directory) !== '') throw new Error('Run this command from the registered project folder.');
 
   const plan = await fs.readFile(path.join(directory, 'PLAN.md'));
   const revision = createHash('sha256').update(plan).digest('hex');
@@ -21,7 +21,8 @@ async function main() {
 }
 
 main().catch(error => {
-  console.error(error.syscall === 'connect' && ['ENOENT', 'ECONNREFUSED'].includes(error.code)
+  const missingEndpoint = error.code === 'ENOENT' && path.basename(error.path || '') === 'runner.endpoint';
+  console.error(missingEndpoint || (error.syscall === 'connect' && ['ENOENT', 'ECONNREFUSED'].includes(error.code))
     ? 'Start the Agent Dashboard runner and try again.' : error.message);
   process.exitCode = 1;
 });

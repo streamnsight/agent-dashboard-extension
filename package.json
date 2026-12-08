@@ -10,15 +10,17 @@
   "main": "./extension/extension.js",
   "extensionKind": ["ui"],
   "activationEvents": ["onStartupFinished", "onWebviewPanel:agentDashboard.board", "onUri"],
-  "files": ["extension/**", "media/**", "templates/**", "dist/agent-dashboard-runner", "README.md", "THIRD_PARTY_NOTICES.txt"],
+  "files": ["extension/**", "media/**", "templates/**", "dist/agent-dashboard-runner{,.exe}", "README.md", "THIRD_PARTY_NOTICES.txt", "licenses/**"],
   "scripts": {
     "build": "node scripts/build.js",
     "test": "npm run test:runner && npm run test:extension",
     "test:runner": "go test ./...",
     "test:extension": "node --test test/unit/*.test.js",
+    "test:local-runner": "npm run build && node --test test/runner-integration.test.js",
     "test:vscode": "node test/run-vscode.js",
     "test:vscode:launcher": "node test/run-vscode.js --launcher",
-    "package": "npm run build && vsce package --target darwin-arm64 --out dist/agent-dashboard-darwin-arm64.vsix --no-dependencies --allow-missing-repository"
+    "test:vscode:package": "node test/run-vscode.js --package-smoke",
+    "package": "node scripts/build.js --package"
   },
   "devDependencies": {
     "@vscode/test-electron": "2.5.2",

@@ -13,7 +13,8 @@ import (
 	"time"
 )
 
-const Version = "0.1.28"
+// The extension build sets Version from package.json.
+var Version = "development"
 
 const (
 	phasePreparing = "preparing"

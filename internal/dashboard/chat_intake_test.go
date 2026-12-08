@@ -25,6 +25,8 @@ func TestChatIntakeFromAnExistingChat(t *testing.T) {
 	original := crlf(intro + remainder)
 	write(t, plan, original)
 	must(t, os.Chmod(plan, 0o644))
+	originalInfo, err := os.Stat(plan)
+	must(t, err)
 	subfolder := filepath.Join(project.Path, "docs")
 	must(t, os.Mkdir(subfolder, 0o700))
 	engine, codex, _ := simulatedEngine(store)
@@ -88,7 +90,7 @@ func TestChatIntakeFromAnExistingChat(t *testing.T) {
 	}
 	info, err := os.Stat(plan)
 	must(t, err)
-	if info.Mode().Perm() != 0o644 {
+	if info.Mode().Perm() != originalInfo.Mode().Perm() {
 		t.Fatal("capture changed the saved plan's permissions")
 	}
 	feature.Title = "A different generated title on retry"
@@ -195,7 +197,7 @@ func TestChatIntakeAdoptionAndManagedWorktreeRouting(t *testing.T) {
 	must(t, err)
 	canonical, err := canonicalDirectory(unenrolled)
 	must(t, err)
-	if status.Project != nil || link.Scheme != "vscode" || link.Path != "/adopt" || string(folder) != canonical || link.Query().Get("session") != intakeThread {
+	if status.Project != nil || link.Scheme != "vscode" || link.Path != "/adopt" || filepath.FromSlash(string(folder)) != canonical || link.Query().Get("session") != intakeThread {
 		t.Fatalf("adoption should target the exact repository and chat: %+v", status)
 	}
 	if _, err := os.Stat(filepath.Join(unenrolled, "PLAN.md")); !os.IsNotExist(err) || len(readState(t, store).Projects) != 0 {

@@ -8,9 +8,12 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strings"
 	"time"
+
+	"agentdashboard/internal/runnerplatform"
 )
 
 func gitOutput(ctx context.Context, root string, args ...string) ([]byte, error) {
@@ -27,7 +30,7 @@ func runGit(ctx context.Context, root string, args ...string) ([]byte, error) {
 	}
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "git", args...)
+	cmd := runnerplatform.Command(ctx, runnerplatform.Executable("git", ""), args...)
 	cmd.Dir = root
 	cmd.Env = sanitizedEnv("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_CONFIG_COUNT")
 	output, err := cmd.Output()
@@ -51,7 +54,7 @@ func gitLocation(ctx context.Context, directory string) (commonDir, prefix strin
 	if err != nil {
 		return "", ""
 	}
-	commonDir, prefix, _ = strings.Cut(strings.TrimSuffix(string(out), "\n"), "\n")
+	commonDir, prefix, _ = strings.Cut(strings.TrimSuffix(strings.ReplaceAll(string(out), "\r\n", "\n"), "\n"), "\n")
 	return commonDir, prefix
 }
 
@@ -222,6 +225,9 @@ func sanitizedEnv(omit ...string) []string {
 	var result []string
 	for _, entry := range os.Environ() {
 		key, _, _ := strings.Cut(entry, "=")
+		if runtime.GOOS == "windows" {
+			key = strings.ToUpper(key)
+		}
 		if !slices.Contains(omit, key) {
 			result = append(result, entry)
 		}

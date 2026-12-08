@@ -15,7 +15,7 @@ import (
 )
 
 func TestCodexWorkerUsesPlanningApprovalSettings(t *testing.T) {
-	root, err := os.MkdirTemp("/tmp", "ade-approvals-")
+	root, err := socketTestTemp("ade-approvals-")
 	must(t, err)
 	t.Cleanup(func() { _ = os.RemoveAll(root) })
 	rollout := filepath.Join(root, "rollout-fixture-planner.jsonl")

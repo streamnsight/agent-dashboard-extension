@@ -57,7 +57,7 @@ func TestChoosePlanningChatBeforeEnrollingFolder(t *testing.T) {
 func TestAdoptionKeepsCodexDaemonChatWhenRunnerAppServerIsUnavailable(t *testing.T) {
 	ctx := context.Background()
 	store, folder := testStore(t)
-	socketDir, err := os.MkdirTemp("/tmp", "ade-adopt-")
+	socketDir, err := socketTestTemp("ade-adopt-")
 	must(t, err)
 	t.Cleanup(func() { _ = os.RemoveAll(socketDir) })
 	t.Setenv("CODEX_HOME", socketDir)

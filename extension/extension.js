@@ -5,6 +5,7 @@ const fs = require('node:fs/promises');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { Runner } = require('./runner');
+const { codexBundle } = require('./runner-platform');
 const { Sessions } = require('./sessions');
 const { CodexChatIntake } = require('./chat-intake');
 
@@ -96,7 +97,7 @@ class Dashboard {
     const current = vscode.workspace.workspaceFile;
     if (current?.scheme !== 'file') return false;
     const expected = path.join(this.runner.dataDir, 'Dashboard.code-workspace');
-    return path.resolve(current.fsPath) === path.resolve(expected) || current.fsPath.replace(/^\/private\/tmp\//, '/tmp/') === expected.replace(/^\/private\/tmp\//, '/tmp/');
+    return path.relative(current.fsPath, expected) === '' || current.fsPath.replace(/^\/private\/tmp\//, '/tmp/') === expected.replace(/^\/private\/tmp\//, '/tmp/');
   }
 
   async defaultScope() {
@@ -205,8 +206,7 @@ class Dashboard {
   }
 
   async stop() {
-    const running = await this.runner.health();
-    if (running) await this.runner.call('stop');
+    await this.runner.stop();
   }
 
   refreshAll() {
@@ -563,19 +563,24 @@ class Dashboard {
     }
     if (action === 'Enable' || action === 'Verify') {
       if (action === 'Verify' && status !== 'enabled') throw new Error(`The Codex Chat Intake skill is ${status}.`);
-      if (!(await this.requireRunner())) return;
+      const runtime = await this.requireRunner();
+      if (!runtime) return;
       try {
         await this.runner.call('chatIntake', { path: this.runner.dataDir });
       } catch (error) {
         if (error.message !== 'unknown Agent Dashboard action') throw error;
         throw new Error('Use Stop Runner and Start Runner to load the version with Codex Chat Intake.');
       }
-      if (action === 'Enable') await this.chatIntake.enable();
+      if (action === 'Enable') {
+        const executable = await this.runner.installBundledRunner(runtime.dataDir);
+        await this.chatIntake.enable(executable, runtime.dataDir);
+      }
       void vscode.window.showInformationMessage('Codex Chat Intake is ready. Use $agent-dashboard-intake in your Codex chat.');
     }
   }
 
   async configureCodexSidebar() {
+    if (!codexBundle) throw new Error('On Windows, open managed Codex sessions with Open in Terminal or Review.');
     const codex = vscode.extensions.getExtension('openai.chatgpt');
     if (!codex) throw new Error('Install the official Codex VS Code extension to connect its sidebar.');
     const directory = path.dirname(await this.runner.workspaceFile());
@@ -598,7 +603,7 @@ class Dashboard {
     } else {
       await this.runner.start();
       const runner = await this.runner.installBundledRunner(directory);
-      const executable = previous || path.join(codex.extensionPath, 'bin', 'macos-aarch64', 'codex');
+      const executable = previous || path.join(codex.extensionPath, 'bin', codexBundle, 'codex');
       const args = [runner, 'codex-sidebar', '--data-dir', directory, '--codex', executable, '--'];
       const command = args.map(arg => "'" + arg.replaceAll("'", "'\\''") + "'").join(' ');
       const temporary = `${launcher}.${crypto.randomUUID()}`;
@@ -680,9 +685,10 @@ class Dashboard {
     await vscode.commands.executeCommand('vscode.diff', before, after, `${file.path} · ${task.spec.id}`, { viewColumn: vscode.ViewColumn.One });
   }
 
-  async accept(connection, task, { runId, runUpdated, handoff, resultId, verificationOnly }) {
+  async accept(connection, task, { runId, runUpdated, handoff, resultId, verificationOnly, drawerId }) {
     const result = await this.runner.call('accept', { taskKey: task.key, runId, runUpdated, handoff, resultId, verificationOnly, approve: true });
     if (result?.repairId) await this.post(connection, { type: 'notice', message: result.reason });
+    else await this.post(connection, { type: 'approved', taskKey: task.key, drawerId });
   }
 
   async showReviewedPatch(task, resultId) {

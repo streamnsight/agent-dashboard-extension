@@ -4,13 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
-	"net"
 	"net/http"
 	"os"
 	"path/filepath"
-	"syscall"
 	"time"
+
+	"agentdashboard/internal/runnerplatform"
 )
 
 type ServerOptions struct {
@@ -22,30 +21,13 @@ type ServerOptions struct {
 
 type Runtime struct {
 	Version           string `json:"version"`
+	PID               int    `json:"pid"`
 	DataDir           string `json:"dataDir"`
 	WorkspacePath     string `json:"workspacePath"`
 	CodexSocket       string `json:"codexSocket"`
 	CodexDaemonSocket string `json:"codexDaemonSocket,omitempty"`
 	Codex             string `json:"codex"`
 	Claude            string `json:"claude"`
-}
-
-func SocketDirectory(dataDir string) (string, error) {
-	if len(filepath.Join(dataDir, "runner.sock")) < 100 {
-		return dataDir, nil
-	}
-	path := fmt.Sprintf("/tmp/agent-dashboard-%d-%s", os.Getuid(), revisionOf([]byte(dataDir))[:20])
-	if err := os.Mkdir(path, 0o700); err != nil && !os.IsExist(err) {
-		return "", err
-	}
-	info, err := os.Lstat(path)
-	if err != nil {
-		return "", err
-	}
-	if stat, valid := info.Sys().(*syscall.Stat_t); !valid || int(stat.Uid) != os.Getuid() || !info.IsDir() || info.Mode().Perm() != 0o700 {
-		return "", errors.New("the runner socket directory is unavailable")
-	}
-	return path, nil
 }
 
 func Serve(ctx context.Context, options ServerOptions) error {
@@ -56,45 +38,30 @@ func Serve(ctx context.Context, options ServerOptions) error {
 	if err != nil {
 		return err
 	}
-	lock, err := os.OpenFile(filepath.Join(dataDir, "runner.lock"), os.O_CREATE|os.O_RDWR, 0o600)
+	socketDir, err := runnerplatform.SocketDirectory(dataDir)
+	if err != nil {
+		return err
+	}
+	lock, err := runnerplatform.LockRunner(dataDir)
 	if err != nil {
 		return err
 	}
 	defer lock.Close()
-	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-		return errors.New("an Agent Dashboard runner is already using this data directory")
-	}
-	socketDir, err := SocketDirectory(dataDir)
-	if err != nil {
-		return err
-	}
 	store, err := OpenStore(dataDir)
 	if err != nil {
 		return err
 	}
 	defer store.Close()
-	path := filepath.Join(socketDir, "runner.sock")
-	if info, err := os.Lstat(path); err == nil {
-		if info.Mode()&os.ModeSocket == 0 {
-			return errors.New("the runner socket path is occupied")
-		}
-		if err = os.Remove(path); err != nil {
-			return err
-		}
-	}
-	listener, err := net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
+	listener, closeEndpoint, err := runnerplatform.ListenRunner(dataDir, socketDir)
 	if err != nil {
 		return err
 	}
-	defer listener.Close()
-	if err := os.Chmod(path, 0o600); err != nil {
-		return err
-	}
+	defer closeEndpoint()
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	runtime := Runtime{Version: Version, DataDir: dataDir, WorkspacePath: filepath.Join(dataDir, workspaceName),
+	runtime := Runtime{Version: Version, PID: os.Getpid(), DataDir: dataDir, WorkspacePath: filepath.Join(dataDir, workspaceName),
 		CodexSocket: filepath.Join(socketDir, "codex.sock"), CodexDaemonSocket: codexDaemonSocket(),
-		Codex: defaultExecutable(CodexAgent, options.Codex), Claude: defaultExecutable(ClaudeAgent, options.Claude)}
+		Codex: runnerplatform.Executable(CodexAgent, options.Codex), Claude: runnerplatform.Executable(ClaudeAgent, options.Claude)}
 	engine := NewEngine(store, ProviderConfig{DataDir: dataDir, SocketDir: socketDir, Codex: runtime.Codex, Claude: runtime.Claude})
 	api := &localAPI{engine: engine, runtime: runtime, executable: options.Executable, stop: cancel}
 	server := &http.Server{Handler: api, ReadHeaderTimeout: 3 * time.Second, IdleTimeout: 12 * time.Second, MaxHeaderBytes: 8192}
@@ -103,14 +70,19 @@ func Serve(ctx context.Context, options ServerOptions) error {
 		defer close(loopDone)
 		engine.Loop(ctx)
 	}()
+	shutdownDone := make(chan struct{})
 	go func() {
+		defer close(shutdownDone)
 		<-ctx.Done()
 		shutdown, done := context.WithTimeout(context.Background(), 5*time.Second)
 		defer done()
-		_ = server.Shutdown(shutdown)
+		if server.Shutdown(shutdown) != nil {
+			_ = server.Close()
+		}
 	}()
 	err = server.Serve(listener)
 	cancel()
+	<-shutdownDone
 	<-loopDone
 	if errors.Is(err, http.ErrServerClosed) {
 		return nil

@@ -13,6 +13,7 @@ const runsByTask = new Map();
 let state = null;
 let overlay = '';
 let detailKey;
+let detailDrawerId;
 let lastDetails;
 
 const send = (type, data = {}) => vscode.postMessage({ type, ...data });
@@ -290,6 +291,7 @@ function closeDrawer() {
   drawer.hidden = true;
   overlay = '';
   detailKey = null;
+  detailDrawerId = null;
   lastDetails = null;
   send('close');
 }
@@ -600,7 +602,7 @@ function appendApproval(body, task, run, details) {
   form.addEventListener('submit', event => {
     event.preventDefault();
     send('accept', { taskKey: task.key, runId: run?.id, runUpdated: run?.updated, handoff: input.value,
-      resultId: result?.id, verificationOnly });
+      resultId: result?.id, verificationOnly, drawerId: detailDrawerId });
   });
   body.append(form);
 }
@@ -687,8 +689,14 @@ window.addEventListener('message', event => {
     case 'offline': renderOffline(); break;
     case 'preview': renderPreview(msg.projectId, msg.plan, msg.projectName); break;
     case 'details':
-      if (msg.open) detailKey = msg.key;
+      if (msg.open) {
+        detailKey = msg.key;
+        detailDrawerId = crypto.getRandomValues(new Uint32Array(4)).join('-');
+      }
       if (msg.open || (overlay === 'details' && detailKey === msg.key)) renderDetails(msg.task, msg.run, msg.details);
+      break;
+    case 'approved':
+      if (overlay === 'details' && detailKey === msg.taskKey && detailDrawerId === msg.drawerId) closeDrawer();
       break;
     case 'notice': showNotice(msg.message, false); break;
     case 'error':
