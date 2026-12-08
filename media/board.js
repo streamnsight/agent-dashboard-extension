@@ -247,6 +247,7 @@ function card(task, project) {
   const question = task.status === 'in_progress' && state.sessions[`${run?.agent}:${run?.sessionId}`]?.input?.question;
   const meta = node('div', 'card-meta');
   meta.append(node('span', 'task-id', task.spec.id));
+  if (question) meta.append(node('span', 'needs-input', 'Needs input'));
   if (task.source === 'imported') meta.append(node('span', '', 'Discovered'));
   const usage = usageSummary([task]);
   if (usage.tokens !== undefined) meta.append(node('span', '', `${usage.tokens.toLocaleString()} tokens`));
@@ -263,8 +264,7 @@ function card(task, project) {
   const footer = node('div', 'card-meta card-footer');
   const agent = run?.agent || task.spec.agent || project.defaultAgent;
   if (agent) footer.append(node('span', '', agentName(agent)));
-  const details = question ? 'Needs input' : task.status === 'review' ? 'Review' : 'Details';
-  footer.append(button(details, () => send('details', { taskKey: task.key }), question ? 'text-button needs-input' : 'text-button'));
+  footer.append(button(task.status === 'review' ? 'Review' : 'Details', () => send('details', { taskKey: task.key }), 'text-button'));
   result.append(footer);
   return result;
 }
@@ -495,7 +495,7 @@ function renderDetails(task, run, details) {
   }
   const actions = node('div', 'actions detail-actions');
   const session = details?.session;
-  const live = ['active', 'waiting'].includes(session?.status);
+  const live = ['active', 'waiting'].includes(session?.status) || !!session?.input?.question;
   const managedCodex = run?.agent === 'codex' && !run.imported;
   if ((run?.sessionId && (!managedCodex || details?.codexSidebar)) || task.reviewKind === 'trust') actions.append(button(task.reviewKind === 'trust' ? 'Open Claude Code to Trust Worktree' : 'Open Session', () => send('session', { taskKey: task.key }), 'primary'));
   if ((managedCodex && run.sessionId) || (session?.launcher === 'codex-vscode' && !live)) {
@@ -522,7 +522,7 @@ function renderDetails(task, run, details) {
     if (task.status !== 'done') actions.append(button('Link to Plan Task', () => send('link', { taskKey: task.key })));
   }
   if (actions.children.length) body.append(actions);
-  if (task.status === 'review' && ['final', 'interrupted'].includes(task.reviewKind) && !live && !session?.input?.question && !details?.requests?.length) {
+  if (task.status === 'review' && ['final', 'interrupted'].includes(task.reviewKind) && !live && !details?.requests?.length) {
     appendApproval(body, task, run, details);
   }
   if (details?.requests?.length) {

@@ -624,6 +624,11 @@ func (e *Engine) accept(ctx context.Context, key string, review acceptance) erro
 			current.ReviewKind != task.ReviewKind || current.ProjectID != task.ProjectID {
 			return errors.New("the task changed while you were reviewing it")
 		}
+		if run != nil {
+			if session := state.Sessions[sessionKey(run.Agent, run.SessionID)]; session != nil && session.Input.pending() {
+				return errors.New("answer or cancel the pending question before approving")
+			}
+		}
 		if accepted != "" {
 			currentProject := state.Projects[current.ProjectID]
 			if currentProject == nil || currentProject.IntegrationBranch != project.IntegrationBranch {
@@ -634,9 +639,6 @@ func (e *Engine) accept(ctx context.Context, key string, review acceptance) erro
 			stored := state.Runs[run.ID]
 			if stored == nil || stored.Phase != run.Phase || stored.Updated != run.Updated {
 				return errors.New("the session changed while you were reviewing it")
-			}
-			if session := state.Sessions[sessionKey(run.Agent, run.SessionID)]; session != nil && session.Input.pending() {
-				return errors.New("answer or cancel the pending question before approving")
 			}
 			stored.Phase = phaseDone
 			stored.AcceptedAt, stored.Integration, stored.Deliverable = nowMillis(), accepted, deliverable

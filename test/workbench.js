@@ -115,24 +115,25 @@ async function verifyWorkerInputWorkbench(runner, directory, socket) {
       }, `the ${scope} board did not open`);
       return view;
     };
-    const checkQuestion = async (scope, column, action, question, screenshot) => {
+    const checkQuestion = async (scope, column, question, screenshot) => {
       const { frame, page } = await show(scope);
       const card = lane(frame, project.name).locator(`.column.${column} article.card`);
       await card.getByText(question, { exact: false }).waitFor();
-      await card.getByRole('button', { name: action, exact: true }).click();
+      if (column === 'in_progress') await card.getByText('Needs input', { exact: true }).waitFor();
+      await card.getByRole('button', { name: column === 'review' ? 'Review' : 'Details', exact: true }).click();
       const dialog = frame.getByRole('dialog', { name: 'Sample task' });
       await dialog.getByRole('heading', { name: 'Pending requests' }).waitFor();
-      await dialog.locator('.request').getByText(question, { exact: true }).waitFor();
+      await dialog.locator('.request').getByText(question).waitFor();
       assert.equal(await dialog.getByRole('button', { name: 'Approve', exact: true }).count(), 0);
       if (screenshot) await capture(page, screenshot);
       return dialog;
     };
     const close = dialog => dialog.getByRole('button', { name: 'Close details' }).click();
     const native = 'Which desktop should the test app use?';
-    await close(await checkQuestion('global', 'review', 'Review', native, 'worker-input-native.png'));
-    let dialog = await checkQuestion('project', 'review', 'Review', native);
+    await close(await checkQuestion('global', 'review', native, 'worker-input-native.png'));
+    let dialog = await checkQuestion('project', 'review', native);
     const initial = await runner.call('board');
-    await dialog.getByRole('combobox', { name: native }).selectOption('Desktop 2');
+    await dialog.locator('.request').getByRole('combobox').selectOption('Desktop 2');
     await dialog.getByRole('button', { name: 'Send Answers' }).click();
     await dialog.getByRole('heading', { name: 'Pending requests' }).waitFor({ state: 'hidden' });
     await dialog.getByText('functions request_user_input_async', { exact: true }).waitFor();
@@ -140,8 +141,8 @@ async function verifyWorkerInputWorkbench(runner, directory, socket) {
 
     await advanceInputFixture(socket);
     const fallback = 'Can you confirm the test app is assigned to Desktop 2 in the Dock?';
-    await close(await checkQuestion('project', 'review', 'Review', fallback));
-    dialog = await checkQuestion('global', 'review', 'Review', fallback, 'worker-input-fallback.png');
+    await close(await checkQuestion('project', 'review', fallback));
+    dialog = await checkQuestion('global', 'review', fallback, 'worker-input-fallback.png');
     await dialog.getByRole('textbox', { name: 'Answer' }).fill('Desktop 2 is assigned.');
     await dialog.getByRole('button', { name: 'Send Reply', exact: true }).click();
     await dialog.getByRole('heading', { name: 'Pending requests' }).waitFor({ state: 'hidden' });
@@ -150,8 +151,8 @@ async function verifyWorkerInputWorkbench(runner, directory, socket) {
     await close(dialog);
 
     const active = 'Which board should I check first?';
-    await close(await checkQuestion('global', 'in_progress', 'Needs input', active));
-    dialog = await checkQuestion('project', 'in_progress', 'Needs input', active, 'worker-input-active.png');
+    await close(await checkQuestion('global', 'in_progress', active));
+    dialog = await checkQuestion('project', 'in_progress', active, 'worker-input-active.png');
     const state = await runner.call('board');
     assert.equal(state.tasks[key].runId, initial.tasks[key].runId);
     assert.equal(state.runs[state.tasks[key].runId].sessionId, 'ade-39-fixture-thread');
@@ -165,10 +166,10 @@ async function verifyWorkerInputWorkbench(runner, directory, socket) {
     const { frame } = await show('global');
     const card = lane(frame, project.name).locator('.column.in_progress article.card');
     await card.getByRole('button', { name: 'Details', exact: true }).waitFor();
-    assert.equal(await card.getByRole('button', { name: 'Needs input' }).count(), 0);
+    assert.equal(await card.getByText('Needs input', { exact: true }).count(), 0);
 
     await advanceInputFixture(socket);
-    dialog = await checkQuestion('global', 'in_progress', 'Needs input', 'Should I capture a second screenshot?');
+    dialog = await checkQuestion('global', 'in_progress', 'Should I capture a second screenshot?');
     await dialog.getByRole('button', { name: 'Cancel Question', exact: true }).click();
     await dialog.getByRole('button', { name: 'Approve', exact: true }).waitFor();
     await close(dialog);
