@@ -105,7 +105,7 @@ async function main() {
         env.AGENT_DASHBOARD_TEST_RUNTIME_PATH = runtimePath;
         env.AGENT_DASHBOARD_TEST_PREVIOUS_VERSION = previousVersion;
       }
-      if (['packageSmoke', 'launcher', 'master', 'project', 'masterWithFolder'].includes(scope)) {
+      if (['launcher', 'master', 'project', 'masterWithFolder'].includes(scope)) {
         const port = await loopbackPort();
         launchArgs.push('--remote-debugging-address=127.0.0.1', `--remote-debugging-port=${port}`);
         env.AGENT_DASHBOARD_TEST_UI_PORT = String(port);
