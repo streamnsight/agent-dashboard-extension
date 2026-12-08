@@ -2,14 +2,14 @@
 
 Agent Dashboard tracks local Codex and Claude Code work in VS Code. The Global Board shows every project and discovered work. The Project Board gives a single checkout its own planning, task, and review view. Both connect to one local runner.
 
-## Install the Apple silicon pilot
+## Install Agent Dashboard
 
-1. In VS Code, run **Extensions: Install from VSIX** and choose `agent-dashboard-darwin-arm64.vsix`.
-2. Use Codex, Claude Code, or both. On Apple silicon, the runner can use the Codex executable bundled with the official VS Code extension or the ChatGPT desktop app in `/Applications`. Sign in to Codex with ChatGPT or to Claude Code with your Claude subscription. Set the executable path in VS Code Settings if the runner can't find your agent. [Codex CLI](https://learn.chatgpt.com/docs/cli) · [Claude Code setup](https://code.claude.com/docs/en/setup)
+1. In VS Code, run **Extensions: Install from VSIX** and choose the package for your platform. The desktop targets are `darwin-arm64`, `darwin-x64`, `win32-x64`, and `linux-x64`.
+2. Install Git and sign in to Codex with ChatGPT or to Claude Code with your Claude subscription. Set the executable path in VS Code Settings if the runner can't find your agent. On Windows, select the native `.exe` and use a Codex CLI version that supports native Windows Unix sockets for the managed App Server. [Codex CLI](https://learn.chatgpt.com/docs/cli) · [Claude Code setup](https://code.claude.com/docs/en/setup)
 3. Click the **Agent Dashboard** icon in the left Activity Bar to open the Global Board in the center editor. Click **Start Runner** if prompted. Run **Agent Dashboard: Open Master Workspace** for a separate window with all projects.
 4. Click **New Project Plan**, select a folder or create one, and choose your agent. The dashboard opens that folder's `PLAN.md` and loads the planning instructions into the new chat. Read the guide beside the chat, then send your planning brief. Use **Planning Chat** to return to the saved conversation. The master workspace can display any folders you add to its Explorer.
 
-The runner starts as a separate local process and keeps dispatching while VS Code is closed and the Mac is awake. Use **Agent Dashboard: Stop Runner** to stop the scheduler. You can view a project board by running **Agent Dashboard: Open Board** in that project's folder or worktree.
+The runner starts as a separate local process and keeps dispatching while VS Code is closed and the computer is awake. All VS Code windows for the same user reconnect to the runner. Use **Agent Dashboard: Stop Runner** to stop the scheduler. You can view a project board by running **Agent Dashboard: Open Board** in that project's folder or worktree.
 
 After installing an updated VSIX, use **Stop Runner** and **Start Runner** when you're ready to switch to the bundled runner in that version. The new runner reads the same local project and task history.
 
@@ -31,7 +31,7 @@ Managed Claude workers use the native login with optional user, project, and loc
 
 If a managed Claude session reports a usage limit, its card shows the reason in **Review** and new Claude tasks stay in **TODO**. You can retry in the original session. The runner starts queued Claude work again after it observes a new response from that session.
 
-Use **Agent Dashboard: Connect or Disconnect Codex Sidebar** to opt in to opening managed Codex cards in the native sidebar beside the board. It uses the official extension's experimental CLI setting, which applies to VS Code windows as they reload. The runner and sidebar then share one Codex App Server. A reply in Codex continues the original thread, moves its card to **In Progress**, and counts toward its recorded usage. Run the same command to restore your previous Codex CLI setting.
+On macOS and Linux, use **Agent Dashboard: Connect or Disconnect Codex Sidebar** to open managed Codex cards in the native sidebar beside the board. It uses the official extension's experimental CLI setting, which applies to VS Code windows as they reload. The runner and sidebar then share one Codex App Server. A reply in Codex continues the original thread, moves its card to **In Progress**, and counts toward its recorded usage. Run the same command to restore your previous Codex CLI setting. On Windows, use **Open in Terminal** or **Review** for managed Codex cards.
 
 Use a card's **Review** action for history, changed files, tests, pending requests, and final acceptance. **Open in Terminal** connects to the same Codex thread and reuses the terminal in that window. Discovered Codex IDE conversations link to their Codex sidebar. Claude Code background jobs open through `claude attach`. For Claude Code worktree trust, use **Open Claude Code to Trust Worktree**, accept native workspace trust, and retry the task.
 
@@ -59,21 +59,30 @@ Completed linked tasks stay Done when their original chats are reused for other 
 
 In the project window, a live Claude chat started in VS Code opens in its original sidebar. Live chats started in a terminal stay there, with available details on the card. Saved Claude chats can open beside the board, including chats from sibling Git worktrees with Claude Code for VS Code 2.1.300 or later. [Claude Code session links](https://code.claude.com/docs/en/vs-code#launch-a-vs-code-tab-from-other-tools)
 
-`~/Library/Application Support/Agent Dashboard/` holds `dashboard.sqlite`, `Dashboard.code-workspace`, `GLOBAL_PLAN.md`, runner binaries and logs, and task worktrees. Project draft files live in their selected project folders. Codex and Claude Code use their native credentials and session files.
+The local data directory holds `dashboard.sqlite`, `Dashboard.code-workspace`, `GLOBAL_PLAN.md`, runner binaries and logs, and task worktrees. Project draft files live in their selected project folders. Codex and Claude Code use their native credentials and session files.
+
+| Platform | Data directory | Runner connection |
+| --- | --- | --- |
+| macOS | `~/Library/Application Support/Agent Dashboard/` | Private Unix socket |
+| Windows | `%LOCALAPPDATA%\Agent Dashboard\` | Named pipe restricted to the current user |
+| Linux | `$XDG_DATA_HOME/agent-dashboard/`, defaulting to `~/.local/share/agent-dashboard/` | Private Unix socket |
+
+Use a directory controlled by your account when setting `AGENT_DASHBOARD_DATA_DIR`.
 
 ## Build and test
 
-Use Go 1.23 or newer, Apple command-line developer tools, and Node.js 22 or newer. Install dependencies with `npm ci`, then choose tests based on the change.
+Use Go 1.23 or newer, Node.js 22 or newer, and a native C compiler for SQLite. Use the Apple command-line developer tools on macOS, GCC on Linux, or x64 MinGW-w64 GCC on Windows. Install dependencies with `npm ci`, then choose tests based on the change.
 
 | Change | Command | Coverage |
 | --- | --- | --- |
 | Runner, plan parsing, scheduling, or agent adapters | `npm run test:runner` | Go tests for plan validation, queue and review state, Git worktrees, and agent protocol fixtures. |
 | Extension utilities | `npm run test:extension` | Node unit tests without VS Code or a runner. |
+| Local runner portability | `npm run test:local-runner` | Independent extension clients, private endpoint access, Git and agent paths with spaces, and SQLite history after restart. Run on each target OS. |
 | Board launcher | `npm run test:vscode:launcher` | One VS Code window checks opening and refocusing the Global Board from the Activity Bar. |
-| Board workflow or extension-to-runner integration | `npm run build`, then `npm run test:vscode` | The full publish, review, and reconnect workflow across master, project, and worktree windows. |
+| Board workflow or extension-to-runner integration | `npm run build`, then `npm run test:vscode` | The macOS pilot's two-window startup and publish, review, and reconnect workflow across master, project, and worktree windows. |
 
 Use `npm run test:runner -- -run 'TestPlanValidation|TestPublishRequiresExactValidRevision'` to run only the plan and publish tests. `npm test` runs the Go and Node suites together.
 
-For a release, run `npm run package` to write `dist/agent-dashboard-darwin-arm64.vsix`. Pass its path to `npm run test:vscode --` to exercise the installed extension through the full workflow. Pass two VSIX paths in release order to verify that the upgrade retains existing state. The launcher command also accepts one VSIX path.
+Run `npm run package` on the target OS to write `dist/agent-dashboard-<platform>.vsix`. For the macOS pilot, pass its path to `npm run test:vscode --` to exercise the installed extension through the full workflow. Pass two VSIX paths in release order to verify that the upgrade retains existing state. The launcher command also accepts one VSIX path.
 
 The VS Code tests use isolated profiles. The full workflow uses disposable repositories and a simulated worker. Set `VSCODE_EXECUTABLE_PATH` to use a different VS Code installation. The source repository's development plan tracks signed-in agent validation.

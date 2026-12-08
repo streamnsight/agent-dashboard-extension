@@ -12,6 +12,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"agentdashboard/internal/runnerplatform"
 )
 
 type Claude struct {
@@ -21,7 +23,7 @@ type Claude struct {
 }
 
 func newClaude(configured string) *Claude {
-	return &Claude{binary: defaultExecutable(ClaudeAgent, configured)}
+	return &Claude{binary: runnerplatform.Executable(ClaudeAgent, configured)}
 }
 
 func claudeEnvironment() []string {

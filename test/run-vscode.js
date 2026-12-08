@@ -36,7 +36,7 @@ async function main() {
   process.env.AGENT_DASHBOARD_DATA_DIR = dataDir;
   const runner = new Runner(sourcePath, () => ({}));
   try {
-    await fs.mkdir(dataDir, { recursive: true });
+    await fs.mkdir(dataDir, { recursive: true, mode: 0o700 });
     await fs.writeFile(master, '{"folders":[]}');
     if (initialPackage) {
       await fs.mkdir(extensionDevelopmentPath);
@@ -55,8 +55,15 @@ async function main() {
     const windows = launcher ? [['launcher', first]] :
       [['master', master], ['project', first], ['worktree', worktree], ['masterWithFolder', master]];
     const common = { AGENT_DASHBOARD_DATA_DIR: dataDir, AGENT_DASHBOARD_TEST_FIRST: first, AGENT_DASHBOARD_TEST_SECOND: second,
+      AGENT_DASHBOARD_TEST_RUNNER_RACE: root,
       AGENT_DASHBOARD_TEST_CLAUDE_STATE: claudeState, CLAUDE_CONFIG_DIR: path.join(root, 'claude-config') };
-    for (const [scope, folder] of windows) {
+    if (!launcher && !initialPackage) {
+      const peers = await Promise.allSettled([runWindow('peer1', first), runWindow('peer2', second)]);
+      for (const peer of peers) if (peer.status === 'rejected') throw peer.reason;
+    }
+    for (const [scope, folder] of windows) await runWindow(scope, folder);
+
+    async function runWindow(scope, folder) {
       console.log(`Testing VS Code ${scope} window`);
       const userData = path.join(root, `profile-${scope}`);
       await fs.mkdir(path.join(userData, 'User'), { recursive: true });
@@ -126,8 +133,7 @@ async function main() {
   }
 
   async function stopRunner() {
-    if (await runner.health()) await runner.call('stop');
-    for (let attempt = 0; attempt < 30 && await runner.health(); attempt++) await new Promise(resolve => setTimeout(resolve, 60));
+    await runner.stop();
   }
 }
 

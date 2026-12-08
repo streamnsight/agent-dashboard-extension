@@ -2,28 +2,20 @@
 
 const fs = require('node:fs/promises');
 const path = require('node:path');
-const os = require('node:os');
 const http = require('node:http');
-const crypto = require('node:crypto');
-const { spawn } = require('node:child_process');
+const platform = require('./runner-platform');
 
-function socketPath(directory) {
-  const direct = path.join(directory, 'runner.sock');
-  if (Buffer.byteLength(direct) < 100) return direct;
-  const hash = crypto.createHash('sha256').update(directory).digest('hex').slice(0, 20);
-  return path.join('/tmp', `agent-dashboard-${process.getuid()}-${hash}`, 'runner.sock');
-}
+const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 class Runner {
   constructor(extensionPath, configuredAgents) {
     this.extensionPath = extensionPath;
     this.configuredAgents = configuredAgents;
-    this.dataDir = process.env.AGENT_DASHBOARD_DATA_DIR || path.join(os.homedir(), 'Library', 'Application Support', 'Agent Dashboard');
+    this.dataDir = platform.dataDirectory();
   }
 
-  async endpoint() {
-    const directory = await fs.realpath(this.dataDir).catch(() => this.dataDir);
-    return socketPath(directory);
+  endpoint() {
+    return platform.runnerEndpoint(this.dataDir);
   }
 
   async call(action, parameters = {}, timeout = 50000) {
@@ -31,7 +23,7 @@ class Runner {
     const body = JSON.stringify({ ...parameters, action });
     return new Promise((resolve, reject) => {
       const request = http.request({
-        socketPath: socket, path: '/rpc', method: 'POST',
+        socketPath: socket, path: '/rpc', method: 'POST', agent: false,
         headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) },
         timeout
       }, response => {
@@ -73,11 +65,21 @@ class Runner {
     try { return await this.startup; } finally { this.startup = null; }
   }
 
+  async stop() {
+    if (!(await this.health())) return;
+    const { pid } = await this.call('stop');
+    for (let attempt = 0; attempt < 80; attempt++) {
+      if (pid ? !platform.processRunning(pid) : !(await this.health())) return;
+      await pause(125);
+    }
+    throw new Error('The Agent Dashboard runner is still shutting down.');
+  }
+
   async launch() {
     const current = await this.health();
     if (current) return current;
-    if (process.platform !== 'darwin' || process.arch !== 'arm64') {
-      throw new Error('This Agent Dashboard VSIX runs on Apple silicon macOS.');
+    if (!platform.supported) {
+      throw new Error(`Agent Dashboard has no runner for ${platform.target}.`);
     }
     const directory = path.dirname(await this.workspaceFile());
     const target = await this.installBundledRunner(directory);
@@ -91,9 +93,8 @@ class Runner {
     const log = await fs.open(path.join(logs, 'runner.log'), 'a', 0o600);
     let error;
     try {
-      const child = spawn(target, args, { detached: true, stdio: ['ignore', log.fd, log.fd] });
+      const child = platform.spawnRunner(target, args, log.fd);
       child.once('error', failure => { error = failure; });
-      child.unref();
     } finally {
       await log.close();
     }
@@ -101,25 +102,14 @@ class Runner {
       if (error) throw error;
       const started = await this.health();
       if (started) return started;
-      await new Promise(resolve => setTimeout(resolve, 150));
+      await pause(150);
     }
     throw new Error(`The runner could not start. See ${path.join(logs, 'runner.log')}.`);
   }
 
-  async installBundledRunner(directory) {
-    const binDir = path.join(directory, 'bin');
-    await fs.mkdir(binDir, { recursive: true, mode: 0o700 });
-    const target = path.join(binDir, 'agent-dashboard-runner');
-    const temporary = `${target}.${crypto.randomUUID()}`;
-    try {
-      await fs.copyFile(path.join(this.extensionPath, 'dist', 'agent-dashboard-runner'), temporary);
-      await fs.chmod(temporary, 0o700);
-      await fs.rename(temporary, target);
-    } finally {
-      await fs.rm(temporary, { force: true });
-    }
-    return target;
+  installBundledRunner(directory) {
+    return platform.installRunner(this.extensionPath, directory);
   }
 }
 
-module.exports = { Runner, socketPath };
+module.exports = { Runner };

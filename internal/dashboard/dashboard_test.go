@@ -4,7 +4,9 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -377,15 +379,7 @@ func TestClaudeUsageLimitHoldsNewClaudeWorkUntilTheOriginalSessionResponds(t *te
 	t.Setenv("CLAUDE_CONFIG_DIR", profile)
 	transcripts := filepath.Join(profile, "projects", "native-project")
 	must(t, os.MkdirAll(transcripts, 0o700))
-	binary := filepath.Join(profile, "claude")
-	must(t, os.WriteFile(binary, []byte(`#!/bin/sh
-case "$1" in
-  --version) printf '%s\n' '2.1.337 (Claude Code)' ;;
-  --setting-sources) printf '%s\n' '{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","subscriptionType":"max"}' ;;
-  agents) cat "$CLAUDE_CONFIG_DIR/inventory.json" ;;
-  *) exit 1 ;;
-esac
-`), 0o700))
+	binary := nativeAgentFixture(t)
 	project := registerTestProject(t, store, filepath.Join(root, "app"), ClaudeAgent)
 	write(t, filepath.Join(project.Path, "PLAN.md"), "## Tasks\n"+
 		taskMarkdown("APP-01", "none", "claude")+taskMarkdown("APP-02", "none", "claude")+taskMarkdown("APP-03", "none", "codex"))
@@ -558,6 +552,26 @@ func testStore(t *testing.T) (*Store, string) {
 	must(t, err)
 	t.Cleanup(func() { _ = store.Close() })
 	return store, root
+}
+
+func nativeAgentFixture(t *testing.T) string {
+	t.Helper()
+	binary := filepath.Join(t.TempDir(), "Claude fixture")
+	if runtime.GOOS == "windows" {
+		binary += ".exe"
+	}
+	if out, err := exec.Command("go", "build", "-o", binary, "../../test/fixtures/native-agent").CombinedOutput(); err != nil {
+		t.Fatalf("build agent fixture: %v\n%s", err, out)
+	}
+	return binary
+}
+
+func socketTestTemp(prefix string) (string, error) {
+	root := "/tmp"
+	if runtime.GOOS == "windows" {
+		root = os.TempDir()
+	}
+	return os.MkdirTemp(root, prefix)
 }
 
 func registerTestProject(t *testing.T, store *Store, directory, agent string) Project {

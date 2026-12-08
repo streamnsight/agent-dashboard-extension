@@ -7,13 +7,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
-	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
 
+	"agentdashboard/internal/runnerplatform"
 	_ "github.com/mattn/go-sqlite3"
 )
 
@@ -33,7 +33,8 @@ func OpenStore(dataDir string) (*Store, error) {
 	if err := createFile(filepath.Join(dataDir, workspaceName), []byte("{\n  \"folders\": []\n}\n")); err != nil {
 		return nil, err
 	}
-	dsn := url.URL{Scheme: "file", Path: filepath.Join(dataDir, databaseName), RawQuery: "_txlock=immediate&_busy_timeout=5000&_journal_mode=WAL"}
+	dsn := runnerplatform.DatabaseURI(filepath.Join(dataDir, databaseName))
+	dsn.RawQuery = "_txlock=immediate&_busy_timeout=5000&_journal_mode=WAL"
 	db, err := sql.Open("sqlite3", dsn.String())
 	if err != nil {
 		return nil, err

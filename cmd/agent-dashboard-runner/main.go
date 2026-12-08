@@ -1,21 +1,24 @@
 package main
 
 import (
-	"context"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"os"
-	"os/signal"
+	"os/exec"
 	"path/filepath"
-	"syscall"
 
 	"agentdashboard/internal/dashboard"
+	"agentdashboard/internal/runnerplatform"
 )
 
 func main() {
 	if err := run(os.Args[1:]); err != nil {
+		var exit *exec.ExitError
+		if errors.As(err, &exit) {
+			os.Exit(exit.ExitCode())
+		}
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
@@ -45,7 +48,7 @@ func run(args []string) error {
 		if err != nil {
 			return err
 		}
-		ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		ctx, cancel := runnerplatform.ShutdownContext()
 		defer cancel()
 		return dashboard.Serve(ctx, dashboard.ServerOptions{DataDir: *dataDir, Executable: executable, Codex: *codex, Claude: *claude})
 	case "hook":

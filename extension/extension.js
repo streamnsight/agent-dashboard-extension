@@ -5,6 +5,7 @@ const fs = require('node:fs/promises');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { Runner } = require('./runner');
+const { codexBundle } = require('./runner-platform');
 const { Sessions } = require('./sessions');
 
 const panelType = 'agentDashboard.board';
@@ -86,7 +87,7 @@ class Dashboard {
     const current = vscode.workspace.workspaceFile;
     if (current?.scheme !== 'file') return false;
     const expected = path.join(this.runner.dataDir, 'Dashboard.code-workspace');
-    return path.resolve(current.fsPath) === path.resolve(expected) || current.fsPath.replace(/^\/private\/tmp\//, '/tmp/') === expected.replace(/^\/private\/tmp\//, '/tmp/');
+    return path.relative(current.fsPath, expected) === '' || current.fsPath.replace(/^\/private\/tmp\//, '/tmp/') === expected.replace(/^\/private\/tmp\//, '/tmp/');
   }
 
   async defaultScope() {
@@ -195,8 +196,7 @@ class Dashboard {
   }
 
   async stop() {
-    const running = await this.runner.health();
-    if (running) await this.runner.call('stop');
+    await this.runner.stop();
   }
 
   refreshAll() {
@@ -450,6 +450,7 @@ class Dashboard {
   }
 
   async configureCodexSidebar() {
+    if (!codexBundle) throw new Error('On Windows, open managed Codex sessions with Open in Terminal or Review.');
     const codex = vscode.extensions.getExtension('openai.chatgpt');
     if (!codex) throw new Error('Install the official Codex VS Code extension to connect its sidebar.');
     const directory = path.dirname(await this.runner.workspaceFile());
@@ -472,7 +473,7 @@ class Dashboard {
     } else {
       await this.runner.start();
       const runner = await this.runner.installBundledRunner(directory);
-      const executable = previous || path.join(codex.extensionPath, 'bin', 'macos-aarch64', 'codex');
+      const executable = previous || path.join(codex.extensionPath, 'bin', codexBundle, 'codex');
       const args = [runner, 'codex-sidebar', '--data-dir', directory, '--codex', executable, '--'];
       const command = args.map(arg => "'" + arg.replaceAll("'", "'\\''") + "'").join(' ');
       const temporary = `${launcher}.${crypto.randomUUID()}`;

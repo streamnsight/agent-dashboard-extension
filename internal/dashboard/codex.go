@@ -7,13 +7,13 @@ import (
 	"fmt"
 	"net"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
+
+	"agentdashboard/internal/runnerplatform"
 )
 
 type codexRequest struct {
@@ -55,7 +55,7 @@ type Codex struct {
 const codexDaemonLauncher = "codex-daemon"
 
 func newCodex(config ProviderConfig) *Codex {
-	return &Codex{binary: defaultExecutable(CodexAgent, config.Codex), socket: filepath.Join(config.SocketDir, "codex.sock"),
+	return &Codex{binary: runnerplatform.Executable(CodexAgent, config.Codex), socket: filepath.Join(config.SocketDir, "codex.sock"),
 		dataDir: config.DataDir, signal: config.Signal, events: make(map[string]*codexEvents)}
 }
 
@@ -83,10 +83,10 @@ func (c *Codex) connected(ctx context.Context) (*rpcSocket, error) {
 			_ = probe.Close()
 			return nil, fmt.Errorf("connect to the Codex App Server: %w", err)
 		}
-		if info, statErr := os.Lstat(c.socket); statErr == nil && info.Mode()&os.ModeSocket == 0 {
-			return nil, errors.New("Codex socket path is occupied")
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
 		}
-		if err := os.Remove(c.socket); err != nil && !os.IsNotExist(err) {
+		if err := runnerplatform.RemoveSocket(c.socket); err != nil {
 			return nil, err
 		}
 		if err := c.startServer(); err != nil {
@@ -163,11 +163,11 @@ func (c *Codex) startServer() error {
 		return err
 	}
 	defer log.Close()
-	cmd := exec.Command(c.binary, "app-server", "--listen", "unix://"+c.socket, "-c", `model_provider="openai"`)
+	cmd := runnerplatform.Command(context.Background(), c.binary, "app-server", "--listen", "unix://"+c.socket, "-c", `model_provider="openai"`)
 	cmd.Dir = c.dataDir
 	cmd.Env = codexEnvironment()
 	cmd.Stdout, cmd.Stderr = log, log
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	runnerplatform.Detach(cmd)
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("start Codex App Server: %w", err)
 	}
