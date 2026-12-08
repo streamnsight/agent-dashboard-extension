@@ -39,7 +39,8 @@ async function run() {
     // The installed extension and its runner can find Git, but no build tools.
     process.env.PATH = process.env.AGENT_DASHBOARD_TEST_RUNTIME_PATH;
     try {
-      await verifyPackageSmoke(runner, first, extension.packageJSON.version, process.env.AGENT_DASHBOARD_TEST_PREVIOUS_VERSION);
+      await verifyPackageSmoke(runner, first, extension.packageJSON.version, process.env.AGENT_DASHBOARD_TEST_PREVIOUS_VERSION,
+        process.env.AGENT_DASHBOARD_TEST_UPGRADE_STATE);
     } finally {
       process.env.PATH = originalPath;
     }
