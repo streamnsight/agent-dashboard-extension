@@ -114,7 +114,7 @@ function renderBoard() {
   heading.append(node('h1', '', focused?.name || 'Global Board'));
   heading.append(node('p', 'subtle', focused ? focused.path : `${projects.length} ${projects.length === 1 ? 'project' : 'projects'} · ${tasks.length} ${tasks.length === 1 ? 'task' : 'tasks'}`));
   const actions = node('div', 'actions');
-  actions.append(focused ? button('Open Global Board', () => send('global')) : button('New Project Plan', () => send('newProject'), 'primary'));
+  actions.append(focused ? button('View All Projects', () => send('global')) : button('New Project Plan', () => send('newProject'), 'primary'));
   if (!focused) actions.append(button('Adopt Existing Project', () => send('adoptProject')),
     button('Global Plan', () => send('globalPlan')));
   actions.append(button('Settings', renderSettings));
@@ -230,9 +230,8 @@ function lane(project, tasks, collapsible) {
   if (project.id) {
     const actions = node('div', 'actions lane-actions');
     if (hasRunState) {
-      const action = button('', () => send('projectRunState', { projectId: project.id, paused: !project.paused }),
+      const action = button(project.paused ? 'Run' : 'Pause', () => send('projectRunState', { projectId: project.id, paused: !project.paused }),
         project.paused ? 'project-run-control held' : 'project-run-control');
-      action.setAttribute('aria-label', project.paused ? 'Run' : 'Pause');
       action.title = project.paused ? 'Start running the plan for this project' : 'Pause this project';
       action.dataset.projectRun = project.id;
       actions.append(action);
@@ -247,7 +246,6 @@ function lane(project, tasks, collapsible) {
     more.append(node('summary', '', 'More'));
     const options = node('div', 'more-options');
     options.append(button('Open Plan', () => { more.removeAttribute('open'); send('plan', { projectId: project.id }); }),
-      button('Pin Planning Chat', () => { more.removeAttribute('open'); send('planning', { projectId: project.id, choose: true }); }),
       button('Planning Instructions', () => { more.removeAttribute('open'); send('planningInstructions', { projectId: project.id }); }));
     more.append(options);
     actions.append(more);
@@ -643,8 +641,9 @@ function renderDetails(task, run, details) {
     .sort((a, b) => b.acceptedAt - a.acceptedAt || a.id.localeCompare(b.id));
   const repair = run?.approvalRepairs?.at(-1);
   const boardReason = state?.blocked?.[task.key];
+  const automaticReview = state?.automaticReview?.[task.key];
   const openPlanning = state?.reviewInPlanning?.[task.key];
-  const raw = JSON.stringify([task, run, details, attempts, previous, boardReason, openPlanning]);
+  const raw = JSON.stringify([task, run, details, attempts, previous, boardReason, automaticReview, openPlanning]);
   if (overlay === 'details' && raw === lastDetails) return;
   const draft = new Map(Array.from(drawer.querySelectorAll('[data-draft]'))
     .filter(input => !input.hasAttribute('data-handoff') || input.value !== input.defaultValue)
@@ -655,7 +654,8 @@ function renderDetails(task, run, details) {
   const historyOpen = drawer.querySelector('.previous-results')?.open || false;
   lastDetails = raw;
   const body = showDrawer(task.spec.title, 'details', `${task.spec.id} · ${statusName(task.status)}`);
-  const reason = boardReason || (task.reviewKind === 'final' && run?.completionIssue) || (task.status === 'todo' && task.spec.hold) || task.reason;
+  const reason = details?.importedReview ? details.importedReview.blocker :
+    boardReason || (task.reviewKind === 'final' && run?.completionIssue) || (task.status === 'todo' && task.spec.hold) || task.reason;
   if (reason) body.append(node('p', 'review-reason', reason));
   if (repair) appendRepair(body, task, run, repair);
   appendProjectReviews(body, run?.projectReviews);
@@ -715,11 +715,12 @@ function renderDetails(task, run, details) {
   const projectReview = run?.projectReviews?.at(-1);
   const project = state?.projects?.[task.projectId];
   const planning = state?.sessions?.[`codex:${project?.planningSession}`];
-  const reviewPending = (openPlanning && planning?.status === 'waiting') ||
+  const reviewPending = (openPlanning && (planning?.status === 'waiting' || planning?.input?.question)) ||
     !!project?.coordination?.turn?.reviews?.[task.spec.id]?.report ||
-    (projectReview?.runUpdated === run?.updated && ['pending', 'blocked', 'worker'].includes(projectReview?.status)) ||
+    (projectReview?.runUpdated === run?.updated && ['pending', 'blocked', 'worker', 'recheck'].includes(projectReview?.status)) ||
     projectReview?.status === 'stale';
-  if (task.status === 'review' && ['final', 'interrupted'].includes(task.reviewKind) && !live && !details?.requests?.length && !reviewPending) {
+  if (task.status === 'review' && ['final', 'interrupted'].includes(task.reviewKind) && !live && !details?.requests?.length &&
+      !reviewPending && !automaticReview) {
     appendApproval(body, task, run, details);
   }
   if (details?.requests?.length) {
@@ -771,7 +772,6 @@ function appendApproval(body, task, run, details) {
       body.append(node('p', 'subtle', 'Checking the original session result…'));
       return;
     }
-    if (result.blocker) body.append(node('p', 'review-reason', result.blocker));
     if (result.commit) {
       body.append(node('p', 'preserve', `${result.subject}\nCommit ${result.commit}`),
         node('p', 'subtle', result.integrated ? `Already integrated into ${result.branch}` : `Approve integrates this commit into ${result.branch}.`),

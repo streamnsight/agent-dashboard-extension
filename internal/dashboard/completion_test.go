@@ -164,6 +164,33 @@ func TestAutomaticApprovalIntegratesRepairsAndReleasesSuccessor(t *testing.T) {
 	}
 }
 
+func TestAutomaticApprovalRetiresGitRepairWhenExactCommitReachesTarget(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	engine, worker, project, run, dependent := completionFixture(t)
+	commit := completionCommit(t, run, "verified change\n")
+	write(t, filepath.Join(project.Path, "tracked.txt"), "conflicting change\n")
+	gitMust(t, project.Path, "commit", "-am", "Advance the integration branch")
+	worker.finish(run, passingEvidence(run, commit))
+	engine.reconcile(ctx)
+	state := readState(t, engine.store)
+	if repair := state.Runs[run.ID].currentRepair(); repair == nil || repair.State != repairQueued ||
+		state.Tasks[run.TaskKey].ReviewKind != "repair" || worker.textTurns != 0 {
+		t.Fatal("the unresolved merge conflict should queue a repair")
+	}
+
+	gitMust(t, project.Path, "merge", "--no-edit", "-X", "theirs", commit)
+	target := gitMust(t, project.Path, "rev-parse", "HEAD")
+	engine = restartCompletionRunner(t, engine)
+	runCycle(t, engine)
+	state = readState(t, engine.store)
+	stored := state.Runs[run.ID]
+	if state.Tasks[run.TaskKey].Status != Done || stored.Integration != commit || stored.currentRepair().State != repairFinished ||
+		state.Tasks[dependent].RunID == "" || worker.textTurns != 0 || gitMust(t, project.Path, "rev-parse", "HEAD") != target {
+		t.Fatalf("the runner did not accept the exact integrated commit before dispatching the obsolete repair: %+v", stored)
+	}
+}
+
 func TestAutomaticApprovalRecordsVerificationOnlyDeliverable(t *testing.T) {
 	t.Parallel()
 	engine, worker, project, run, dependent := completionFixture(t)
@@ -225,11 +252,14 @@ func TestAutomaticApprovalReturnsFailedAndStaleEvidence(t *testing.T) {
 
 func TestAutomaticApprovalRechecksBeforeIntegration(t *testing.T) {
 	t.Parallel()
-	for _, blocker := range []string{"native question", "native tool approval", "new user default", "project paused", "new commit", "new task definition"} {
+	for _, blocker := range []string{"native question", "native tool approval", "new user default", "project paused", "new commit", "new task definition", "new default integration branch"} {
 		t.Run(blocker, func(t *testing.T) {
 			t.Parallel()
 			ctx := context.Background()
 			engine, worker, project, run, dependent := completionFixture(t)
+			if blocker == "new default integration branch" {
+				must(t, engine.store.ConfigureProject(ctx, project.ID, CodexAgent, ""))
+			}
 			commit := completionCommit(t, run, "verified change\n")
 			worker.finish(run, passingEvidence(run, commit))
 			reads := 0
@@ -254,6 +284,8 @@ func TestAutomaticApprovalRechecksBeforeIntegration(t *testing.T) {
 						state.Tasks[run.TaskKey].Spec.Acceptance = []string{"Different acceptance criteria"}
 						return nil
 					}))
+				case "new default integration branch":
+					gitMust(t, project.Path, "branch", "dev", run.Base)
 				}
 			}
 			runCycle(t, engine)

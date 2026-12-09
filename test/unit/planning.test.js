@@ -81,7 +81,7 @@ function planningWindow({ sidebar = true, action, chat, available = true, worksp
 
 test('a separate Codex server offers reload and an explicit terminal choice', async () => {
   const { dashboard, project, calls, saved } = planningWindow();
-  await dashboard.planning(project, false);
+  await dashboard.planning(project);
   assert.deepEqual(calls.slice(-2), [['sidebar', 'pinned'], ['warning', true, 'Reload Window', 'Open in Terminal']]);
   assert.equal(saved.size, 0);
   assert.equal(calls.some(([name]) => name === 'command' || name === 'terminal'), false);
@@ -97,7 +97,7 @@ test('board navigation and Planning Chat route to the same registered project an
     requests.set(kind, request);
   };
   await dashboard.openProjectBoard(project);
-  await dashboard.planning(project, false);
+  await dashboard.planning(project);
   assert.deepEqual(requests.get('board'), { projectId: project.id });
   assert.equal(requests.get('planning').pinnedCodex, project.planningSession);
 
@@ -123,7 +123,7 @@ test('a selected window reload reopens the exact pin when the sidebar bridge is 
   for (const [name, workspaceFile] of [['bare folder', undefined], ['single-folder .code-workspace', 'Project.code-workspace']]) {
     await t.test(name, async () => {
       const { dashboard, project, calls, saved } = planningWindow({ action: 'Reload Window', workspaceFile });
-      await dashboard.planning(project, false);
+      await dashboard.planning(project);
       assert.deepEqual(calls.at(-1), ['command', 'workbench.action.reloadWindow']);
       assert.equal(saved.get('planningReload').request.session.id, 'pinned');
       dashboard.sessions.openManagedPlanningSidebar = async id => { calls.push(['reloaded sidebar', id]); return true; };
@@ -157,7 +157,7 @@ test('a saved reload for another folder does not open in the current workspace',
 
 test('the explicit terminal choice keeps the pinned runner-owned thread', async () => {
   const { dashboard, project, calls } = planningWindow({ action: 'Open in Terminal' });
-  await dashboard.planning(project, false);
+  await dashboard.planning(project);
   assert.deepEqual(calls.filter(([name]) => name === 'codexPlanningSession' || name === 'terminal'), [
     ['codexPlanningSession', 'pinned'], ['codexPlanningSession', 'pinned'], ['terminal', 'pinned', true]
   ]);
@@ -175,7 +175,7 @@ test('a connection failure offers a persistent retry of the same pinned thread',
     }
     return call(name, params);
   };
-  await dashboard.planning(project, false);
+  await dashboard.planning(project);
   assert.deepEqual(calls.filter(([name]) => name !== 'resolveProject'), [
     ['codexPlanningSession', 'pinned'], ['error', true, 'The Codex App Server could not start.', 'Retry'],
     ['codexPlanningSession', 'pinned'], ['terminal', 'pinned', false]
@@ -184,7 +184,7 @@ test('a connection failure offers a persistent retry of the same pinned thread',
 
 test('a missing pin presents an explicit replacement choice before changing the pin', async () => {
   const { dashboard, project, calls } = planningWindow({ sidebar: false, available: false, action: 'Choose Chat', chat: 'existing' });
-  await dashboard.planning(project, false);
+  await dashboard.planning(project);
   assert.deepEqual(calls.filter(([name]) => ['error', 'picker', 'planning', 'terminal'].includes(name)), [
     ['error', true, 'The pinned Codex chat pinned is unavailable.', 'Retry', 'Choose Chat'],
     ['picker', 'existing', 'Start a new planning chat'],

@@ -302,6 +302,12 @@ Use decision "integrate" if the result passes. Provide the full verified commit,
 			if review.Reason != "" {
 				fmt.Fprintf(&prompt, "Result status: %s\n", review.Reason)
 			}
+			if review.OnTarget {
+				fmt.Fprintf(&prompt, "The offered commit is already on %s. Verify the result and reassess any outstanding hold.\n", review.TargetBranch)
+			}
+			if previous := run.currentProjectReview(); previous != nil && previous.Status == projectReviewRecheck {
+				fmt.Fprintf(&prompt, "Previous hold: %s\n", previous.Reason)
+			}
 			fmt.Fprintf(&prompt, "\nAcceptance criteria:\n- %s\n\n", strings.Join(run.Spec.Acceptance, "\n- "))
 		}
 	}

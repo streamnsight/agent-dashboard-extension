@@ -41,7 +41,7 @@
     },
     "commands": [
       { "command": "agentDashboard.openBoard", "title": "Open Board", "category": "Agent Dashboard" },
-      { "command": "agentDashboard.openGlobalBoard", "title": "Open Global Board", "category": "Agent Dashboard" },
+      { "command": "agentDashboard.openGlobalBoard", "title": "View All Projects", "category": "Agent Dashboard" },
       { "command": "agentDashboard.openMaster", "title": "Open Master Workspace", "category": "Agent Dashboard" },
       { "command": "agentDashboard.startRunner", "title": "Start Runner", "category": "Agent Dashboard" },
       { "command": "agentDashboard.stopRunner", "title": "Stop Runner", "category": "Agent Dashboard" },

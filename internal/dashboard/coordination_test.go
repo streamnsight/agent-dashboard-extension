@@ -292,6 +292,8 @@ type projectAgentFixture struct {
 	threads        map[string]*codexThread
 	interrupted    int
 	delayInterrupt bool
+	onThreadRead   func(id string, includeTurns bool)
+	configReviewer string
 }
 
 func coordinationFixture(t *testing.T, capacity int) (*Engine, *projectAgentFixture, Project, Session) {
@@ -384,6 +386,8 @@ func (f *projectAgentFixture) reply(message rpcMessage) any {
 		return map[string]any{"account": map[string]string{"type": "chatgpt"}}
 	case "account/rateLimits/read":
 		return map[string]any{"ordinaryUsageAllowed": true, "rateLimits": map[string]any{}}
+	case "config/read":
+		return map[string]any{"config": codexApprovals{Reviewer: f.configReviewer}}
 	case "thread/list":
 		var threads []codexThread
 		for _, known := range f.threads {
@@ -399,6 +403,9 @@ func (f *projectAgentFixture) reply(message rpcMessage) any {
 		f.threads[id] = thread
 		return map[string]any{"thread": thread}
 	case "thread/read", "thread/resume":
+		if message.Method == "thread/read" && f.onThreadRead != nil {
+			f.onThreadRead(params.ThreadID, params.IncludeTurns)
+		}
 		if thread != nil {
 			copy := *thread
 			if !params.IncludeTurns {
@@ -423,6 +430,19 @@ func (f *projectAgentFixture) reply(message rpcMessage) any {
 		}
 	}
 	return map[string]any{}
+}
+
+func (f *projectAgentFixture) setSavedReviewer(t *testing.T, threadID, reviewer string) string {
+	t.Helper()
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	path := f.threads[threadID].Path
+	file, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0o600)
+	must(t, err)
+	_, err = fmt.Fprintf(file, "\n"+`{"type":"turn_context","payload":{"approval_policy":"on-request","approvals_reviewer":%q}}`+"\n", reviewer)
+	must(t, err)
+	must(t, file.Close())
+	return path
 }
 
 func interruptFixtureTurn(thread *codexThread) {

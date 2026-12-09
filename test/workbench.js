@@ -199,16 +199,19 @@ async function verifyReviewPolicy(runner, first, second) {
     await until(() => policy(true, true, undefined), 'the User default did not return to required review');
     await setProjectReview(false, true);
     await vscode.commands.executeCommand('agentDashboard.openGlobalBoard');
-    await verifyReviewCompletion((await findBoard(browser, page, '')).frame, runner, site, tool, setProjectReview);
+    await verifyReviewCompletion((await findBoard(browser, page, '')).frame, runner, site, tool, setProjectReview, projectBoard);
   } finally {
     await browser.close();
   }
 }
 
-async function verifyReviewCompletion(frame, runner, site, tool, setProjectReview) {
-  const gitHead = repo => execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repo, encoding: 'utf8' }).trim();
+async function verifyReviewCompletion(frame, runner, site, tool, setProjectReview, projectBoard) {
+  const git = (repo, ...args) => execFileSync('git', args, { cwd: repo, encoding: 'utf8' }).trim();
+  const gitHead = repo => git(repo, 'rev-parse', 'HEAD');
   const autoBase = gitHead(site.path);
   const manualBase = gitHead(tool.path);
+  git(site.path, 'switch', '-c', 'pilot');
+  await runner.call('projectSettings', { projectId: site.id, agent: 'claude', branch: 'pilot' });
   const key = `${site.id}:AUTO-01`;
   const successor = `${site.id}:AUTO-02`;
   const manual = `${tool.id}:MAN-01`;
@@ -303,7 +306,27 @@ async function verifyReviewCompletion(frame, runner, site, tool, setProjectRevie
   await runControl(site, 'Run').click();
   await autoCard.getByText('Final review is required by the VS Code setting', { exact: true }).waitFor();
   assert.equal(gitHead(site.path), autoBase);
+  const resultCommit = gitHead(run.worktree);
+  git(site.path, 'update-ref', 'refs/heads/main', resultCommit, autoBase);
+  const draft = 'Overlapping draft in the integration checkout.\n';
+  const draftPath = path.join(site.path, 'verified.txt');
+  await fs.writeFile(draftPath, draft);
   await setProjectReview(false, true);
+  await autoCard.getByText(/would be overwritten by merge/).waitFor();
+  assert.equal(git(site.path, 'rev-parse', 'main'), resultCommit);
+  assert.equal(git(site.path, 'rev-parse', 'pilot'), autoBase);
+  assert.equal((await runner.call('board')).tasks[successor].runId, undefined);
+  await autoCard.getByRole('button', { name: 'Review', exact: true }).click();
+  await review.getByText(/would be overwritten by merge/).waitFor();
+  assert.equal(await review.getByRole('button', { name: 'Approve', exact: true }).count(), 0);
+  const beforeRestart = await runner.health();
+  await runner.stop();
+  assert.notEqual((await runner.start()).pid, beforeRestart.pid);
+  await until(async () => (await runner.call('board')).blocked[key]?.includes('would be overwritten by merge'),
+    'the restarted runner did not recheck the blocked integration into pilot');
+  assert.equal(await fs.readFile(draftPath, 'utf8'), draft);
+  await fs.rename(draftPath, path.join(site.path, 'kept-draft.txt'));
+  await review.getByRole('button', { name: 'Close details' }).click();
   const autoDone = card(site, 'done', 'Automatic fixture');
   await autoDone.waitFor();
   await card(site, 'done', 'Verify the prerequisite').waitFor();
@@ -326,7 +349,40 @@ async function verifyReviewCompletion(frame, runner, site, tool, setProjectRevie
   await humanReview.getByText('Which fixture result should be integrated?', { exact: true }).waitFor();
   assert.equal(await humanReview.getByRole('button', { name: 'Approve', exact: true }).count(), 0);
   assert.equal(board.tasks[`${site.id}:HUM-01`].reviewKind, 'input');
-  console.log('The paused project held work. After Run and a review policy change, the verified result and its dependent reached Done. The other project used Approve.');
+  await humanReview.getByRole('button', { name: 'Close details' }).click();
+
+  const discoveredTitle = 'Discovered session without evidence';
+  const discoveredId = '34ff4f1f-98fb-42dc-8add-1190a4facf53';
+  const transcriptDir = path.join(process.env.CLAUDE_CONFIG_DIR, 'projects', site.path.replace(/[^A-Za-z0-9]/g, '-'));
+  await fs.mkdir(transcriptDir, { recursive: true });
+  await fs.writeFile(path.join(transcriptDir, `${discoveredId}.jsonl`), JSON.stringify({
+    type: 'assistant', sessionId: discoveredId, message: { content: 'The session has ended.' }
+  }) + '\n');
+  const inventory = JSON.parse(await fs.readFile(inventoryFile, 'utf8'));
+  const discovered = { id: discoveredId.slice(0, 8), sessionId: discoveredId, name: discoveredTitle,
+    cwd: site.path, kind: 'background', state: 'working', startedAt: Date.now() };
+  inventory.push(discovered);
+  const saveDiscovered = async () => {
+    const updatedInventory = `${inventoryFile}.discovered`;
+    await fs.writeFile(updatedInventory, JSON.stringify(inventory));
+    await fs.rename(updatedInventory, inventoryFile);
+  };
+  await saveDiscovered();
+  await card(site, 'in_progress', discoveredTitle).waitFor();
+  Object.assign(discovered, { state: 'done', updatedAt: Date.now() });
+  await saveDiscovered();
+  for (const view of [frame, await projectBoard()]) {
+    const discoveredCard = lane(view, site.name).locator('.column.review article.card')
+      .filter({ has: view.getByRole('button', { name: discoveredTitle, exact: true }) });
+    await discoveredCard.getByText('Check the latest result from the original session', { exact: true }).waitFor();
+    await discoveredCard.getByRole('button', { name: 'Review', exact: true }).click();
+    const dialog = view.getByRole('dialog', { name: discoveredTitle });
+    await dialog.getByText(/identifies no verified result/).waitFor();
+    await dialog.getByRole('button', { name: 'Ask Original Session', exact: true }).waitFor();
+    assert.equal(await dialog.getByRole('button', { name: /^Approve/ }).count(), 0);
+    await dialog.getByRole('button', { name: 'Close details' }).click();
+  }
+  console.log('The held result integrated into pilot after restart and released its dependent. The other project used Approve. Both boards kept the unverified discovered card actionable.');
 }
 
 async function verifyReviewWorktree(runner, projectPath) {
@@ -381,9 +437,13 @@ async function verifyBoardRouting(runner, first, second, worktree) {
     await siteLane.getByRole('button', { name: 'Sample task', exact: true }).waitFor();
     await capture(master, 'board-routing-global.png');
     assert.equal(await siteLane.getByRole('button', { name: 'Open Project Window', exact: true }).count(), 0);
+    assert.deepEqual(await siteLane.locator('.more-options button').allTextContents(), ['Open Plan', 'Planning Instructions']);
     await siteLane.getByText('More', { exact: true }).click();
     await siteLane.getByRole('button', { name: 'Open Plan', exact: true }).click();
-    await until(() => vscode.window.activeTextEditor?.document.uri.fsPath === document.uri.fsPath);
+    await until(async () => {
+      const opened = vscode.window.activeTextEditor?.document.uri;
+      return opened?.scheme === 'file' && await fs.realpath(opened.fsPath) === path.join(site.path, 'PLAN.md');
+    }, 'Open Plan did not open the registered project plan');
     await verifyBoardLaunchers(master, document);
 
     const showProject = async (page, project) => {
@@ -412,38 +472,47 @@ async function verifyBoardRouting(runner, first, second, worktree) {
           if (await thread.isVisible().catch(() => false)) return true;
         }
         return false;
-      }, 'the exact pinned chat did not open in the destination Codex sidebar');
+      }, `the destination Codex sidebar did not open the exact pinned chat on attempt ${opens}`);
     };
 
     const { page: sitePage } = await clickTitle(master, site);
     await verifyPinnedChat(sitePage, 1);
+    await master.bringToFront();
+    const { frame: masterBoard } = await findBoard(browser, master, '');
+    await lane(masterBoard, site.name).getByRole('button', { name: 'Planning Chat', exact: true }).click();
+    await verifyPinnedChat(sitePage, 2);
     await sitePage.keyboard.press('F1');
     const picker = sitePage.locator('.quick-input-widget');
-    await picker.locator('input:visible').fill('>Agent Dashboard: Open Global Board');
-    await picker.getByText('Agent Dashboard: Open Global Board', { exact: true }).click();
+    await picker.locator('input:visible').fill('>Agent Dashboard: View All Projects');
+    await picker.getByText('Agent Dashboard: View All Projects', { exact: true }).click();
     const siteGlobal = (await findBoard(browser, sitePage, '')).frame;
     await siteGlobal.getByRole('heading', { name: 'Global Board', level: 1, exact: true }).waitFor();
+    await lane(siteGlobal, empty.name).getByRole('button', { name: empty.name, exact: true }).waitFor();
 
     const { frame: siteBoard } = await clickTitle(master, site, sitePage);
-    await verifyPinnedChat(sitePage, 2);
+    await verifyPinnedChat(sitePage, 3);
+    const projectLane = lane(siteBoard, site.name);
+    assert.deepEqual(await projectLane.locator('.more-options button').allTextContents(), ['Open Plan', 'Planning Instructions']);
+    await projectLane.getByRole('button', { name: 'Planning Chat', exact: true }).click();
+    await verifyPinnedChat(sitePage, 4);
     await siteBoard.getByRole('button', { name: 'Sample task', exact: true }).waitFor();
     await capture(sitePage, 'board-routing-project.png');
-    await siteBoard.getByRole('button', { name: 'Open Global Board', exact: true }).click();
+    await siteBoard.getByRole('button', { name: 'View All Projects', exact: true }).click();
     const { page: emptyPage, frame: emptyBoard } = await clickTitle(sitePage, empty);
     assert.equal(await emptyBoard.locator('article.card').count(), 0);
     await emptyBoard.getByRole('button', { name: 'Planning Chat', exact: true }).waitFor();
-    await emptyBoard.getByRole('button', { name: 'Open Global Board', exact: true }).click();
+    await emptyBoard.getByRole('button', { name: 'View All Projects', exact: true }).click();
     await emptyPage.getByRole('tab', { name: /^Global Board\b/, selected: true }).waitFor();
     await boardLauncher(emptyPage).click();
     const reopened = await showProject(emptyPage, empty);
     await capture(emptyPage, 'board-routing-empty.png');
-    await reopened.getByRole('button', { name: 'Open Global Board', exact: true }).click();
+    await reopened.getByRole('button', { name: 'View All Projects', exact: true }).click();
     await clickTitle(emptyPage, site, sitePage);
     await clickTitle(master, empty, emptyPage);
     assert.equal((await runner.call('resolveProject', { path: site.path })).planningSession, pinned.id);
     assert.equal((await runner.call('resolveProject', { path: empty.path })).planningSession || '', '');
 
-    await vscode.commands.executeCommand('vscode.openFolder', vscode.Uri.file(worktree), { forceNewWindow: true });
+    await vscode.commands.executeCommand('vscode.openFolder', vscode.Uri.file(await fs.realpath(worktree)), { forceNewWindow: true });
     const worker = await projectWindow(browser, worktree);
     await boardLauncher(worker).click();
     await showProject(worker, site);
@@ -668,6 +737,9 @@ async function verifyWorkerInputWorkbench(runner, directory, socket) {
 }
 
 async function verifyProjectRunWorkbench(runner, first, second, reopened) {
+  const theme = reopened ? 'light' : 'dark';
+  await vscode.workspace.getConfiguration('workbench').update('colorTheme', reopened ? 'Light Modern' : 'Dark Modern',
+    vscode.ConfigurationTarget.Global);
   const runtime = await vscode.commands.executeCommand('agentDashboard.startRunner');
   const projects = [];
   for (const directory of [first, second]) {
@@ -694,32 +766,45 @@ async function verifyProjectRunWorkbench(runner, first, second, reopened) {
         view = await findBoard(browser);
         return view.frame.locator(`body[data-project-id="${global ? '' : site.id}"]`).isVisible();
       }, 'the expected board did not open');
+      await view.frame.locator(`body.vscode-${theme}`).waitFor();
       return view;
     }
     async function checkAction(view, project, paused) {
       const projectLane = lane(view.frame, project.name);
-      const control = projectLane.getByRole('button', { name: paused ? 'Run' : 'Pause', exact: true });
+      const label = paused ? 'Run' : 'Pause';
+      const control = projectLane.getByRole('button', { name: label, exact: true });
       await control.waitFor();
       assert.equal(await projectLane.getByRole('button', { name: /^(Run|Pause)$/ }).count(), 1);
-      assert.equal(await control.textContent(), '', 'the run control is icon-only');
+      assert.equal(await control.textContent(), label);
       assert.equal(await control.getAttribute('title'), paused ? 'Start running the plan for this project' : 'Pause this project');
-      const icon = await control.evaluate(element => {
-        const style = getComputedStyle(element, '::before');
+      const appearance = await control.evaluate(element => {
+        const button = getComputedStyle(element);
+        const icon = getComputedStyle(element, '::before');
         return {
-          color: style.color.match(/\d+/g).map(Number),
-          triangle: style.clipPath.startsWith('polygon('),
-          bars: style.borderLeftWidth === '3px' && style.borderRightWidth === '3px'
+          labelColor: button.color,
+          surface: button.backgroundColor,
+          playFill: icon.backgroundColor,
+          pauseFill: icon.borderLeftColor,
+          triangle: icon.clipPath.startsWith('polygon('),
+          bars: icon.borderLeftWidth === '3px' && icon.borderRightWidth === '3px'
         };
       });
-      const [red, green, blue] = icon.color;
-      assert.ok(paused ? red > Math.max(green, blue) : green > Math.max(red, blue), 'the run icon has its state color');
-      assert.equal(icon.triangle, paused);
-      assert.equal(icon.bars, !paused);
+      assert.equal(appearance.labelColor, 'rgb(0, 0, 0)');
+      assert.equal(paused ? appearance.playFill : appearance.pauseFill, 'rgb(0, 0, 0)');
+      assert.equal(appearance.triangle, paused);
+      assert.equal(appearance.bars, !paused);
+      assert.match(appearance.surface, /^rgb\(/, 'the button has an opaque surface');
+      const [red, green, blue] = appearance.surface.match(/\d+/g).map(value => {
+        const channel = Number(value) / 255;
+        return channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4;
+      });
+      const luminance = 0.2126 * red + 0.7152 * green + 0.0722 * blue;
+      assert.ok((luminance + 0.05) / 0.05 >= 4.5, 'black text contrasts with the button surface');
       return control;
     }
     async function activateWithKey(view, project, control, key) {
       await projectSettingsGear(view.frame, project).press('Shift+Tab');
-      assert.equal(await control.evaluate(element => element === document.activeElement), true, 'the icon is reachable by Tab');
+      assert.equal(await control.evaluate(element => element === document.activeElement), true, 'the action is reachable by Tab');
       await view.page.keyboard.press(key);
     }
     const status = (view, project, name) => lane(view.frame, project.name).locator('.project-run-state').filter({ hasText: name });
@@ -728,13 +813,17 @@ async function verifyProjectRunWorkbench(runner, first, second, reopened) {
     await status(projectView, site, 'Paused').waitFor();
     const start = await checkAction(projectView, site, true);
     if (reopened) {
+      await start.click();
+      await status(projectView, site, 'Running').waitFor();
+      await (await checkAction(projectView, site, false)).click();
+      await status(projectView, site, 'Paused').waitFor();
       const global = await show(true);
       await status(global, site, 'Paused').waitFor();
       await status(global, tool, 'Running').waitFor();
       await checkAction(global, site, true);
       await checkAction(global, tool, false);
       assert.equal((await board()).tasks[siteKey].status, 'review');
-      console.log('Project Run state persisted across VS Code restart in both boards');
+      console.log('Run and Pause appearance passed in the light theme on both boards after VS Code restart');
       return;
     }
 
@@ -793,7 +882,7 @@ async function verifyProjectRunWorkbench(runner, first, second, reopened) {
     assert.equal(restored.tasks[toolKey].status, 'in_progress');
     assert.equal(restored.settings.maxConcurrent, 1);
     await capture(global.page, 'project-paused-global.png');
-    console.log('Run and Pause icons, tooltips, click and keyboard activation passed on both boards with a shared slot and runner restart');
+    console.log('Run and Pause appearance passed in the dark theme on both boards, with tooltips, click and keyboard activation, and runner restart');
   } finally {
     await browser.close();
   }
@@ -1046,8 +1135,7 @@ async function verifyWorkbench(runner, first, second, currentVersion) {
       const { page } = await findBoard(browser);
       await verifyBoardLaunchers(page, await vscode.workspace.openTextDocument(firstPlan));
       const { frame } = await findBoard(browser);
-      const { site: enrolled, guide, projectPage } = await verifyNewProjectPlanning(runner, browser, page, frame, first);
-      site = enrolled;
+      const { site: enrolled, guide } = await verifyNewProjectPlanning(runner, browser, page, frame, first);
       assert.equal(await fs.readFile(firstPlan, 'utf8'), invalidDraft);
       for (const filename of ['AGENTS.md', 'CLAUDE.md']) {
         assert.equal(await fs.readFile(path.join(first, filename), 'utf8'), projectInstructions);
@@ -1055,8 +1143,16 @@ async function verifyWorkbench(runner, first, second, currentVersion) {
       tool = await verifyAdoptionImport(runner, browser, page, second);
       await runner.call('projectSettings', { projectId: tool.id, agent: 'codex', branch: 'main' });
       await vscode.commands.executeCommand('agentDashboard.openGlobalBoard');
-      await verifyPinExisting(runner, browser, site, guide, projectPage);
-      site = await runner.call('resolveProject', { path: first });
+      const existing = 'Existing planning chat';
+      const adopted = await adoptFolder(browser, page, first, existing, true);
+      await adopted.getByRole('button', { name: 'Close details' }).click();
+      const { projects, sessions } = await runner.call('board');
+      site = projects[enrolled.id];
+      assert.equal(sessions[`claude:${site.planningSession}`].title, existing);
+      const project = lane((await findBoard(browser, page, '')).frame, site.name);
+      await project.getByText('More', { exact: true }).click();
+      await project.getByRole('button', { name: 'Planning Instructions', exact: true }).click();
+      assert.equal(await visiblePlanningGuide(), guide);
     } else {
       site = await runner.call('register', { path: first, agent: 'claude' });
       tool = await runner.call('register', { path: second, agent: 'codex' });
@@ -1385,7 +1481,7 @@ async function verifyImportedApproval(frame, runner, browser, project) {
   await lane(frame, project.name).getByRole('button', { name: project.name, exact: true }).click();
   const projectPage = await projectWindow(browser, project.path);
   const { frame: projectBoard } = await findBoard(browser, projectPage);
-  await projectBoard.getByRole('button', { name: 'Open Global Board', exact: true }).waitFor();
+  await projectBoard.getByRole('button', { name: 'View All Projects', exact: true }).waitFor();
 
   review = await openVerificationReview(projectBoard);
   await review.getByRole('button', { name: 'Approve Verification', exact: true }).click();
@@ -1491,7 +1587,7 @@ async function verifyNewProjectPlanning(runner, browser, page, frame, folder) {
   await input.press('Enter');
   await picker.getByText('Claude Code', { exact: true }).click();
   await acceptQuickPick(titledQuickPick(page, 'Project folder in the master workspace'), 'Show on Board');
-  const planningPicker = titledQuickPick(page, `Pin a planning chat for ${path.basename(folder)}`);
+  const planningPicker = titledQuickPick(page, `Choose a planning chat for ${path.basename(folder)}`);
   await planningPicker.getByText('Existing planning chat', { exact: true }).waitFor();
   assert.equal(await planningPicker.getByText('Tool planning chat', { exact: true }).count(), 0);
   await acceptQuickPick(planningPicker, 'Start a new planning chat');
@@ -1594,7 +1690,8 @@ async function adoptFolder(browser, page, folder, chat, review = false) {
   await input.press('Enter');
   const planningPicker = titledQuickPick(page, `Confirm a planning chat for ${path.basename(folder)}`);
   await planningPicker.getByText(chat, { exact: true }).waitFor();
-  assert.equal(await planningPicker.getByText('Existing planning chat', { exact: true }).count(), 0);
+  const otherChat = chat === 'Existing planning chat' ? 'Tool planning chat' : 'Existing planning chat';
+  assert.equal(await planningPicker.getByText(otherChat, { exact: true }).count(), 0);
   await acceptQuickPick(planningPicker, chat);
   await acceptQuickPick(titledQuickPick(page, 'Project folder in the master workspace'), 'Show on Board');
   if (review) return checkPlan(frame, path.basename(folder));
@@ -1647,33 +1744,6 @@ async function verifyForeignPlanningRoute(runner, browser, project, page) {
   await assert.rejects(fs.access(planningReceiptFile('resumed')), { code: 'ENOENT' });
 }
 
-async function verifyPinExisting(runner, browser, site, guide, projectPage) {
-  const { page, frame } = await findBoard(browser);
-  await page.bringToFront();
-  const picker = page.locator('.quick-input-widget');
-  const project = lane(frame, site.name);
-  await project.getByText('More', { exact: true }).click();
-  await project.getByRole('button', { name: 'Pin Planning Chat', exact: true }).click();
-  await picker.getByText('Existing planning chat', { exact: true }).waitFor();
-  assert.equal(await picker.getByText('Tool planning chat', { exact: true }).count(), 0);
-  await picker.getByText('Existing planning chat', { exact: true }).click();
-  const resumed = await planningReceipt('resumed');
-  const latest = (await runner.call('board')).projects[site.id];
-  const inventory = JSON.parse(await fs.readFile(process.env.AGENT_DASHBOARD_TEST_CLAUDE_STATE, 'utf8'));
-  assert.equal(resumed.sessionId, latest.planningSession);
-  assert.equal(resumed.sessionId, inventory.find(session => session.name === 'Existing planning chat').sessionId);
-  assert.notEqual(resumed.sessionId, site.planningSession);
-  assert.equal(resumed.cwd, path.join(site.path, 'docs'));
-  assert.equal(await projectWindow(browser, site.path), projectPage);
-
-  await page.bringToFront();
-  await vscode.commands.executeCommand('agentDashboard.openBoard');
-  const reopened = lane((await findBoard(browser)).frame, site.name);
-  await reopened.getByText('More', { exact: true }).click();
-  await reopened.getByRole('button', { name: 'Planning Instructions', exact: true }).click();
-  assert.equal(await visiblePlanningGuide(), guide);
-}
-
 async function visiblePlanningGuide() {
   const find = () => vscode.window.visibleTextEditors.find(editor => editor.document.uri.scheme === 'agent-dashboard-planning');
   await until(find, 'the planning instructions did not open beside the chat');
@@ -1724,7 +1794,7 @@ async function verifyPlanningChatFailure(runner, first, runtime) {
     await picker.locator('input:visible').fill('>Agent Dashboard: Open Board');
     await picker.getByText('Agent Dashboard: Open Board', { exact: true }).click();
     const { frame: projectBoard } = await findBoard(browser, target);
-    await projectBoard.getByRole('button', { name: 'Open Global Board', exact: true }).waitFor();
+    await projectBoard.getByRole('button', { name: 'View All Projects', exact: true }).waitFor();
     await plans(projectBoard).click();
     await target.locator('.editor-group-container.active .tab.active').getByText(pinned.title, { exact: true }).waitFor();
     assert.deepEqual(await launches(), [resume, resume]);
