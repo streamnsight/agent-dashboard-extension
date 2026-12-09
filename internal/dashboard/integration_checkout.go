@@ -64,7 +64,10 @@ func fastForwardIntegrationCheckout(ctx context.Context, checkout, ref, head, ca
 		// Finish publishing or restoring the checkout together with the ref update.
 		applyCtx := context.WithoutCancel(ctx)
 		if _, err := runGitWithIndex(applyCtx, checkout, lock, "read-tree", "-m", "-u", head, candidate); err != nil {
-			return fmt.Errorf("Fast-forward in %q failed. Check for local changes: %w", checkout, err)
+			if strings.Contains(err.Error(), "not uptodate. Cannot merge.") {
+				return fmt.Errorf("Your local changes would be overwritten by merge in %q. Set them aside and retry approval: %w", checkout, err)
+			}
+			return fmt.Errorf("Fast-forward in %q: %w", checkout, err)
 		}
 		restore := func(cause error) error {
 			_, err := runGitWithIndex(applyCtx, checkout, lock, "read-tree", "-m", "-u", candidate, head)
