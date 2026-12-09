@@ -91,7 +91,7 @@ func (e *Engine) stopAtTokenLimit(ctx context.Context, state State) {
 		}
 	}
 	for _, project := range state.Projects {
-		for _, turn := range []*coordinationTurn{project.coordinationTurn(), project.reviewCodexTurn()} {
+		for _, turn := range project.managedTurns() {
 			if turn == nil || turn.NativeID == "" {
 				continue
 			}

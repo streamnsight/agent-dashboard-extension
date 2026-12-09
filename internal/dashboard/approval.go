@@ -32,6 +32,7 @@ type approvalFailure struct {
 	TargetBranch    string   `json:"targetBranch"`
 	TargetCommit    string   `json:"targetCommit"`
 	ProjectReviewID string   `json:"projectReviewId,omitempty"`
+	CheckSignature  string   `json:"checkSignature,omitempty"`
 	snapshot        string
 }
 
@@ -115,14 +116,14 @@ func reviewedCommit(ctx context.Context, project Project, run *Run) (string, err
 }
 
 func integrateReview(ctx context.Context, project Project, commit, requiredParent string) error {
-	apply, err := prepareReviewIntegration(ctx, project, commit, requiredParent)
+	apply, err := prepareReviewIntegration(ctx, project, commit, requiredParent, false)
 	if err != nil {
 		return err
 	}
 	return apply()
 }
 
-func prepareReviewIntegration(ctx context.Context, project Project, commit, requiredParent string) (func() error, error) {
+func prepareReviewIntegration(ctx context.Context, project Project, commit, requiredParent string, requireExactCommit bool) (func() error, error) {
 	branch := integrationBranch(ctx, project)
 	target := project
 	target.IntegrationBranch = branch
@@ -131,7 +132,10 @@ func prepareReviewIntegration(ctx context.Context, project Project, commit, requ
 		return nil, err
 	}
 	changed := errors.New("the integration branch or checkout changed during approval. Review the result and try again")
-	if containsCommit(ctx, project.Path, head, commit) {
+	if requireExactCommit && head == commit {
+		return func() error { return advanceIntegration(ctx, project, branch, head, commit, "") }, nil
+	}
+	if !requireExactCommit && containsCommit(ctx, project.Path, head, commit) {
 		return func() error {
 			if integrationBranch(ctx, project) != branch {
 				return changed
@@ -161,22 +165,35 @@ func prepareReviewIntegration(ctx context.Context, project Project, commit, requ
 			return nil, err
 		}
 	}
-	return func() error {
-		if current, err := integrationCheckout(ctx, project.Path, ref); err != nil || current != checkout || integrationBranch(ctx, project) != branch {
-			return changed
-		}
-		if checkout == "" {
-			_, err := gitText(ctx, project.Path, "update-ref", "-m", "Agent Dashboard approval", ref, result, head)
-			return err
-		}
-		currentBranch, err := gitText(ctx, checkout, "symbolic-ref", "HEAD")
-		currentHead, headErr := gitText(ctx, checkout, "rev-parse", "HEAD")
-		if err != nil || headErr != nil || currentBranch != ref || currentHead != head {
-			return changed
-		}
-		_, err = gitText(ctx, checkout, "merge", "--ff-only", "--no-autostash", "--no-overwrite-ignore", result)
-		return err
-	}, nil
+	if requireExactCommit && result != commit {
+		return nil, errors.New("The target needs a fresh merge candidate. Open the original worker session to incorporate the current target and verify the resulting commit before approving.")
+	}
+	return func() error { return advanceIntegration(ctx, project, branch, head, result, checkout) }, nil
+}
+
+func advanceIntegration(ctx context.Context, project Project, branch, head, result, checkout string) error {
+	changed := changedProjectResult("The integration branch or checkout changed during approval. A fresh review is required.")
+	ref := "refs/heads/" + branch
+	current, err := integrationHead(ctx, project)
+	if err != nil || integrationBranch(ctx, project) != branch {
+		return changed
+	}
+	if current == result {
+		return nil
+	}
+	if path, err := integrationCheckout(ctx, project.Path, ref); err != nil || path != checkout || current != head {
+		return changed
+	}
+	if checkout != "" {
+		return fastForwardIntegrationCheckout(ctx, checkout, ref, head, result, changed)
+	}
+	err = advanceIntegrationWithoutCheckout(ctx, project.Path, branch, ref, head, result, changed)
+	if latest, headErr := integrationHead(ctx, project); headErr == nil && latest == result {
+		return nil
+	} else if headErr != nil || latest != head || err == nil {
+		return changed
+	}
+	return err
 }
 
 func integrationCheckout(ctx context.Context, repo, ref string) (string, error) {
@@ -185,20 +202,34 @@ func integrationCheckout(ctx context.Context, repo, ref string) (string, error) 
 }
 
 func mergeInReviewWorktree(ctx context.Context, repo, head, commit string) (string, error) {
-	directory, err := os.MkdirTemp("", "agent-dashboard-approval-")
+	checkout, remove, err := addApprovalWorktree(ctx, repo, head, "--detach")
 	if err != nil {
 		return "", err
 	}
-	defer os.Remove(directory)
-	checkout := filepath.Join(directory, "checkout")
-	if _, err := gitText(ctx, repo, "worktree", "add", "--detach", "--", checkout, head); err != nil {
-		return "", err
+	defer remove()
+	return mergeReviewCheckout(ctx, checkout, head, commit)
+}
+
+func addApprovalWorktree(ctx context.Context, repo, start string, options ...string) (string, func(), error) {
+	directory, err := os.MkdirTemp("", "agent-dashboard-approval-")
+	if err != nil {
+		return "", nil, err
 	}
-	defer func() {
+	checkout := filepath.Join(directory, "checkout")
+	args := append([]string{"worktree", "add"}, options...)
+	if _, err := gitText(ctx, repo, append(args, "--", checkout, start)...); err != nil {
+		_ = os.Remove(directory)
+		return "", nil, err
+	}
+	return checkout, func() {
 		if _, err := gitText(context.WithoutCancel(ctx), repo, "worktree", "remove", "--force", "--", checkout); err != nil {
 			slog.Warn("remove temporary approval worktree", "error", err)
 		}
-	}()
+		_ = os.Remove(directory)
+	}, nil
+}
+
+func mergeReviewCheckout(ctx context.Context, checkout, head, commit string) (string, error) {
 	if current, err := gitText(ctx, checkout, "rev-parse", "HEAD"); err != nil || current != head {
 		return "", errors.New("the integration branch changed during approval. Review the result and try again")
 	}
@@ -209,7 +240,7 @@ func mergeInReviewWorktree(ctx context.Context, repo, head, commit string) (stri
 				Operation: "git " + strings.Join(merge, " ") + " (isolated integration checkout)",
 				Message:   fmt.Sprintf("merge conflict in %s", bounded(strings.Join(paths, ", "), 300)),
 				Output:    bounded(firstNonempty(strings.TrimSpace(string(out)), err.Error()), 4000),
-				Conflicts: paths, SourceCommit: commit,
+				Conflicts: paths, SourceCommit: commit, TargetCommit: head,
 			}
 		}
 		return "", err

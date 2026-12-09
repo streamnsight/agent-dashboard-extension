@@ -361,7 +361,7 @@ func TestProjectAgentRechecksHeldResultOnTargetAfterHumanInput(t *testing.T) {
 	}
 }
 
-func TestProjectAgentHoldsChangedCommitAndMergeConflict(t *testing.T) {
+func TestProjectAgentRejectsAChangedWorkerCommitAndUnresolvedCandidate(t *testing.T) {
 	ctx := context.Background()
 	engine, fixture, project, planning, run, commit := legacyProjectReviewFixture(t, "auto_review", "main")
 	requireReview := false
@@ -395,19 +395,26 @@ func TestProjectAgentHoldsChangedCommitAndMergeConflict(t *testing.T) {
 		t.Fatal("a different worker commit was integrated")
 	}
 
+	oldCandidate := requireReviewTurn(t, engine, project, run)
 	target := commitReviewFile(t, project.Path, "conflicting integration change\n")
-	finishReview(t, fixture, requireReviewTurn(t, engine, project, run), verifiedReview(newCommit, "Verified the updated worker commit."), 0)
+	finishReview(t, fixture, oldCandidate, verifiedReview(newCommit, "Checked the old candidate before the target advanced."), 0)
 	runCycle(t, engine)
-	board = assertProjectReviewHeld(t, engine, project, run, "merge conflict in tracked.txt", false)
-	repair := board.Runs[run.ID].currentRepair()
-	if repair == nil || repair.Failure.TargetCommit != target || repair.Failure.SourceCommit != newCommit ||
+	reviewer := requireReviewTurn(t, engine, project, run)
+	if reviewer.Turn.ID == oldCandidate.Turn.ID || reviewer.Result.TargetCommit != target || reviewer.Result.Commit != newCommit ||
+		gitMust(t, reviewer.Turn.Directory, "rev-parse", "MERGE_HEAD") != newCommit {
+		t.Fatal("the reviewer did not receive the conflicting merge")
+	}
+	finishReview(t, fixture, reviewer, verifiedReview(target, "Attempted to submit the unresolved candidate."), 0)
+	runCycle(t, engine)
+	board = assertProjectReviewHeld(t, engine, project, run, "Commit the resolved merge", false)
+	if board.Runs[run.ID].currentRepair() != nil ||
 		gitMust(t, project.Path, "rev-parse", "HEAD") != target {
-		t.Fatalf("conflict changed the integration branch or lost its context: %+v", repair)
+		t.Fatal("the unresolved merge reached the target or returned to the worker")
 	}
 	engine = fixture.restart(t, engine)
-	board = assertProjectReviewHeld(t, engine, project, run, "merge conflict in tracked.txt", false)
-	if len(board.Runs[run.ID].ProjectReviews) != 2 || len(fixture.prompts(run.SessionID)) != 2 {
-		t.Fatal("restart lost previous review evidence or opened a second repair session")
+	board = assertProjectReviewHeld(t, engine, project, run, "Commit the resolved merge", false)
+	if len(board.Runs[run.ID].ProjectReviews) != 3 || len(fixture.prompts(run.SessionID)) != 1 {
+		t.Fatal("restart lost previous review evidence or started an unnecessary worker repair")
 	}
 }
 

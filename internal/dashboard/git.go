@@ -4,6 +4,7 @@
 package dashboard
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -28,14 +29,26 @@ func gitOutput(ctx context.Context, root string, args ...string) ([]byte, error)
 }
 
 func runGit(ctx context.Context, root string, args ...string) ([]byte, error) {
+	return runGitWithIndex(ctx, root, "", args...)
+}
+
+func runGitWithIndex(ctx context.Context, root, index string, args ...string) ([]byte, error) {
+	return runGitWithIndexInput(ctx, root, index, nil, args...)
+}
+
+func runGitWithIndexInput(ctx context.Context, root, index string, input []byte, args ...string) ([]byte, error) {
 	if root == "" {
 		return nil, errors.New("Git working directory is unavailable")
 	}
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	cmd := runnerplatform.Command(ctx, runnerplatform.Executable("git", ""), args...)
-	cmd.Dir = root
-	cmd.Env = sanitizedEnv("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_CONFIG_COUNT")
+	cmd := gitCommand(ctx, root, args...)
+	if index != "" {
+		cmd.Env = append(cmd.Env, "GIT_INDEX_FILE="+index)
+	}
+	if len(input) != 0 {
+		cmd.Stdin = bytes.NewReader(input)
+	}
 	output, err := cmd.Output()
 	if err != nil {
 		var exit *exec.ExitError
@@ -45,6 +58,13 @@ func runGit(ctx context.Context, root string, args ...string) ([]byte, error) {
 		return output, fmt.Errorf("git %s: %w", args[0], err)
 	}
 	return output, nil
+}
+
+func gitCommand(ctx context.Context, root string, args ...string) *exec.Cmd {
+	cmd := runnerplatform.Command(ctx, runnerplatform.Executable("git", ""), args...)
+	cmd.Dir = root
+	cmd.Env = sanitizedEnv("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_CONFIG_COUNT")
+	return cmd
 }
 
 func gitText(ctx context.Context, root string, args ...string) (string, error) {

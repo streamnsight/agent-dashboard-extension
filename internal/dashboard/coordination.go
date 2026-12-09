@@ -57,6 +57,14 @@ func (p *Project) coordinationTurn() *coordinationTurn {
 	return p.Coordination.Turn
 }
 
+func (p *Project) managedTurns() []*coordinationTurn {
+	turns := []*coordinationTurn{p.coordinationTurn(), p.reviewCodexTurn()}
+	for _, waiting := range p.WaitingReviews {
+		turns = append(turns, &waiting.Turn)
+	}
+	return turns
+}
+
 func needsAssignment(state State, task *Task) bool {
 	run := state.Runs[task.RunID]
 	return state.Projects[task.ProjectID].coordinates() &&

@@ -132,14 +132,34 @@ func TestAutomaticApprovalIntegratesRepairsAndReleasesSuccessor(t *testing.T) {
 	gitMust(t, project.Path, "commit", "-am", "Independent conflicting change")
 	target := gitMust(t, project.Path, "rev-parse", "HEAD")
 	write(t, filepath.Join(project.Path, "user draft.txt"), "user draft\n")
-	finishCheckedFixture(t, engine, worker, run, passingEvidence(run, commit))
+	worker.finish(run, passingEvidence(run, commit))
+	engine.reconcile(ctx)
+	directory := filepath.Join(t.TempDir(), "candidate")
+	prepared := projectReview{Commit: commit, TargetBranch: project.IntegrationBranch}
+	must(t, prepared.prepareCheckout(ctx, project, run.Base, directory))
+	t.Cleanup(func() { removeReviewCheckout(project.Path, directory) })
+	if prepared.TargetCommit != target || len(prepared.Conflicts) != 1 || prepared.Conflicts[0] != "tracked.txt" {
+		t.Fatalf("expected a conflict against the recorded target: %+v", prepared)
+	}
+	candidate := resolveCandidate(t, &finishedReviewTurn{Turn: coordinationTurn{Directory: directory}}, "task change\n")
+	if _, err := gitText(ctx, directory, "grep", "-q", "^task and parallel changes$", candidate); err == nil {
+		t.Fatal("the resolved candidate should fail the reviewer check")
+	}
+	failed := projectReviewReport{Decision: "revise", Commit: candidate, Summary: "The worker result is missing required content.",
+		Checks: []completionCheck{{Command: "git grep -q '^task and parallel changes$'", Status: "failed", Detail: "Expected content is missing."}}}
+	recordCheckedFixtureResult(t, engine, run, projectReviewPending, failed)
+	must(t, engine.store.Change(ctx, func(state *State) error {
+		saved := state.Runs[run.ID].currentProjectReview()
+		saved.Commit, saved.TargetCommit, saved.PreparedCommit, saved.Conflicts = commit, target, prepared.PreparedCommit, prepared.Conflicts
+		return nil
+	}))
 	engine = restartCompletionRunner(t, engine)
 	runCycle(t, engine)
 	state := readState(t, engine.store)
 	if state.Tasks[run.TaskKey].Status != InProgress || state.Tasks[dependent].RunID != "" ||
-		worker.replied != run.SessionID || !strings.Contains(worker.reply.Text, "merge conflict in tracked.txt") ||
+		worker.replied != run.SessionID || !strings.Contains(worker.reply.Text, failed.Checks[0].Command) ||
 		gitMust(t, project.Path, "rev-parse", "HEAD") != target {
-		t.Fatal("the conflicting result did not go back to its original session before successor dispatch")
+		t.Fatal("the failed check did not go back to its original session before successor dispatch")
 	}
 	if repair := state.Runs[run.ID].currentRepair(); repair.ReviewDraft != handoff || repair.Failure.SourceCommit != commit {
 		t.Fatalf("repair lost the reviewed result or draft: %+v", repair)
@@ -174,15 +194,18 @@ func TestAutomaticApprovalIntegratesRepairsAndReleasesSuccessor(t *testing.T) {
 	}
 }
 
-func TestAutomaticApprovalRetiresGitRepairWhenExactCommitReachesTarget(t *testing.T) {
+func TestAutomaticApprovalRetiresGitRepairWhenRecheckedCommitReachesTarget(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	engine, worker, project, run, dependent := completionFixture(t)
 	commit := completionCommit(t, run, "verified change\n")
 	write(t, filepath.Join(project.Path, "tracked.txt"), "conflicting change\n")
 	gitMust(t, project.Path, "commit", "-am", "Advance the integration branch")
-	finishCheckedFixture(t, engine, worker, run, passingEvidence(run, commit))
+	required := true
+	must(t, engine.syncReviewPolicy(ctx, reviewPolicyUpdate{ReviewDefault: &required}))
+	worker.finish(run, passingEvidence(run, commit))
 	engine.reconcile(ctx)
+	requestRepair(t, engine, run, acceptance{Approve: true, RunID: run.ID})
 	state := readState(t, engine.store)
 	if repair := state.Runs[run.ID].currentRepair(); repair == nil || repair.State != repairQueued ||
 		state.Tasks[run.TaskKey].ReviewKind != "repair" || worker.textTurns != 0 {
@@ -191,13 +214,21 @@ func TestAutomaticApprovalRetiresGitRepairWhenExactCommitReachesTarget(t *testin
 
 	gitMust(t, project.Path, "merge", "--no-edit", "-X", "theirs", commit)
 	target := gitMust(t, project.Path, "rev-parse", "HEAD")
+	gitMust(t, project.Path, "grep", "-q", "^verified change$", target, "--", "tracked.txt")
 	engine = restartCompletionRunner(t, engine)
 	engine.recheckGitRepairs(ctx)
 	recordCheckedFixtureResult(t, engine, run, projectReviewPending, verifiedReview(commit, "Rechecked the existing integration."))
+	must(t, engine.store.Change(ctx, func(state *State) error {
+		review := state.Runs[run.ID].currentProjectReview()
+		review.TargetCommit, review.PreparedCommit, review.Report.Commit = target, target, target
+		return nil
+	}))
+	optional := false
+	must(t, engine.syncReviewPolicy(ctx, reviewPolicyUpdate{ReviewDefault: &optional}))
 	runCycle(t, engine)
 	state = readState(t, engine.store)
 	stored := state.Runs[run.ID]
-	if state.Tasks[run.TaskKey].Status != Done || stored.Integration != commit || stored.currentRepair().State != repairFinished ||
+	if state.Tasks[run.TaskKey].Status != Done || stored.Integration != target || stored.currentRepair().State != repairFinished ||
 		state.Tasks[dependent].RunID == "" || worker.textTurns != 0 || gitMust(t, project.Path, "rev-parse", "HEAD") != target {
 		t.Fatalf("the runner did not accept the exact integrated commit before dispatching the obsolete repair: %+v", stored)
 	}

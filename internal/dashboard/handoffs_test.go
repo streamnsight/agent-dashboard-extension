@@ -33,6 +33,7 @@ func TestDependentWorkerReceivesAcceptedHandoffsAfterRestart(t *testing.T) {
 		if run == nil || run.SessionID == "" {
 			t.Fatalf("prerequisite %s did not start", id)
 		}
+		gitMust(t, run.Worktree, "merge", "--ff-only", project.IntegrationBranch)
 		write(t, filepath.Join(run.Worktree, id+".txt"), id+" accepted\n")
 		gitMust(t, run.Worktree, "add", id+".txt")
 		gitMust(t, run.Worktree, "commit", "-m", "Implement "+id)

@@ -81,7 +81,6 @@ func conflictFixture(t *testing.T, agent *repairFixtureAgent, engine *Engine, pr
 	target = gitMust(t, project.Path, "rev-parse", "HEAD")
 	agent.status(run.SessionID, SessionDone)
 	runCycle(t, engine)
-	recordCheckedFixtureResult(t, engine, run, projectReviewManual, verifiedReview(source, "Verified the original result."))
 	current := readState(t, engine.store).Runs[run.ID]
 	return source, target, acceptance{Approve: true, RunID: run.ID, RunUpdated: &current.Updated, Handoff: "Review draft on the original result."}
 }
@@ -384,8 +383,6 @@ func TestApprovalRepairDeduplicatesCompletedRepairForSameResultAndTarget(t *test
 	runCycle(t, engine)
 	current := readState(t, engine.store).Runs[run.ID]
 	review.RunUpdated = &current.Updated
-	recordCheckedFixtureResult(t, engine, run, projectReviewManual,
-		verifiedReview(gitMust(t, run.Worktree, "rev-parse", "HEAD"), "Rechecked the uncorrected result."))
 	if err := engine.accept(ctx, run.TaskKey, review); err == nil || !strings.Contains(err.Error(), "A repair already exists") {
 		t.Fatalf("the same uncorrected result should not get a second automatic turn: %v", err)
 	}

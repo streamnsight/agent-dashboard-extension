@@ -46,7 +46,7 @@ func (c *Codex) recordTokenUsage(threadID, turnID string, totals codexTokenTotal
 	advanced := false
 	err := c.store.Change(ctx, func(state *State) error {
 		for _, project := range state.Projects {
-			for _, turn := range []*coordinationTurn{project.coordinationTurn(), project.reviewCodexTurn()} {
+			for _, turn := range project.managedTurns() {
 				if turn == nil || turn.SessionID != threadID || turn.Phase == coordinationReserved || turnID == "" {
 					continue
 				}

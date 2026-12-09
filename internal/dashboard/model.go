@@ -46,6 +46,8 @@ type Project struct {
 	ReviewTurn            *finishedReviewTurn     `json:"reviewTurn,omitempty"`
 	ReviewPolicy          projectPreference[bool] `json:"reviewPolicy"`
 	AgentLimit            projectPreference[int]  `json:"agentLimit"`
+
+	WaitingReviews map[string]*finishedReviewTurn `json:"waitingReviews,omitempty"`
 }
 
 type Task struct {

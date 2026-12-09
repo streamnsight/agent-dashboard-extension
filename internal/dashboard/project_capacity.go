@@ -48,11 +48,19 @@ func countProjectWorkers(state State) map[string]projectWorkerSlots {
 		counts[task.ProjectID] = slots
 	}
 	for id, project := range state.Projects {
-		if project.ReviewTurn != nil && projectAgentLimit(state, id) > 0 {
-			slots := counts[id]
-			slots.inUse++
-			counts[id] = slots
+		if projectAgentLimit(state, id) == 0 {
+			continue
 		}
+		slots := counts[id]
+		if project.ReviewTurn != nil {
+			slots.inUse++
+		}
+		for _, waiting := range project.WaitingReviews {
+			if session := state.Sessions[sessionKey(CodexAgent, waiting.Turn.SessionID)]; session != nil && session.taskStatus() == SessionActive {
+				slots.inUse++
+			}
+		}
+		counts[id] = slots
 	}
 	return counts
 }

@@ -22,16 +22,21 @@ func (e *Engine) confirmFinishedReviews(ctx context.Context) {
 		return
 	}
 	for _, project := range state.Projects {
-		ticket := project.ReviewTurn
-		if ticket == nil || ticket.Turn.Phase != coordinationSubmitted {
-			continue
+		tickets := []*finishedReviewTurn{project.ReviewTurn}
+		for _, ticket := range project.WaitingReviews {
+			tickets = append(tickets, ticket)
 		}
-		probe, cancel := context.WithTimeout(ctx, 4*time.Second)
-		err := e.confirmFinishedReview(probe, codex, project, ticket, state.Runs[ticket.Result.RunID],
-			state.Sessions[sessionKey(CodexAgent, ticket.Turn.SessionID)])
-		cancel()
-		if err != nil && ctx.Err() == nil {
-			slog.Debug("check finished-work review", "task", ticket.TaskKey, "error", err)
+		for _, ticket := range tickets {
+			if ticket == nil || ticket.Turn.Phase != coordinationSubmitted {
+				continue
+			}
+			probe, cancel := context.WithTimeout(ctx, 4*time.Second)
+			err := e.confirmFinishedReview(probe, codex, project, ticket, state.Runs[ticket.Result.RunID],
+				state.Sessions[sessionKey(CodexAgent, ticket.Turn.SessionID)])
+			cancel()
+			if err != nil && ctx.Err() == nil {
+				slog.Debug("check finished-work review", "task", ticket.TaskKey, "error", err)
+			}
 		}
 	}
 }
@@ -45,13 +50,13 @@ func (e *Engine) confirmFinishedReview(ctx context.Context, codex *Codex, projec
 		session = &Session{ID: ticket.Turn.SessionID, CWD: ticket.Turn.Directory, Agent: CodexAgent, Owned: true, Managed: true}
 	}
 	thread, err := codex.readCoordinationThread(ctx, client, *session)
-	if err != nil && (!errors.Is(err, errManagedCodexThreadMissing) || session.Input.pending() || session.Status == SessionWaiting) {
+	if err != nil && !errors.Is(err, errManagedCodexThreadMissing) {
 		return err
 	}
 	observed := session
 	if err == nil {
 		observed = codex.planningObservation(thread, *session)
-	} else {
+	} else if !session.Input.pending() && session.Status != SessionWaiting {
 		copy := *session
 		copy.Status = SessionUnknown
 		observed = &copy
@@ -69,7 +74,7 @@ func (e *Engine) confirmFinishedReview(ctx context.Context, codex *Codex, projec
 		last = thread.Turns[len(thread.Turns)-1]
 	}
 	if native.ID != "" {
-		if turnNeedsInput(native) {
+		if turnNeedsInput(native) || project.WaitingReviews[ticket.TaskKey] != nil {
 			native = last // The user can continue a reviewer that asked a question.
 		}
 		total, err = rolloutTokenTotal(thread, native.ID)
@@ -91,19 +96,7 @@ func (e *Engine) confirmFinishedReview(ctx context.Context, codex *Codex, projec
 	case native.Status != "completed" || native.ID != last.ID:
 		result.Reason = firstNonempty(observed.Reason, "The reviewer did not finish checking this result.")
 	default:
-		if run != nil {
-			result.Report, err = readFinishedReview(native, run, result.Commit)
-			if err == nil && result.Report.Decision == "integrate" {
-				head, headErr := gitText(ctx, ticket.Turn.Directory, "rev-parse", "HEAD")
-				if headErr != nil || head != result.Report.Commit {
-					err = errors.New("The review checkout no longer matches the tested commit.")
-				} else if _, diffErr := gitText(ctx, ticket.Turn.Directory, "diff", "--quiet", "HEAD", "--"); diffErr != nil {
-					err = errors.New("The review checkout contains tracked changes.")
-				}
-			}
-		} else {
-			err = errCompletionChanged
-		}
+		result.Report, err = checkFinishedReview(ctx, ticket.Turn.Directory, native, run, &result)
 		switch {
 		case err != nil:
 			result.Reason = err.Error()
@@ -113,13 +106,17 @@ func (e *Engine) confirmFinishedReview(ctx context.Context, codex *Codex, projec
 			result.Status = projectReviewPending
 		}
 	}
-	settled := false
+	cleanup := false
 	err = e.store.Change(ctx, func(state *State) error {
 		registered := state.Projects[project.ID]
-		turn := registered.reviewCodexTurn()
-		if turn == nil || turn.ID != ticket.Turn.ID {
+		if registered == nil {
 			return nil
 		}
+		current := registered.reviewForTask(ticket.TaskKey)
+		if current == nil || current.Turn.ID != ticket.Turn.ID {
+			return nil
+		}
+		turn := &current.Turn
 		if native.ID != "" && turn.NativeID != native.ID {
 			turn.NativeID = ""
 			bindCoordinationTurn(state, turn, native.ID)
@@ -130,28 +127,88 @@ func (e *Engine) confirmFinishedReview(ctx context.Context, codex *Codex, projec
 			return nil
 		}
 		state.Sessions[key] = observed
-		if result.Status == projectReviewBlocked && result.Reason == "" {
-			return nil
-		}
 		task, run := state.Tasks[ticket.TaskKey], state.Runs[result.RunID]
+		var staleReason string
+		if !result.matches(*state, task, run) || !currentTaskDefinition(*state, task, run) {
+			staleReason = "The task or worker result changed during review."
+		}
+		if result.Status == projectReviewBlocked && result.Reason == "" {
+			if observed.taskStatus() != SessionWaiting {
+				return nil
+			}
+			if staleReason == "" {
+				if err := checkProjectReviewCommit(ctx, *registered, run, &result); err != nil {
+					if ctx.Err() != nil {
+						return ctx.Err()
+					}
+					staleReason = err.Error()
+				}
+			}
+			if staleReason == "" {
+				if registered.ReviewTurn == current {
+					// A current request keeps the original session and checkout available.
+					if registered.WaitingReviews == nil {
+						registered.WaitingReviews = make(map[string]*finishedReviewTurn)
+					}
+					registered.WaitingReviews[ticket.TaskKey], registered.ReviewTurn = current, nil
+				}
+				return nil
+			}
+			if native.ID == last.ID && native.Status == "completed" && observed.Status == SessionDone {
+				observed.Input = observed.Input.resolve()
+			}
+		}
 		if run != nil {
-			if !result.matches(*state, task, run) || !currentTaskDefinition(*state, task, run) {
-				result.Status, result.Reason = projectReviewStale, "The task or worker result changed during review."
+			if staleReason != "" {
+				result.Status, result.Reason = projectReviewStale, staleReason
 			} else if retry {
 				result.Status, task.RetryAt = projectReviewStale, nowMillis()+4500
 			}
 			run.ProjectReviews = append(run.ProjectReviews, result)
 		}
-		registered.ReviewTurn, settled = nil, true
+		if registered.ReviewTurn == current {
+			registered.ReviewTurn = nil
+		} else {
+			delete(registered.WaitingReviews, ticket.TaskKey)
+		}
+		// Keep checkouts for live native requests and merges awaiting integration.
+		cleanup = observed.taskStatus() != SessionWaiting &&
+			(run == nil || result.TargetCommit == "" || result.Status != projectReviewPending || result.Report.Decision != "integrate")
 		return nil
 	})
-	if err == nil && settled {
+	if err == nil && cleanup {
 		removeReviewCheckout(project.Path, ticket.Turn.Directory)
 	}
 	return err
 }
 
-func readFinishedReview(turn codexTurn, run *Run, commit string) (*projectReviewReport, error) {
+func checkFinishedReview(ctx context.Context, directory string, turn codexTurn, run *Run, review *projectReview) (*projectReviewReport, error) {
+	if run == nil {
+		return nil, errCompletionChanged
+	}
+	head, err := gitText(ctx, directory, "rev-parse", "HEAD")
+	if err != nil {
+		return nil, errors.New("The review checkout is unavailable.")
+	}
+	if review.TargetCommit == "" && head != firstNonempty(review.Commit, run.Base) {
+		return nil, errors.New("The review checkout no longer matches the offered commit.")
+	}
+	report, err := readFinishedReview(turn, run, head, review.Commit == "")
+	if err != nil || report.Decision == "hold" {
+		return report, err
+	}
+	if review.TargetCommit != "" {
+		if err := review.checkCandidate(ctx, directory, head); err != nil {
+			return report, err
+		}
+	}
+	if status, err := gitOutput(ctx, directory, "status", "--porcelain", "-z", "--untracked-files=no"); err != nil || len(status) != 0 {
+		return report, errors.New("The review checkout contains tracked changes. Test the clean candidate before reporting checks.")
+	}
+	return report, nil
+}
+
+func readFinishedReview(turn codexTurn, run *Run, head string, verificationOnly bool) (*projectReviewReport, error) {
 	var report *projectReviewReport
 	for _, line := range strings.Split(codexTurnResponse(turn), "\n") {
 		if raw, ok := strings.CutPrefix(strings.TrimSpace(line), reviewReportPrefix); ok {
@@ -166,7 +223,7 @@ func readFinishedReview(turn codexTurn, run *Run, commit string) (*projectReview
 	report.Summary = bounded(strings.TrimSpace(report.Summary), 4000)
 	report.Handoff = bounded(strings.TrimSpace(report.Handoff), 4000)
 	report.ApprovalReason = bounded(strings.TrimSpace(report.ApprovalReason), 1000)
-	if report.Commit != firstNonempty(commit, run.Base) || report.Summary == "" {
+	if report.Commit != head || report.Summary == "" {
 		return report, errors.New("The reviewer must identify the exact tested commit and summarize the result.")
 	}
 	switch report.Decision {
@@ -175,6 +232,10 @@ func readFinishedReview(turn codexTurn, run *Run, commit string) (*projectReview
 	case "integrate":
 		evidence := completionEvidence{RunID: run.ID, Definition: taskDefinition(run.Spec), Commit: report.Commit,
 			Tests: report.Checks, Criteria: report.Criteria, NoTests: report.NoTests, Deliverable: report.Deliverable}
+		commit := head
+		if verificationOnly {
+			commit = ""
+		}
 		if err := evidence.validate(run, commit); err != nil {
 			return report, err
 		}
