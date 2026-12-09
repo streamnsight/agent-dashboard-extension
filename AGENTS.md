@@ -1,9 +1,24 @@
+<!--
+Copyright (c) 2020-2022 Oracle and/or its affiliates. All rights reserved.
+Licensed under the Universal Permissive License v 1.0 as shown at http://oss.oracle.com/licenses/upl.
+-->
+
 # Project chat and task intake
 
 - Use this repository's pinned Codex **Planning Chat** with the Agent Dashboard runner started. For a new implementation request, save a task under `## Tasks` in `PLAN.md`. Use a unique `ADE-NN` ID, a title, a description, prerequisite IDs or `- Depends on: none`, and `#### Acceptance criteria` with checkable outcomes.
 - Before editing implementation files, run `node scripts/queue-task.js ADE-NN` from the registered project folder with the saved task's ID. Report the card ID and let the runner dispatch it when eligible. If intake fails, resolve the reported issue before implementation.
 - Reuse the same card and its conversation for follow-ups to the same request. Board-dispatched workers already have an assigned card and implement it in the prepared worktree.
 - For planning requests, save draft edits for the user to review with **Check Plan** and activate with **Publish Plan**.
+
+## Test scope
+
+- For feature work and card reviews, run focused tests for the changed behavior and directly affected paths.
+- Run the full test suite on the merge candidate before merging into `main`.
+
+## Local releases
+
+- Bring completed, verified features into `main` promptly through the project's merge workflow.
+- After each feature reaches `main`, build a new versioned VSIX and install it in the local VS Code extension. Verify that the editor connects to the matching runner. Follow the Desktop 2 instructions for visible checks.
 
 ## Windowed tests on this Mac
 
