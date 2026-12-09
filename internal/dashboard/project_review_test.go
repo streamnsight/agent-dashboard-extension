@@ -1,3 +1,6 @@
+// Copyright (c) 2020-2022 Oracle and/or its affiliates. All rights reserved.
+// Licensed under the Universal Permissive License v 1.0 as shown at http://oss.oracle.com/licenses/upl.
+
 package dashboard
 
 import (
@@ -122,6 +125,136 @@ func TestProjectAgentRecordsVerificationOnlyWorkerResult(t *testing.T) {
 	}
 }
 
+func TestProjectAgentAcceptsCurrentWorkerVerificationWithoutPlanningReport(t *testing.T) {
+	ctx := context.Background()
+	engine, fixture, project, planning, run, commit := projectReviewFixture(t, "auto_review")
+	report, err := json.Marshal(passingEvidence(run, commit))
+	must(t, err)
+	fixture.finish(t, run.SessionID, "## Handoff\nVerified the exact worker commit.\n\n"+verificationPrefix+string(report), 0)
+	fixture.finish(t, planning.ID, "No separate project review was submitted.", 0)
+	runCycle(t, engine)
+	board := assertProjectReviewHeld(t, engine, project, run, "finished without submitting", true)
+	if board.Tasks[run.TaskKey].Status != Review {
+		t.Fatal("the required policy accepted the work early")
+	}
+	requireReview := false
+	must(t, engine.syncReviewPolicy(ctx, reviewPolicyUpdate{ReviewDefault: &requireReview}))
+	engine = fixture.restart(t, engine)
+	runCycle(t, engine)
+	state := readState(t, engine.store)
+	stored := state.Runs[run.ID]
+	if state.Tasks[run.TaskKey].Status != Done || stored.Integration != commit || stored.Completion == nil ||
+		stored.Completion.Commit != commit || stored.Handoff != "Verified the exact worker commit." ||
+		len(prerequisites(state, state.Tasks[projectTaskKey(project.ID, "APP-03")])) != 0 {
+		t.Fatalf("the current worker evidence did not complete the card and release its successor: %+v", stored)
+	}
+	gitMust(t, project.Path, "merge-base", "--is-ancestor", commit, project.IntegrationBranch)
+}
+
+func TestProjectAgentRetriesLegacyIntegrationHoldOnConfiguredBranch(t *testing.T) {
+	ctx := context.Background()
+	engine, fixture, project, planning, run, commit := projectReviewFixtureOnBranch(t, "auto_review", "pilot")
+	turn := readState(t, engine.store).Projects[project.ID].coordinationTurn()
+	report := projectReviewReport{Decision: "integrate", Commit: commit, Summary: "Verified the offered commit.",
+		Tests: []string{"git show verified the expected content"}, Handoff: "Verified the exact result for pilot."}
+	_, err := engine.submitProjectReview(ctx, project.Path, planning.ID, turn.ID, run.Spec.ID, &report)
+	must(t, err)
+	fixture.finish(t, planning.ID, "Verified the offered commit.", 0)
+	engine.confirmCoordination(ctx)
+	const draft = "Keep this overlapping local edit.\n"
+	write(t, filepath.Join(project.Path, "tracked.txt"), draft)
+	gitMust(t, project.Path, "update-ref", "refs/heads/main", commit, run.Base)
+
+	// This is the persisted shape in 0.1.32 after its approval hit a Git error.
+	must(t, engine.store.Change(ctx, func(state *State) error {
+		review := state.Runs[run.ID].currentProjectReview()
+		review.Status, review.Reason = projectReviewManual, "git merge: Your local changes would be overwritten by merge"
+		return nil
+	}))
+	requireReview := false
+	must(t, engine.syncReviewPolicy(ctx, reviewPolicyUpdate{ReviewDefault: &requireReview}))
+	engine = fixture.restart(t, engine)
+	runCycle(t, engine)
+	board := assertProjectReviewHeld(t, engine, project, run, "would be overwritten by merge", true)
+	if board.Tasks[run.TaskKey].Status != Review || gitMust(t, project.Path, "rev-parse", "pilot") != run.Base ||
+		gitMust(t, project.Path, "rev-parse", "main") != commit {
+		t.Fatal("a release to main satisfied the held integration into pilot")
+	}
+	contents, err := os.ReadFile(filepath.Join(project.Path, "tracked.txt"))
+	must(t, err)
+	if string(contents) != draft {
+		t.Fatal("the failed integration changed the local edit")
+	}
+	gitMust(t, project.Path, "restore", "--", "tracked.txt")
+	runCycle(t, engine)
+	state := readState(t, engine.store)
+	stored := state.Runs[run.ID]
+	if state.Tasks[run.TaskKey].Status != Done || stored.Integration != commit || stored.Handoff != report.Handoff ||
+		stored.currentProjectReview().Status != projectReviewAccepted || gitMust(t, project.Path, "rev-parse", "pilot") != commit ||
+		len(prerequisites(state, state.Tasks[projectTaskKey(project.ID, "APP-03")])) != 0 {
+		t.Fatalf("clearing the integration blocker did not accept the exact reviewed result: %+v", stored)
+	}
+}
+
+func TestProjectAgentRechecksHeldResultOnTargetAfterHumanInput(t *testing.T) {
+	ctx := context.Background()
+	for _, question := range []bool{false, true} {
+		name := "Git hold"
+		if question {
+			name = "unanswered human request"
+		}
+		t.Run(name, func(t *testing.T) {
+			engine, fixture, project, planning, run, commit := projectReviewFixtureOnBranch(t, "auto_review", "pilot")
+			optional := false
+			must(t, engine.syncReviewPolicy(ctx, reviewPolicyUpdate{ReviewDefault: &optional}))
+			turn := readState(t, engine.store).Projects[project.ID].coordinationTurn()
+			report := projectReviewReport{Decision: "hold", Commit: commit, Summary: "The integration checkout has overlapping local edits."}
+			_, err := engine.submitProjectReview(ctx, project.Path, planning.ID, turn.ID, run.Spec.ID, &report)
+			must(t, err)
+			response := report.Summary
+			if question {
+				response = "May I integrate this result?\n[[dashboard:needs-input]]"
+			}
+			fixture.finish(t, planning.ID, response, 0)
+
+			gitMust(t, project.Path, "update-ref", "refs/heads/main", commit, run.Base)
+			runCycle(t, engine)
+			board := assertProjectReviewHeld(t, engine, project, run, strings.Split(response, "\n")[0], true)
+			if board.Projects[project.ID].coordinationTurn() != nil || board.Tasks[run.TaskKey].Status != Review {
+				t.Fatal("releasing to main should not reopen or satisfy a hold on pilot")
+			}
+			gitMust(t, project.Path, "merge", "--ff-only", commit)
+			runCycle(t, engine)
+			if question {
+				board = assertProjectReviewHeld(t, engine, project, run, "May I integrate this result?", true)
+				if board.Projects[project.ID].coordinationTurn() != nil || board.Tasks[run.TaskKey].Status != Review {
+					t.Fatal("the exact commit on pilot bypassed a human request")
+				}
+				fixture.humanTurn(t, planning.ID, 0)
+				runCycle(t, engine)
+			} else {
+				assertProjectReviewHeld(t, engine, project, run, "The reviewed commit is on pilot", true)
+			}
+			state := readState(t, engine.store)
+			turn = state.Projects[project.ID].coordinationTurn()
+			if turn == nil || turn.Reviews[run.Spec.ID].Commit != commit || !turn.Reviews[run.Spec.ID].OnTarget || state.Tasks[run.TaskKey].Status != Review {
+				t.Fatal("the runner did not reopen the hold for the exact result on pilot")
+			}
+			verified := projectReviewReport{Decision: "integrate", Commit: commit, Summary: "Rechecked the exact result on pilot.",
+				Tests: []string{"git merge-base --is-ancestor and git show passed"}}
+			_, err = engine.submitProjectReview(ctx, project.Path, planning.ID, turn.ID, run.Spec.ID, &verified)
+			must(t, err)
+			fixture.finish(t, planning.ID, verified.Summary, 0)
+			runCycle(t, engine)
+			state = readState(t, engine.store)
+			if state.Tasks[run.TaskKey].Status != Done || state.Runs[run.ID].Handoff != verified.Summary ||
+				len(state.Runs[run.ID].ProjectReviews) != 2 || gitMust(t, project.Path, "rev-parse", "pilot") != commit {
+				t.Fatal("rechecking the hold did not record the existing result without a second integration")
+			}
+		})
+	}
+}
+
 func TestProjectAgentHoldsChangedCommitAndMergeConflict(t *testing.T) {
 	ctx := context.Background()
 	engine, fixture, project, planning, run, commit := projectReviewFixture(t, "auto_review")
@@ -236,9 +369,22 @@ func TestProjectAgentHoldsUnansweredDecisionsAndRequiredApproval(t *testing.T) {
 
 func projectReviewFixture(t *testing.T, reviewer string) (*Engine, *projectAgentFixture, Project, Session, *Run, string) {
 	t.Helper()
+	return projectReviewFixtureOnBranch(t, reviewer, "main")
+}
+
+func projectReviewFixtureOnBranch(t *testing.T, reviewer, branch string) (*Engine, *projectAgentFixture, Project, Session, *Run, string) {
+	t.Helper()
 	ctx := context.Background()
 	engine, fixture, project, planning := coordinationFixture(t, 2)
 	must(t, engine.store.ConfigureCodexReviewer(ctx, project.ID, reviewer))
+	if branch != project.IntegrationBranch {
+		gitMust(t, project.Path, "switch", "-c", branch)
+		must(t, engine.store.Change(ctx, func(state *State) error {
+			state.Projects[project.ID].IntegrationBranch = branch
+			return nil
+		}))
+		project.IntegrationBranch = branch
+	}
 	saveCoordinationPlan(t, engine.store, project, "APP-01", "APP-03")
 	runCycle(t, engine)
 	turn := readState(t, engine.store).Projects[project.ID].coordinationTurn()

@@ -1,3 +1,6 @@
+// Copyright (c) 2020-2022 Oracle and/or its affiliates. All rights reserved.
+// Licensed under the Universal Permissive License v 1.0 as shown at http://oss.oracle.com/licenses/upl.
+
 package dashboard
 
 import (
@@ -255,6 +258,39 @@ func TestImportedApprovalRequiresOriginalRepository(t *testing.T) {
 	must(t, err)
 	if result := details.ImportedReview; result.ID != "" || result.CanVerify || !strings.Contains(result.Blocker, "matched to the project's Git repository") {
 		t.Fatalf("a commit shared by a separate repository did not establish ownership: %+v", result)
+	}
+}
+
+func TestOptionalReviewDiscoveredSessionNeedsCurrentResult(t *testing.T) {
+	ctx := context.Background()
+	store, root := testStore(t)
+	project := registerTestProject(t, store, filepath.Join(root, "app"), CodexAgent)
+	engine, provider, key := importedReviewFixture(t, store, project.Path)
+	requireReview := true
+	optional := false
+	must(t, engine.syncReviewPolicy(ctx, reviewPolicyUpdate{ReviewDefault: &requireReview,
+		ReviewFolders: []projectPreferenceUpdate{{Path: project.Path, Folder: &optional}}}))
+	provider.response("The working session has ended.")
+	engine.reviewFinishedWork(ctx)
+	board, err := engine.Board(ctx, project.ID)
+	must(t, err)
+	details, err := engine.Details(ctx, key, false)
+	must(t, err)
+	if result := details.ImportedReview; board.Tasks[key].Status != Review || board.Blocked[key] == "" ||
+		result.ID != "" || result.CanVerify || !result.CanPrepare || !strings.Contains(result.Blocker, "no verified result") {
+		t.Fatalf("an unverified discovered session should show a reason and preparation action: %+v, %q", result, board.Blocked[key])
+	}
+	provider.response("[[dashboard:needs-input]]\nWhich branch should I use?")
+	details, err = engine.Details(ctx, key, false)
+	must(t, err)
+	if result := details.ImportedReview; result.CanPrepare || result.ID != "" || !strings.Contains(result.Blocker, "Which branch should I use?") {
+		t.Fatalf("a human request should remain in its original session: %+v", result)
+	}
+	provider.response("Result: verification only\nThe status matched the fixture.")
+	details, err = engine.Details(ctx, key, false)
+	must(t, err)
+	if result := details.ImportedReview; result.ID == "" || !result.CanVerify || result.Blocker != "" {
+		t.Fatalf("a current declared result should be available for manual verification: %+v", result)
 	}
 }
 

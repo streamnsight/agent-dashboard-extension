@@ -1,3 +1,6 @@
+// Copyright (c) 2020-2022 Oracle and/or its affiliates. All rights reserved.
+// Licensed under the Universal Permissive License v 1.0 as shown at http://oss.oracle.com/licenses/upl.
+
 package dashboard
 
 import (
@@ -33,6 +36,10 @@ type approvalFailure struct {
 }
 
 func (f *approvalFailure) Error() string { return f.Message }
+
+type integrationFailure struct{ error }
+
+func (f *integrationFailure) Unwrap() error { return f.error }
 
 func reviewedCommit(ctx context.Context, project Project, run *Run) (string, error) {
 	common, prefix := gitLocation(ctx, run.Worktree)
@@ -117,14 +124,19 @@ func integrateReview(ctx context.Context, project Project, commit, requiredParen
 
 func prepareReviewIntegration(ctx context.Context, project Project, commit, requiredParent string) (func() error, error) {
 	branch := integrationBranch(ctx, project)
-	project.IntegrationBranch = branch
-	head, err := integrationHead(ctx, project)
+	target := project
+	target.IntegrationBranch = branch
+	head, err := integrationHead(ctx, target)
 	if err != nil {
 		return nil, err
 	}
+	changed := errors.New("the integration branch or checkout changed during approval. Review the result and try again")
 	if containsCommit(ctx, project.Path, head, commit) {
 		return func() error {
-			_, err := integratedCommit(ctx, project, commit)
+			if integrationBranch(ctx, project) != branch {
+				return changed
+			}
+			_, err := integratedCommit(ctx, target, commit)
 			return err
 		}, nil
 	}
@@ -150,8 +162,7 @@ func prepareReviewIntegration(ctx context.Context, project Project, commit, requ
 		}
 	}
 	return func() error {
-		changed := errors.New("the integration checkout changed during approval. Review the result and try again")
-		if current, err := integrationCheckout(ctx, project.Path, ref); err != nil || current != checkout {
+		if current, err := integrationCheckout(ctx, project.Path, ref); err != nil || current != checkout || integrationBranch(ctx, project) != branch {
 			return changed
 		}
 		if checkout == "" {

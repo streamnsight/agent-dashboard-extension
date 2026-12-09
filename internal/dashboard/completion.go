@@ -1,3 +1,6 @@
+// Copyright (c) 2020-2022 Oracle and/or its affiliates. All rights reserved.
+// Licensed under the Universal Permissive License v 1.0 as shown at http://oss.oracle.com/licenses/upl.
+
 package dashboard
 
 import (
@@ -10,6 +13,13 @@ import (
 )
 
 const verificationPrefix = "Dashboard verification: "
+const humanSignOffPrefix = "Human sign-off required: "
+
+type humanSignOff string
+
+func (reason humanSignOff) Error() string { return humanSignOffPrefix + string(reason) }
+
+var errMissingVerification = errors.New("the latest worker response is missing its Dashboard verification report")
 
 type completionCheck struct {
 	Command string `json:"command,omitempty"`
@@ -75,7 +85,7 @@ func readCompletion(response string) (completionEvidence, error) {
 		}
 	}
 	if !found {
-		return report, errors.New("the latest worker response is missing its Dashboard verification report")
+		return report, errMissingVerification
 	}
 	return report, nil
 }
@@ -114,9 +124,13 @@ func (r completionEvidence) validate(run *Run, commit string) error {
 
 var errCompletionChanged = errors.New("the review policy, task, or session changed during automatic approval")
 
+func managedFinishedReview(task *Task, run *Run) bool {
+	return task != nil && task.Status == Review && task.ReviewKind == "final" && task.Published && task.Source == "plan" &&
+		hasTaskWorktree(run) && run.Phase == phaseReview
+}
+
 func automaticReviewCandidate(state State, task *Task, run *Run) bool {
-	if task == nil || task.Status != Review || task.ReviewKind != "final" || !task.Published || task.Source != "plan" ||
-		!hasTaskWorktree(run) || run.Phase != phaseReview {
+	if !managedFinishedReview(task, run) {
 		return false
 	}
 	project := state.Projects[task.ProjectID]
@@ -209,7 +223,7 @@ func (e *Engine) workerCompletion(ctx context.Context, run *Run, session Session
 	if reason := needsInputReason(details.completionResponse); reason != "" {
 		return "", errors.New(reason)
 	}
-	if details.completionResponse == "" {
+	if details.logOnly {
 		return "", errors.New("The original session has no available final response to verify")
 	}
 	return details.completionResponse, nil

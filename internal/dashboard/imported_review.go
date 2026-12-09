@@ -1,3 +1,6 @@
+// Copyright (c) 2020-2022 Oracle and/or its affiliates. All rights reserved.
+// Licensed under the Universal Permissive License v 1.0 as shown at http://oss.oracle.com/licenses/upl.
+
 package dashboard
 
 import (
@@ -19,10 +22,16 @@ type importedReview struct {
 	parent     string
 }
 
-func inspectImportedResult(ctx context.Context, project *Project, run *Run, recorded Session, details SessionDetails) (result importedReview) {
+func inspectImportedResult(ctx context.Context, project *Project, run *Run, recorded Session, details SessionDetails, requireResult bool) (result importedReview) {
 	if details.Session.ID != run.SessionID || details.Session.Agent != run.Agent {
 		result.Blocker = "The original session could not be verified."
 		return
+	}
+	for _, input := range []*codexInput{details.Session.Input, recorded.Input} {
+		if input.pending() {
+			result.Blocker = input.Question
+			return
+		}
 	}
 	if recorded.Status == SessionActive || recorded.Status == SessionWaiting ||
 		details.Session.Status == SessionActive || details.Session.Status == SessionWaiting || len(details.Requests) != 0 {
@@ -35,8 +44,16 @@ func inspectImportedResult(ctx context.Context, project *Project, run *Run, reco
 		return
 	}
 	response, editedFiles := latestImportedResponse(details.Activity)
+	if reason := needsInputReason(response); reason != "" {
+		result.CanPrepare, result.Blocker = false, reason
+		return
+	}
 	if response == "" {
 		result.Blocker = "The latest response from the original session is unavailable."
+		return
+	}
+	if !finishedSession(details.Session) {
+		result.Blocker = "The runner could not confirm that the original session finished this result."
 		return
 	}
 	claim, verification, err := importedResultClaim(response)
@@ -44,15 +61,20 @@ func inspectImportedResult(ctx context.Context, project *Project, run *Run, reco
 		result.Blocker = err.Error()
 		return
 	}
+	if details.logOnly && (claim != "" || requireResult) {
+		result.Blocker = "The runner could not verify the result against the original conversation."
+		return
+	}
 	if claim == "" {
 		if editedFiles && !verification {
 			result.Blocker = "The latest turn reports file edits but gives no task commit."
 			return
 		}
+		if requireResult && !verification {
+			result.Blocker = "The latest response identifies no verified result. Ask the original session for a commit or verification evidence."
+			return
+		}
 		result.CanVerify = true
-	} else if details.logOnly {
-		result.Blocker = "The runner found a commit in session logs but could not verify it against the saved conversation."
-		return
 	} else if err := identifyImportedCommit(ctx, project, run, claim, &result); err != nil {
 		result.Blocker = err.Error()
 		return
@@ -69,7 +91,9 @@ func latestImportedResponse(activity []Activity) (response string, editedFiles b
 		case "user":
 			return
 		case "assistant":
-			response = firstNonempty(response, strings.TrimSpace(entry.Text))
+			if !entry.commentary {
+				response = firstNonempty(response, strings.TrimSpace(entry.Text))
+			}
 		case "files":
 			editedFiles = true
 		}
@@ -78,9 +102,6 @@ func latestImportedResponse(activity []Activity) (response string, editedFiles b
 }
 
 func importedResultClaim(response string) (commit string, verification bool, err error) {
-	if strings.Contains(response, "[[dashboard:needs-input]]") {
-		return "", false, errors.New("The original session requested human input.")
-	}
 	inCode := false
 	for _, line := range strings.Split(response, "\n") {
 		line = strings.TrimSpace(line)
