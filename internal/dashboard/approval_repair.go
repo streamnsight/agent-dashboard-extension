@@ -111,11 +111,12 @@ func (e *Engine) checkReviewRepairLimit(run *Run, review *projectReview, failure
 			if !repeated {
 				continue
 			}
+			// Keep the recovery instruction visible when the board shortens the reason.
 			if source == failure.SourceCommit {
-				return fmt.Errorf("%s\nThe same check failed again on this commit. Open the original session to fix it and submit an updated result.", failure.Message)
+				return fmt.Errorf("The same check failed again on this commit. Open the original session to fix it and submit an updated result.\n%s", failure.Message)
 			}
 			if count+1 >= maxReviewRepairs {
-				return fmt.Errorf("%s\nThe same check failed after %d repair attempts. Open the original session to fix it and submit an updated result.", failure.Message, count+1)
+				return fmt.Errorf("The same check failed after %d repair attempts. Open the original session to fix it and submit an updated result.\n%s", count+1, failure.Message)
 			}
 			attempts[check] = count + 1
 		}

@@ -381,6 +381,7 @@ func TestFinishedReviewRefreshesWaitingConflictAfterTargetAdvance(t *testing.T) 
 func TestFinishedReviewLimitsRepeatedCheckRepairs(t *testing.T) {
 	ctx := context.Background()
 	engine, fixture, project, _, run, commit := reviewWorkerFixture(t, "auto_review", "main")
+	longSummary := strings.Repeat("The expected fixture value is missing from the worker result. ", 20) + "The implementation still needs a correction."
 	for attempt := 0; attempt <= maxReviewRepairs; attempt++ {
 		engine.dispatch(ctx)
 		engine.running.Wait()
@@ -391,6 +392,7 @@ func TestFinishedReviewLimitsRepeatedCheckRepairs(t *testing.T) {
 		}
 		failed := failingCandidateReview(t, reviewer, revision)
 		if attempt == maxReviewRepairs {
+			failed.Summary = longSummary
 			failed.Criteria[0] = completionCheck{Status: "passed", Detail: "Independent acceptance evidence is now present."}
 			failed.Checks = append(failed.Checks, completionCheck{Command: "git grep -q '^secondary value$' " + commit + " -- tracked.txt",
 				Status: "failed", Detail: "Secondary value is missing."})
@@ -405,7 +407,11 @@ func TestFinishedReviewLimitsRepeatedCheckRepairs(t *testing.T) {
 	}
 	for range 2 {
 		runCycle(t, engine)
-		board := assertProjectReviewHeld(t, engine, project, run, "The same check failed after 2 repair attempts. Open the original session", false)
+		board := assertProjectReviewHeld(t, engine, project, run,
+			"The same check failed after 2 repair attempts. Open the original session to fix it and submit an updated result.", false)
+		if review := board.Runs[run.ID].currentProjectReview(); review == nil || review.Report == nil || review.Report.Summary != longSummary {
+			t.Fatal("the hold did not preserve the reviewer's full summary as evidence")
+		}
 		if len(board.Runs[run.ID].ApprovalRepairs) != maxReviewRepairs || len(fixture.prompts(run.SessionID)) != maxReviewRepairs+1 ||
 			board.Projects[project.ID].ReviewTurn != nil || gitMust(t, project.Path, "rev-parse", "HEAD") != run.Base {
 			t.Fatal("an unchanged failed check retried or continued blocking the reviewer slot")
