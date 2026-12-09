@@ -71,9 +71,17 @@ async function main() {
     if (initialPackage) {
       await fs.mkdir(extensionDevelopmentPath);
       await fs.writeFile(path.join(extensionDevelopmentPath, 'package.json'), JSON.stringify({
-        name: 'agent-dashboard-test-driver', publisher: 'local-agent-tools', version: '0.0.1', engines: { vscode: '^1.96.0' }, main: 'index.js'
+        name: 'agent-dashboard-test-driver', publisher: 'local-agent-tools', version: '0.0.1', engines: { vscode: '^1.96.0' }, main: 'index.js',
+        ...(planReview && { activationEvents: ['*'] })
       }));
-      await fs.writeFile(path.join(extensionDevelopmentPath, 'index.js'), 'exports.activate = () => {};\n');
+      const diagnostics = path.join(__dirname, 'fixtures', 'planning-terminal.js');
+      const driver = planReview ? `
+const { watchPlanningTerminalExits } = require(${JSON.stringify(diagnostics)});
+exports.activate = context => {
+  context.subscriptions.push(watchPlanningTerminalExits(require('vscode')));
+};
+` : 'exports.activate = () => {};\n';
+      await fs.writeFile(path.join(extensionDevelopmentPath, 'index.js'), driver);
       install(initialPackage, smoke ? smokeProfile : undefined);
       if (reviewPolicy) {
         const installed = (await fs.readdir(extensions)).find(entry => entry.startsWith('local-agent-tools.agent-dashboard-'));

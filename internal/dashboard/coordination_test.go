@@ -1,3 +1,6 @@
+// Copyright (c) 2020-2022 Oracle and/or its affiliates. All rights reserved.
+// Licensed under the Universal Permissive License v 1.0 as shown at http://oss.oracle.com/licenses/upl.
+
 package dashboard
 
 import (
@@ -174,7 +177,7 @@ func TestProjectAgentWaitsForCapacityBudgetAndInput(t *testing.T) {
 		t.Fatal("a full pool started a planning turn")
 	}
 	limit := int64(100)
-	must(t, engine.Settings(ctx, Settings{MaxConcurrent: 1, DispatchEnabled: true, TokenLimit: &limit}))
+	must(t, engine.Settings(ctx, Settings{MaxConcurrent: 1, TokenLimit: &limit}))
 	must(t, engine.store.Change(ctx, func(state *State) error {
 		delete(state.Sessions, "claude:outside")
 		state.BudgetTokensUsed = limit
@@ -311,7 +314,7 @@ func coordinationFixture(t *testing.T, capacity int) (*Engine, *projectAgentFixt
 	engine := fixture.engine(t, store)
 	planning, err := engine.Planning(ctx, project.ID, CodexAgent, "", "", false)
 	must(t, err)
-	must(t, engine.Settings(ctx, Settings{MaxConcurrent: capacity, DispatchEnabled: true}))
+	must(t, engine.Settings(ctx, Settings{MaxConcurrent: capacity}))
 	return engine, fixture, project, planning
 }
 

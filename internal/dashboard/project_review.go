@@ -1,3 +1,6 @@
+// Copyright (c) 2020-2022 Oracle and/or its affiliates. All rights reserved.
+// Licensed under the Universal Permissive License v 1.0 as shown at http://oss.oracle.com/licenses/upl.
+
 package dashboard
 
 import (
@@ -298,9 +301,8 @@ func (e *Engine) applyProjectReview(ctx context.Context, state State, task *Task
 	if err := checkProjectReviewCommit(ctx, project, run, review); err != nil {
 		return err
 	}
-	if (review.Status == projectReviewManual &&
-		(review.Reason != finishedWorkReviewHold || requiresFinishedWorkReview(state, &project))) ||
-		!state.Settings.DispatchEnabled {
+	if review.Status == projectReviewManual &&
+		(review.Reason != finishedWorkReviewHold || requiresFinishedWorkReview(state, &project)) {
 		return nil
 	}
 	if err := e.checkProjectReviewWorker(ctx, state, run, review); err != nil {
@@ -370,7 +372,7 @@ func (e *Engine) approvalProjectReview(ctx context.Context, state State, task *T
 			(review.Status != projectReviewPending && (review.Status != projectReviewManual || review.Reason != finishedWorkReviewHold)) {
 			return nil, errors.New("the project-agent review is no longer current")
 		}
-		if requiresFinishedWorkReview(state, project) || !state.Settings.DispatchEnabled {
+		if requiresFinishedWorkReview(state, project) {
 			return nil, errCompletionChanged
 		}
 		if !currentTaskDefinition(state, task, run) {
@@ -438,8 +440,8 @@ func projectReviewHold(state State, task *Task, run *Run, project *Project) (rea
 	}
 	if review != nil && (review.RunUpdated == run.Updated || review.Status == projectReviewStale) {
 		if review.Status == projectReviewPending {
-			if !state.Settings.DispatchEnabled {
-				return "Project-agent review submitted · dispatch is paused", true
+			if project.Paused {
+				return "Project-agent review submitted · " + projectPausedReason, true
 			}
 			return "Project-agent review submitted", true
 		}

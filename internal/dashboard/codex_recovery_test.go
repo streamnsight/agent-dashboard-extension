@@ -84,7 +84,7 @@ ln -s "$ADE45_FIXTURE_BACKEND" "$socket"
 		t.Fatalf("recovery changed Codex settings: %v", err)
 	}
 
-	must(t, engine.Settings(ctx, Settings{MaxConcurrent: 2, DispatchEnabled: true}))
+	must(t, engine.Settings(ctx, Settings{MaxConcurrent: 2}))
 	saveCoordinationPlan(t, engine.store, project, "APP-01")
 	runCycle(t, engine)
 	state := readState(t, store)

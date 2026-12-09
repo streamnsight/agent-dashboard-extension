@@ -1,3 +1,6 @@
+// Copyright (c) 2020-2022 Oracle and/or its affiliates. All rights reserved.
+// Licensed under the Universal Permissive License v 1.0 as shown at http://oss.oracle.com/licenses/upl.
+
 package dashboard
 
 import (
@@ -234,7 +237,7 @@ func (e *Engine) claimAssignment(ctx context.Context, directory, sessionID, turn
 			if len(turn.Claims) >= turn.Limit {
 				return errors.New("this Planning Chat turn has assigned its available slots")
 			}
-			if !state.Settings.DispatchEnabled || state.tokenBudgetHold(CodexAgent) != "" || !taskReady(*state, task) ||
+			if state.tokenBudgetHold(CodexAgent) != "" || !taskReady(*state, task) ||
 				!needsAssignment(*state, task) || assignmentVersion(*state, task) != version {
 				delete(project.Coordination.Seen, queueEvent(taskID))
 				receipt.Status = "held · the card must become eligible again"

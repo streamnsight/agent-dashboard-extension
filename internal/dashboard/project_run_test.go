@@ -1,3 +1,6 @@
+// Copyright (c) 2020-2022 Oracle and/or its affiliates. All rights reserved.
+// Licensed under the Universal Permissive License v 1.0 as shown at http://oss.oracle.com/licenses/upl.
+
 package dashboard
 
 import (
@@ -5,6 +8,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -34,6 +38,73 @@ func TestProjectRunStateDefaultsAndUpgrade(t *testing.T) {
 	must(t, err)
 	if registered.ID != project.ID || registered.Paused {
 		t.Fatalf("registration reset the saved run state: %+v", registered)
+	}
+}
+
+func TestLegacyDispatchMigratesBeforeScheduling(t *testing.T) {
+	for _, enabled := range []bool{false, true} {
+		t.Run("legacy dispatch="+strconv.FormatBool(enabled), func(t *testing.T) {
+			ctx := context.Background()
+			store, root := testStore(t)
+			first := registerTestProject(t, store, filepath.Join(root, "first"), CodexAgent)
+			second := registerTestProject(t, store, filepath.Join(root, "second"), CodexAgent)
+			engine, _, _ := simulatedEngine(store)
+			for _, project := range []Project{first, second} {
+				write(t, filepath.Join(project.Path, "PLAN.md"), "## Tasks\n"+taskMarkdown("APP-01", "none", "codex"))
+				publishTestPlan(t, store, project)
+			}
+			// With legacy dispatch on, preserve the second project's explicit pause.
+			must(t, engine.SetProjectPaused(ctx, second.ID, enabled))
+			limit, consent := int64(100), false
+			must(t, engine.Settings(ctx, Settings{MaxConcurrent: 2, TokenLimit: &limit, AllowCodexWorkspaceCredits: &consent}))
+			var payload []byte
+			must(t, store.db.QueryRow("SELECT payload FROM dashboard_state WHERE id = 1").Scan(&payload))
+			legacy := bytes.Replace(payload, []byte(`"settings":{`),
+				[]byte(`"settings":{"dispatchEnabled":`+strconv.FormatBool(enabled)+`,`), 1)
+			if bytes.Equal(legacy, payload) {
+				t.Fatal("fixture did not add the legacy dispatch flag")
+			}
+			_, err := store.db.Exec("UPDATE dashboard_state SET payload = ? WHERE id = 1", legacy)
+			must(t, err)
+			must(t, store.Close())
+			upgraded, err := OpenStore(store.dataDir)
+			must(t, err)
+			t.Cleanup(func() { _ = upgraded.Close() })
+			must(t, upgraded.db.QueryRow("SELECT payload FROM dashboard_state WHERE id = 1").Scan(&payload))
+			if bytes.Contains(payload, []byte(`"dispatchEnabled"`)) {
+				t.Fatal("startup did not persist the migration")
+			}
+
+			engine, codex, _ := simulatedEngine(upgraded)
+			runCycle(t, engine)
+			board, err := engine.Board(ctx, "")
+			must(t, err)
+			if board.Projects[first.ID].Paused == enabled || !board.Projects[second.ID].Paused ||
+				board.Settings.MaxConcurrent != 2 || board.Settings.TokenLimit == nil || *board.Settings.TokenLimit != limit ||
+				board.Settings.AllowCodexWorkspaceCredits == nil || *board.Settings.AllowCodexWorkspaceCredits {
+				t.Fatalf("migration changed the effective dispatch or saved settings: %+v", board.Settings)
+			}
+			if !enabled {
+				if codex.starts != 0 || len(board.Runs) != 0 {
+					t.Fatal("upgrading with legacy dispatch off started work")
+				}
+				must(t, engine.SetProjectPaused(ctx, first.ID, false))
+				runCycle(t, engine)
+			}
+			state := readState(t, upgraded)
+			if codex.starts != 1 || state.Tasks[projectTaskKey(first.ID, "APP-01")].Status != InProgress ||
+				state.Tasks[projectTaskKey(second.ID, "APP-01")].RunID != "" {
+				t.Fatal("the running project did not dispatch independently")
+			}
+			must(t, upgraded.Close())
+			reopened, err := OpenStore(store.dataDir)
+			must(t, err)
+			defer reopened.Close()
+			projects := readState(t, reopened).Projects
+			if projects[first.ID].Paused || !projects[second.ID].Paused {
+				t.Fatal("the migrated project states did not survive restart")
+			}
+		})
 	}
 }
 
@@ -145,7 +216,7 @@ func TestProjectPausePreservesCodexInputAndClaudeTurn(t *testing.T) {
 	write(t, filepath.Join(claudeProject.Path, "PLAN.md"), "## Tasks\n"+taskMarkdown("APP-01", "none", "claude"))
 	publishTestPlan(t, store, claudeProject)
 	claudeEngine, _, claude := simulatedEngine(store)
-	must(t, claudeEngine.Settings(ctx, Settings{MaxConcurrent: 1, DispatchEnabled: true}))
+	must(t, claudeEngine.Settings(ctx, Settings{MaxConcurrent: 1}))
 	runCycle(t, claudeEngine)
 	key = projectTaskKey(claudeProject.ID, "APP-01")
 	state = readState(t, store)

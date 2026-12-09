@@ -1,3 +1,6 @@
+// Copyright (c) 2020-2022 Oracle and/or its affiliates. All rights reserved.
+// Licensed under the Universal Permissive License v 1.0 as shown at http://oss.oracle.com/licenses/upl.
+
 package dashboard
 
 import (
@@ -162,7 +165,7 @@ func TestRecordCompletedWorkReleasesDependencyWithoutStartingARun(t *testing.T) 
 	if task.Status != Done || task.Integration != integrated || task.Deliverable != "Earlier test passed" || len(after.Runs) != 0 {
 		t.Fatalf("incorrect completion record: %+v", task)
 	}
-	if after.Blocked[dependency] != "Ready · dispatch paused" {
+	if after.Blocked[dependency] != "Checking agent sign-in" {
 		t.Fatalf("the verified prerequisite did not unblock its successor: %+v", after.Blocked)
 	}
 }
@@ -172,7 +175,7 @@ func TestEmptyOrBlockedQueueStartsNoWorkers(t *testing.T) {
 	store, root := testStore(t)
 	project := registerTestProject(t, store, filepath.Join(root, "app"), CodexAgent)
 	engine, codex, _ := simulatedEngine(store)
-	must(t, engine.Settings(ctx, Settings{MaxConcurrent: 5, DispatchEnabled: true}))
+	must(t, engine.Settings(ctx, Settings{MaxConcurrent: 5}))
 	for range 3 {
 		runCycle(t, engine)
 	}
@@ -206,7 +209,7 @@ func TestDispatchReviewAndIntegration(t *testing.T) {
 	publishTestPlan(t, store, first)
 	publishTestPlan(t, store, second)
 	engine, codex, claude := simulatedEngine(store)
-	must(t, engine.Settings(ctx, Settings{MaxConcurrent: 5, DispatchEnabled: true}))
+	must(t, engine.Settings(ctx, Settings{MaxConcurrent: 5}))
 	runCycle(t, engine)
 	state := readState(t, store)
 	dependent := projectTaskKey(first.ID, "APP-02")
@@ -292,7 +295,7 @@ func TestDiscoveryAndSharedCapacityAfterRestart(t *testing.T) {
 	publishTestPlan(t, store, project)
 	engine, codex, claude := simulatedEngine(store)
 	claude.add(Session{ID: "manual-session", Agent: ClaudeAgent, Title: "Unassigned local work", CWD: root, Status: SessionActive, Updated: nowMillis()})
-	must(t, engine.Settings(ctx, Settings{MaxConcurrent: 5, DispatchEnabled: true}))
+	must(t, engine.Settings(ctx, Settings{MaxConcurrent: 5}))
 	runCycle(t, engine)
 	state := readState(t, store)
 	if codex.starts != 4 || len(state.Tasks) != 8 || state.Tasks["external:claude:manual-session"].ProjectID != "" {
@@ -308,7 +311,7 @@ func TestDiscoveryAndSharedCapacityAfterRestart(t *testing.T) {
 	if codex.starts != 4 || len(readState(t, reopened).Tasks) != 8 {
 		t.Fatal("restart duplicated an imported card or managed launch")
 	}
-	must(t, engine.Settings(ctx, Settings{MaxConcurrent: 6, DispatchEnabled: true}))
+	must(t, engine.Settings(ctx, Settings{MaxConcurrent: 6}))
 	runCycle(t, engine)
 	if codex.starts != 5 {
 		t.Fatalf("new limit did not apply to subsequent starts: %d", codex.starts)
@@ -363,7 +366,7 @@ func TestPinnedPlanningAndQuotaHold(t *testing.T) {
 	must(t, err)
 	claude.add(Session{ID: session.ID, Agent: ClaudeAgent, Title: "Planning session", Status: SessionActive, CWD: project.Path})
 	claude.hold = "Subscription usage limit reached"
-	must(t, engine.Settings(ctx, Settings{MaxConcurrent: 5, DispatchEnabled: true}))
+	must(t, engine.Settings(ctx, Settings{MaxConcurrent: 5}))
 	runCycle(t, engine)
 	board, err := engine.Board(ctx, project.ID)
 	must(t, err)
@@ -397,7 +400,7 @@ func TestClaudeUsageLimitHoldsNewClaudeWorkUntilTheOriginalSessionResponds(t *te
 		state.Sessions[sessionKey(ClaudeAgent, id)] = &session
 		return nil
 	}))
-	must(t, engine.Settings(ctx, Settings{MaxConcurrent: 5, DispatchEnabled: true}))
+	must(t, engine.Settings(ctx, Settings{MaxConcurrent: 5}))
 	inventory := filepath.Join(profile, "inventory.json")
 	writeStatus := func(state string) {
 		write(t, inventory, `[{"id":"`+id[:8]+`","sessionId":"`+id+`","name":"Dashboard run-1 Fixture","kind":"background","state":"`+state+`"}]`)
@@ -443,7 +446,7 @@ func TestClosedClaudePlanningChatFreesDispatchSlot(t *testing.T) {
 	must(t, err)
 	planning.Status, planning.Launcher = SessionActive, "claude-interactive"
 	claude.add(planning)
-	must(t, engine.Settings(ctx, Settings{MaxConcurrent: 1, DispatchEnabled: true}))
+	must(t, engine.Settings(ctx, Settings{MaxConcurrent: 1}))
 	runCycle(t, engine)
 	if claude.starts != 0 {
 		t.Fatal("a live planning chat should hold the only slot")

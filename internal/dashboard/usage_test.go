@@ -1,3 +1,6 @@
+// Copyright (c) 2020-2022 Oracle and/or its affiliates. All rights reserved.
+// Licensed under the Universal Permissive License v 1.0 as shown at http://oss.oracle.com/licenses/upl.
+
 package dashboard
 
 import (
@@ -17,7 +20,7 @@ func TestCodexTaskUsageSurvivesReplayAndRestart(t *testing.T) {
 	project := registerTestProject(t, store, filepath.Join(root, "project"), CodexAgent)
 	write(t, filepath.Join(project.Path, "PLAN.md"), "## Tasks\n"+taskMarkdown("APP-01", "none", "codex"))
 	publishTestPlan(t, store, project)
-	must(t, engine.Settings(ctx, Settings{MaxConcurrent: 1, DispatchEnabled: true}))
+	must(t, engine.Settings(ctx, Settings{MaxConcurrent: 1}))
 	runCycle(t, engine)
 	key := projectTaskKey(project.ID, "APP-01")
 	state := readState(t, store)

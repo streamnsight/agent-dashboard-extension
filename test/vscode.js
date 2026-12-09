@@ -11,22 +11,21 @@ const { Runner } = require('../extension/runner');
 const {
   verifyBoardRouting, verifyChatIntakeWorkbench, verifyPackageSmoke, verifyWorkerInputWorkbench,
   verifyProjectRunWorkbench, verifyProjectAgentLimit, verifyPlanReviewWorkbench, verifyWorkbench, verifyPlanningReopen,
-  verifyPlanningChatFailure, verifyReviewPolicy, verifyReviewWorktree, watchPlanningTerminalExits, until, importedFixtureId
+  verifyPlanningChatFailure, verifyReviewPolicy, verifyReviewWorktree, until, importedFixtureId
 } = require('./workbench');
 
 async function run() {
   const workspace = vscode.workspace.workspaceFile || vscode.workspace.workspaceFolders?.[0]?.uri;
   const initial = process.env.AGENT_DASHBOARD_TEST_WINDOW;
-  const scope = process.env.AGENT_DASHBOARD_TEST_SCOPE;
   if (workspace && initial && await fs.realpath(workspace.fsPath) !== await fs.realpath(initial)) {
     // VS Code inherits the test entrypoint in new folder windows. The original host owns test completion.
-    if (scope === 'planReview') watchPlanningTerminalExits();
     await new Promise(() => {});
     return;
   }
   const extension = vscode.extensions.getExtension('local-agent-tools.agent-dashboard');
   assert.ok(extension, 'the Dashboard extension is available');
   const dashboard = await extension.activate();
+  const scope = process.env.AGENT_DASHBOARD_TEST_SCOPE;
   const first = process.env.AGENT_DASHBOARD_TEST_FIRST;
   const second = process.env.AGENT_DASHBOARD_TEST_SECOND;
   const runner = dashboard?.runner || new Runner(extension.extensionPath, () => {

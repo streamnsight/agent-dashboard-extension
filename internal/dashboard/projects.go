@@ -243,7 +243,7 @@ func (s *Store) Publish(ctx context.Context, projectID, expected string, start b
 			}
 		}
 		if start {
-			project.Paused, project.HoldNewStarts = false, false
+			project.setPaused(false)
 		} else {
 			if !project.Paused {
 				project.HoldNewStarts = true

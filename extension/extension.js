@@ -16,9 +16,10 @@ const panelType = 'agentDashboard.board';
 const planningGuideScheme = 'agent-dashboard-planning';
 const reviewedPatchScheme = 'agent-dashboard-review';
 const reviewSetting = 'agentDashboard.requireReviewOfFinishedWork';
-const reviewSettingsSearch = { query: '@ext:local-agent-tools.agent-dashboard' };
 const agentLimitSetting = 'agentDashboard.maximumConcurrentProjectAgents';
-const windowOpenKinds = ['review-settings', 'planning', 'board'];
+const projectPreferenceSettings = [reviewSetting, agentLimitSetting];
+const windowOpenKinds = ['project-settings', 'planning', 'board'];
+const projectSettingsSearch = setting => ({ query: `@id:${setting}` });
 const agents = [{ label: 'Codex', id: 'codex' }, { label: 'Claude Code', id: 'claude' }];
 
 function activate(context) {
@@ -528,8 +529,10 @@ class Dashboard {
   async resumeWindowOpen(kind, root) {
     const request = await this.runner.takeWindowOpen(kind, root);
     if (!request) return;
-    if (kind === 'review-settings') {
-      return vscode.commands.executeCommand('workbench.action.openWorkspaceSettings', reviewSettingsSearch);
+    if (kind === 'project-settings') {
+      if (!projectPreferenceSettings.includes(request.setting)) return;
+      await this.resolveRegisteredProject(root, request.projectId);
+      return vscode.commands.executeCommand('workbench.action.openWorkspaceSettings', projectSettingsSearch(request.setting));
     }
     if (kind === 'board') {
       const project = await this.resolveRegisteredProject(root, request.projectId);
@@ -603,16 +606,16 @@ class Dashboard {
     }
   }
 
-  async openReviewSettings(project) {
-    if (!project) return vscode.commands.executeCommand('workbench.action.openSettings2', reviewSettingsSearch);
+  async openProjectPreference(project, setting) {
+    const search = projectSettingsSearch(setting);
     for (const folder of vscode.workspace.workspaceFolders || []) {
       if (folder.uri.scheme !== 'file' || await fs.realpath(folder.uri.fsPath).catch(() => folder.uri.fsPath) !== project.path) continue;
-      if (!vscode.workspace.workspaceFile) return vscode.commands.executeCommand('workbench.action.openWorkspaceSettings', reviewSettingsSearch);
+      if (!vscode.workspace.workspaceFile) return vscode.commands.executeCommand('workbench.action.openWorkspaceSettings', search);
       // The native folder command selects a resource and keeps the Settings search in the same editor.
-      await vscode.commands.executeCommand('workbench.action.openSettings2', reviewSettingsSearch);
+      await vscode.commands.executeCommand('workbench.action.openSettings2', search);
       return vscode.commands.executeCommand('_workbench.action.openFolderSettings', folder.uri);
     }
-    return this.openProjectFolder(project, 'review-settings');
+    return this.openProjectFolder(project, 'project-settings', { setting });
   }
 
   async resolveRegisteredProject(directory, id) {
@@ -991,8 +994,8 @@ class Dashboard {
           await this.runner.call('projectRunState', { projectId: project.id, paused: msg.paused });
         }
         break;
-      case 'reviewSettings':
-        if (!msg.projectId || project) await this.openReviewSettings(project);
+      case 'projectPreference':
+        if (project && projectPreferenceSettings.includes(msg.setting)) await this.openProjectPreference(project, msg.setting);
         return;
       case 'projectCodexApprovals': if (project) await this.projectCodexApprovals(project); break;
       case 'preview': if (project) await this.preview(connection, project.id); break;
@@ -1038,14 +1041,10 @@ class Dashboard {
         const limit = msg.settings.tokenLimit ?? current.tokenLimit;
         const allowsCredits = limit > 0 && (msg.settings.allowCodexWorkspaceCredits ?? current.allowCodexWorkspaceCredits);
         const enablingCredits = allowsCredits && !(current.tokenLimit > 0 && current.allowCodexWorkspaceCredits);
-        const enablingDispatch = msg.settings.dispatchEnabled && !current.dispatchEnabled;
-        if (enablingCredits || enablingDispatch) {
-          const billing = allowsCredits
-            ? `Managed Codex tasks will use your ChatGPT workspace billing with a shared ${limit.toLocaleString()}-token limit. Eligible usage can draw from shared workspace credits.`
-            : 'With a token limit of 0, Codex dispatch requires verified included usage. For Claude Code, check your Usage credits setting.';
-          const action = enablingDispatch ? 'Enable Dispatch' : 'Save Token Limit';
+        if (enablingCredits) {
           const confirm = await vscode.window.showInformationMessage(
-            billing, { modal: true }, action);
+            `Managed Codex tasks will use your ChatGPT workspace billing with a shared ${limit.toLocaleString()}-token limit. Eligible usage can draw from shared workspace credits.`,
+            { modal: true }, 'Save Token Limit');
           if (!confirm) { await this.post(connection, { type: 'notice', message: 'Kept previous settings.' }); break; }
         }
         await this.runner.call('settings', { settings: msg.settings });

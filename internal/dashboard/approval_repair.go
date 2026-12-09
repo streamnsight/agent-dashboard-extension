@@ -1,3 +1,6 @@
+// Copyright (c) 2020-2022 Oracle and/or its affiliates. All rights reserved.
+// Licensed under the Universal Permissive License v 1.0 as shown at http://oss.oracle.com/licenses/upl.
+
 package dashboard
 
 import (
@@ -148,8 +151,6 @@ func repairHold(state State, task *Task, run *Run, slots projectWorkerSlots) str
 	switch {
 	case state.Projects[task.ProjectID] != nil && state.Projects[task.ProjectID].Paused:
 		return projectPausedReason
-	case !state.Settings.DispatchEnabled:
-		return "Dispatch is paused"
 	case budgetHold != "":
 		return budgetHold
 	case !health.Ready:

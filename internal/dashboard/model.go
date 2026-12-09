@@ -1,3 +1,6 @@
+// Copyright (c) 2020-2022 Oracle and/or its affiliates. All rights reserved.
+// Licensed under the Universal Permissive License v 1.0 as shown at http://oss.oracle.com/licenses/upl.
+
 package dashboard
 
 import (
@@ -18,7 +21,6 @@ const (
 
 type Settings struct {
 	MaxConcurrent              int    `json:"maxConcurrent"`
-	DispatchEnabled            bool   `json:"dispatchEnabled"`
 	AllowCodexWorkspaceCredits *bool  `json:"allowCodexWorkspaceCredits"`
 	TokenLimit                 *int64 `json:"tokenLimit"`
 }

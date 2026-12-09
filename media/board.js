@@ -8,8 +8,6 @@ const root = document.getElementById('board');
 const drawer = document.getElementById('drawer');
 const notice = document.getElementById('notice');
 const columns = [['todo', 'TODO'], ['in_progress', 'In Progress'], ['review', 'Review'], ['done', 'Done']];
-const dispatchSetting = 'Enable automatic dispatch';
-const reviewSetting = 'Require Review of Finished Work';
 const projectId = document.body.dataset.projectId;
 const saved = vscode.getState() || {};
 const collapsed = new Set(saved.collapsed || []);
@@ -101,7 +99,7 @@ function renderOffline() {
   header.append(node('h1', '', projectId ? 'Project Board' : 'Global Board'));
   const empty = node('section', 'empty');
   empty.append(node('h2', '', 'The local runner is stopped'), node('p', '', 'Start the runner to view projects, plans, and active sessions.'),
-    button('Start Runner', () => send('start'), 'primary'), button(reviewSetting, () => send('reviewSettings')));
+    button('Start Runner', () => send('start'), 'primary'));
   root.replaceChildren(header, empty);
 }
 
@@ -131,13 +129,7 @@ function renderBoard() {
   const used = state.budgetTokensUsed;
   const reached = limit > 0 && used >= limit;
   if (limit > 0) capacity.append(stat('Budget tokens used', `${used.toLocaleString()} / ${limit.toLocaleString()}`, reached ? 'waiting' : ''));
-  const dispatch = node('div', `dispatch ${state.settings.dispatchEnabled && !reached ? 'enabled' : ''}`);
-  const dispatchStatus = [];
-  if (!state.settings.dispatchEnabled) dispatchStatus.push(`New starts are paused. “${dispatchSetting}” is off in Settings.`);
-  if (reached) dispatchStatus.push('Token limit reached.');
-  if (state.settings.dispatchEnabled && !reached && state.ready === 0) dispatchStatus.push('Automatic dispatch on. No eligible TODOs.');
-  dispatch.append(node('span', 'indicator'), node('span', '', dispatchStatus.join(' ') || 'Automatic dispatch on'));
-  capacity.append(dispatch);
+  if (reached) capacity.append(node('p', 'budget-hold', 'Token limit reached.'));
   const usage = drawer.querySelector('#recorded-budget-tokens');
   if (usage && used !== undefined) usage.textContent = `${used.toLocaleString()} tokens used since the last reset.`;
 
@@ -145,6 +137,7 @@ function renderBoard() {
   const focusedHandle = document.activeElement?.dataset.laneResize;
   const focusedRunControl = document.activeElement?.dataset?.projectRun;
   const focusedPlanReview = document.activeElement?.dataset?.planReview;
+  const focusedGear = document.activeElement?.dataset?.projectSettings;
   for (const grid of root.querySelectorAll('.columns')) {
     laneScroll.set(grid.dataset.lane, {
       left: grid.scrollLeft,
@@ -188,6 +181,7 @@ function renderBoard() {
   if (focusedHandle !== undefined) findResizeHandle(focusedHandle)?.focus({ preventScroll: true });
   else if (focusedRunControl) root.querySelector(`[data-project-run="${focusedRunControl}"]`)?.focus({ preventScroll: true });
   else if (focusedPlanReview) root.querySelector(`[data-plan-review="${focusedPlanReview}"]`)?.focus({ preventScroll: true });
+  else if (focusedGear) root.querySelector(`[data-project-settings="${focusedGear}"]`)?.focus({ preventScroll: true });
 }
 
 function lane(project, tasks, collapsible) {
@@ -242,18 +236,18 @@ function lane(project, tasks, collapsible) {
       action.dataset.projectRun = project.id;
       actions.append(action);
     }
-    actions.append(button('Planning Chat', () => send('planning', { projectId: project.id })));
+    const gear = button('⚙︎', () => renderProjectSettings(project), 'project-settings-control');
+    gear.setAttribute('aria-label', 'Project Settings');
+    gear.setAttribute('aria-haspopup', 'dialog');
+    gear.title = 'Project Settings';
+    gear.dataset.projectSettings = project.id;
+    actions.append(gear, button('Planning Chat', () => send('planning', { projectId: project.id })));
     const more = node('details', 'more');
     more.append(node('summary', '', 'More'));
     const options = node('div', 'more-options');
     options.append(button('Open Plan', () => { more.removeAttribute('open'); send('plan', { projectId: project.id }); }),
       button('Pin Planning Chat', () => { more.removeAttribute('open'); send('planning', { projectId: project.id, choose: true }); }),
-      button('Planning Instructions', () => { more.removeAttribute('open'); send('planningInstructions', { projectId: project.id }); }),
-      button('Project Settings', () => { more.removeAttribute('open'); send('projectSettings', { projectId: project.id }); }));
-    if (Object.hasOwn(project, 'codexApprovalReviewer')) {
-      options.append(button('Codex Approvals', () => { more.removeAttribute('open'); send('projectCodexApprovals', { projectId: project.id }); }));
-    }
-    if (!projectId) options.append(button(reviewSetting, () => { more.removeAttribute('open'); send('reviewSettings', { projectId: project.id }); }));
+      button('Planning Instructions', () => { more.removeAttribute('open'); send('planningInstructions', { projectId: project.id }); }));
     more.append(options);
     actions.append(more);
     heading.append(actions);
@@ -409,6 +403,8 @@ function showDrawer(title, name, subtitle) {
   const panel = node('section', 'drawer-panel');
   panel.setAttribute('role', 'dialog');
   panel.setAttribute('aria-label', title);
+  root.inert = name === 'project-settings';
+  if (root.inert) panel.setAttribute('aria-modal', 'true');
   const header = node('header', 'drawer-header');
   const labels = node('div');
   labels.append(node('h2', '', title));
@@ -419,17 +415,37 @@ function showDrawer(title, name, subtitle) {
   const body = node('div', 'drawer-body');
   panel.append(header, body);
   drawer.replaceChildren(panel);
-  if (wasHidden) close.focus();
+  if (wasHidden || root.inert) close.focus();
   return body;
 }
 
 function closeDrawer() {
+  const settingsProject = drawer.querySelector('[data-settings-project]')?.dataset.settingsProject;
   drawer.hidden = true;
+  root.inert = false;
   overlay = '';
   detailKey = null;
   detailDrawerId = null;
   lastDetails = null;
   send('close');
+  if (settingsProject) root.querySelector(`[data-project-settings="${settingsProject}"]`)?.focus({ preventScroll: true });
+}
+
+function renderProjectSettings(project) {
+  const body = showDrawer('Project Settings', 'project-settings', project.name);
+  body.dataset.settingsProject = project.id;
+  const select = (type, data = {}) => {
+    closeDrawer();
+    send(type, { projectId: project.id, ...data });
+  };
+  const actions = node('div', 'project-settings-actions');
+  actions.append(button('Require Review of Finished Work', () => select('projectPreference', { setting: 'agentDashboard.requireReviewOfFinishedWork' })),
+    button('Maximum Concurrent Project Agents', () => select('projectPreference', { setting: 'agentDashboard.maximumConcurrentProjectAgents' })),
+    button('Default Agent and Integration Branch', () => select('projectSettings')));
+  if (Object.hasOwn(project, 'codexApprovalReviewer')) {
+    actions.append(button('Codex Approvals', () => select('projectCodexApprovals')));
+  }
+  body.append(actions);
 }
 
 function renderSettings() {
@@ -440,11 +456,8 @@ function renderSettings() {
   number.type = 'number'; number.step = '1'; number.min = '1'; number.required = true;
   number.value = state.settings.maxConcurrent;
   label.append(number);
-  const check = node('label', 'check');
-  const enabled = node('input'); enabled.type = 'checkbox'; enabled.checked = state.settings.dispatchEnabled;
-  check.append(enabled, document.createTextNode(dispatchSetting));
   const save = node('button', 'primary', 'Save Settings');
-  form.append(label, node('p', 'subtle', 'The limit applies across all project windows.'), check);
+  form.append(label, node('p', 'subtle', 'The limit applies across all project windows.'));
   const supportsBudget = Object.hasOwn(state.settings, 'tokenLimit');
   const limit = node('input');
   if (supportsBudget) {
@@ -460,7 +473,7 @@ function renderSettings() {
   form.append(save);
   form.addEventListener('submit', event => {
     event.preventDefault();
-    const settings = { maxConcurrent: Number(number.value), dispatchEnabled: enabled.checked };
+    const settings = { maxConcurrent: Number(number.value) };
     if (supportsBudget) {
       settings.tokenLimit = Number(limit.value);
       settings.allowCodexWorkspaceCredits = settings.tokenLimit > 0;
@@ -468,7 +481,7 @@ function renderSettings() {
     send('settings', { settings });
     closeDrawer();
   });
-  body.append(form, button(reviewSetting, () => send('reviewSettings', { projectId })));
+  body.append(form);
 }
 
 function renderPreview(project, plan, title) {

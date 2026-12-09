@@ -48,7 +48,9 @@ func TestPlanReviewFollowsSavedDraft(t *testing.T) {
 		t.Fatalf("publishing the invalid draft returned %v", err)
 	}
 	state := readState(t, store)
-	if len(state.Tasks) != 0 || state.Projects[project.ID].Paused || state.Projects[project.ID].Revision != "" {
+	current := state.Projects[project.ID]
+	if len(state.Tasks) != 0 || current.Paused != project.Paused ||
+		current.HoldNewStarts != project.HoldNewStarts || current.Revision != "" {
 		t.Fatal("a failed publication changed the board or the project's run state")
 	}
 
@@ -96,7 +98,7 @@ func TestPublishRunChoiceSurvivesConcurrentSubmissions(t *testing.T) {
 	if string(stored) != markdown {
 		t.Fatalf("publication stored different content: %q", stored)
 	}
-	must(t, engine.Settings(ctx, Settings{MaxConcurrent: 2, DispatchEnabled: true}))
+	must(t, engine.Settings(ctx, Settings{MaxConcurrent: 2}))
 	runCycle(t, engine)
 	if paused && claude.starts != 0 || !paused && claude.starts != 1 {
 		t.Fatalf("dispatch did not honor the first publication: paused=%t starts=%d", paused, claude.starts)
