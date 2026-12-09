@@ -5,12 +5,123 @@ package dashboard
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 )
+
+func TestFinishedReviewManualApprovalWithClaudeOnly(t *testing.T) {
+	ctx := context.Background()
+	store, root := testStore(t)
+	project := registerTestProject(t, store, filepath.Join(root, "app"), ClaudeAgent)
+	gitMust(t, project.Path, "branch", "pilot")
+	must(t, store.ConfigureProject(ctx, project.ID, ClaudeAgent, "pilot"))
+	must(t, store.ConfigureCodexReviewer(ctx, project.ID, "auto_review"))
+	write(t, filepath.Join(project.Path, "PLAN.md"), "## Tasks\n"+
+		taskMarkdown("APP-01", "none", ClaudeAgent)+taskMarkdown("APP-02", "APP-01", ClaudeAgent))
+	publishTestPlan(t, store, project)
+
+	profile := filepath.Join(root, "claude-profile")
+	t.Setenv("CLAUDE_CONFIG_DIR", profile)
+	must(t, os.MkdirAll(profile, 0o700))
+	inventory := filepath.Join(profile, "inventory.json")
+	write(t, inventory, "[]")
+	engine, _, _ := simulatedEngine(store)
+	engine.providers = map[string]Provider{ClaudeAgent: newClaude(nativeAgentFixture(t))}
+	optional := false
+	must(t, engine.syncReviewPolicy(ctx, reviewPolicyUpdate{ReviewDefault: &optional}))
+	runCycle(t, engine)
+
+	key := projectTaskKey(project.ID, "APP-01")
+	dependent := projectTaskKey(project.ID, "APP-02")
+	state := readState(t, store)
+	run := state.Runs[state.Tasks[key].RunID]
+	if run == nil || run.SessionID == "" || !state.Providers[ClaudeAgent].Ready {
+		t.Fatal("the signed-in Claude fixture did not start a worker")
+	}
+	commit := commitReviewFile(t, run.Worktree, "finished Claude result\n")
+	session := claudeSession{ID: run.SessionID, Name: claudeRunNamePrefix(run.ID) + "Worker",
+		CWD: run.Worktree, Kind: "background", UpdatedAt: nowMillis()}
+	writeStatus := func(status string) {
+		t.Helper()
+		session.State, session.UpdatedAt = status, max(nowMillis(), session.UpdatedAt+1)
+		data, err := json.Marshal([]claudeSession{session})
+		must(t, err)
+		write(t, inventory, string(data))
+	}
+	writeStatus("done")
+	runCycle(t, engine)
+	board, err := engine.Board(ctx, project.ID)
+	must(t, err)
+	if board.Tasks[key].Status != Review || !board.AutomaticReview[key] || board.Projects[project.ID].ReviewTurn != nil ||
+		board.Tasks[dependent].RunID != "" || gitMust(t, project.Path, "rev-parse", "pilot") != run.Base {
+		t.Fatal("an unchecked result integrated or released its dependent with final review off")
+	}
+
+	required := true
+	must(t, engine.syncReviewPolicy(ctx, reviewPolicyUpdate{ReviewDefault: &optional,
+		ReviewFolders: []projectPreferenceUpdate{{Path: project.Path, Folder: &required}}}))
+	runCycle(t, engine)
+	board, err = engine.Board(ctx, project.ID)
+	must(t, err)
+	if board.Tasks[key].Status != Review || board.AutomaticReview[key] ||
+		!strings.Contains(board.Blocked[key], finishedWorkReviewHold) || board.Tasks[dependent].RunID != "" {
+		t.Fatalf("expected owner approval for the Claude-only result: %q", board.Blocked[key])
+	}
+
+	approval := acceptance{Approve: true, RunID: run.ID, RunUpdated: &board.Runs[run.ID].Updated,
+		Handoff: "The owner reviewed the Claude change and verified its tests."}
+	// A question can arrive after the board loaded. Approval must check the live session.
+	writeStatus("blocked")
+	if err := engine.accept(ctx, key, approval); err == nil || gitMust(t, project.Path, "rev-parse", "pilot") != run.Base {
+		t.Fatal("approval ignored a pending Claude request")
+	}
+	runCycle(t, engine)
+	if task := readState(t, store).Tasks[key]; task.Status != Review || task.ReviewKind != "input" {
+		t.Fatal("the pending request did not stay with the original Claude session")
+	}
+	writeStatus("done")
+	runCycle(t, engine)
+	if err := engine.accept(ctx, key, approval); err == nil || !strings.Contains(err.Error(), "run changed") {
+		t.Fatalf("expected stale approval to fail after the worker resumed, got %v", err)
+	}
+	approval.RunUpdated = &readState(t, store).Runs[run.ID].Updated
+	must(t, engine.accept(ctx, key, approval))
+	state = readState(t, store)
+	stored := state.Runs[run.ID]
+	if state.Tasks[key].Status != Done || stored.Integration != commit || stored.Handoff != approval.Handoff ||
+		len(stored.ProjectReviews) != 0 || len(prerequisites(state, state.Tasks[dependent])) != 0 ||
+		gitMust(t, project.Path, "rev-parse", "pilot") != commit || gitMust(t, project.Path, "rev-parse", "main") != run.Base {
+		t.Fatal("the explicit approval did not integrate the Claude commit and record its handoff before releasing the dependent")
+	}
+}
+
+func TestFinishedReviewManualApprovalWithoutReviewerVerifiesDeliverable(t *testing.T) {
+	ctx := context.Background()
+	engine, worker, project, run, _ := completionFixture(t)
+	required := true
+	must(t, engine.syncReviewPolicy(ctx, reviewPolicyUpdate{ReviewDefault: &required}))
+	worker.status(run.SessionID, SessionDone)
+	runCycle(t, engine)
+	approval := acceptance{Approve: true, RunID: run.ID, Handoff: "The owner reviewed the verification."}
+	if err := engine.accept(ctx, run.TaskKey, approval); !errors.Is(err, errMissingVerification) {
+		t.Fatalf("expected approval to require deliverable evidence, got %v", err)
+	}
+
+	report := passingEvidence(run, run.Base)
+	report.Deliverable = "Verified the fixture without changing its source files."
+	worker.finish(run, report)
+	runCycle(t, engine)
+	must(t, engine.accept(ctx, run.TaskKey, approval))
+	state := readState(t, engine.store)
+	if state.Tasks[run.TaskKey].Status != Done || state.Runs[run.ID].Deliverable != report.Deliverable ||
+		state.Runs[run.ID].Handoff != approval.Handoff || gitMust(t, project.Path, "rev-parse", "HEAD") != run.Base {
+		t.Fatal("approval did not record the verified deliverable and handoff")
+	}
+}
 
 func TestFinishedReviewDrainsBacklogWithBusyAndUnavailablePlanningChat(t *testing.T) {
 	ctx := context.Background()

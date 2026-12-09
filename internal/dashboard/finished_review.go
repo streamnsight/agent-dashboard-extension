@@ -55,8 +55,39 @@ func waitingForFinishedReview(state State, task *Task, run *Run, project *Projec
 		(proof.Status == projectReviewBlocked && proof.Reason != proof.Report.Summary)))
 }
 
+func (e *Engine) finishedReviewProviderAvailable(state State) bool {
+	codex, ok := e.providers[CodexAgent].(*Codex)
+	return ok && codex != nil && state.Providers[CodexAgent].Ready
+}
+
+func (e *Engine) manualReviewWithoutReviewer(state State, task *Task, run *Run, project *Project) string {
+	if e.finishedReviewProviderAvailable(state) || !waitingForFinishedReview(state, task, run, project) ||
+		(project.ReviewTurn != nil && project.ReviewTurn.TaskKey == task.Key) || !currentTaskDefinition(state, task, run) {
+		return ""
+	}
+	// A current review outcome or pending request still governs this result.
+	if review := run.currentProjectReview(); review != nil && review.RunUpdated == run.Updated &&
+		review.Status != projectReviewStale && (review.Status != "" || review.Report != nil) {
+		return ""
+	}
+	session := state.Sessions[sessionKey(run.Agent, run.SessionID)]
+	if session == nil || !finishedSession(*session) || e.providers[run.Agent] == nil {
+		return ""
+	}
+	if strings.HasPrefix(run.CompletionIssue, humanSignOffPrefix) {
+		return run.CompletionIssue
+	}
+	if requiresFinishedWorkReview(state, project) {
+		return finishedWorkReviewHold
+	}
+	if project.CodexApprovalReviewer == "user" {
+		return projectApprovalHold(project.CodexApprovalReviewer)
+	}
+	return ""
+}
+
 func (e *Engine) reserveFinishedReviews(state *State) ([]finishedReviewTurn, error) {
-	if _, ok := e.providers[CodexAgent].(*Codex); !ok || !state.Providers[CodexAgent].Ready ||
+	if !e.finishedReviewProviderAvailable(*state) ||
 		state.tokenBudgetHold(CodexAgent) != "" || remainingCapacity(*state) == 0 {
 		return nil, nil
 	}

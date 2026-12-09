@@ -425,6 +425,9 @@ func (e *Engine) approvalProjectReview(ctx context.Context, state State, task *T
 			return nil, changedProjectResult("The project's approval settings changed during review")
 		}
 	} else if !review.canApply() || (review.Status != projectReviewManual && review.Status != projectReviewGit) {
+		if e.manualReviewWithoutReviewer(state, task, run, project) != "" {
+			return nil, nil
+		}
 		return nil, errors.New("wait for a checked result from the reviewer before approving")
 	}
 	if !review.matches(state, task, run) || !currentTaskDefinition(state, task, run) || !review.belongsTo(project) {

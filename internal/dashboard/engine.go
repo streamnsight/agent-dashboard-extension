@@ -625,15 +625,21 @@ func (e *Engine) Board(ctx context.Context, projectID string) (Board, error) {
 		board.Tasks[key] = task
 		run := state.Runs[task.RunID]
 		slots := workers[task.ProjectID]
+		manualReview := e.manualReviewWithoutReviewer(state, task, run, project)
 		if managedFinishedReview(task, run) && project != nil {
 			review := run.currentProjectReview()
-			board.AutomaticReview[key] = !review.canApply() || !review.matches(state, task, run) ||
-				(review.Status != projectReviewManual && (review.Status != projectReviewGit || !requiresFinishedWorkReview(state, project)))
+			checked := review.canApply() && review.matches(state, task, run) && review.belongsTo(project) &&
+				currentTaskDefinition(state, task, run) &&
+				(review.Status == projectReviewManual || (review.Status == projectReviewGit && requiresFinishedWorkReview(state, project)))
+			board.AutomaticReview[key] = (manualReview == "" && !checked) || pendingLegacyReview(state, project, task, run)
 			if ticket := project.ReviewTurn; ticket != nil && ticket.TaskKey == key {
+				board.AutomaticReview[key] = true
 				board.ReviewerSessions[key] = ticket.Turn.SessionID
 			}
 		}
-		if reason, openPlanning := projectReviewHold(state, task, run, project); reason != "" {
+		if manualReview != "" {
+			board.Blocked[key] = firstNonempty(run.CompletionIssue, manualReview+". The dedicated reviewer is unavailable. Review the original result to approve.")
+		} else if reason, openPlanning := projectReviewHold(state, task, run, project); reason != "" {
 			board.Blocked[key], board.ReviewInPlanning[key] = reason, openPlanning
 		}
 		if repair := run.currentRepair(); repair != nil && repair.State != repairFinished &&
@@ -661,7 +667,7 @@ func (e *Engine) Board(ctx context.Context, projectID string) (Board, error) {
 				board.Blocked[key] = firstNonempty(task.Spec.Hold, "The accepted prerequisites changed. Open the original session to check the result against the current plan.")
 			case state.tokenBudgetHold(CodexAgent) != "":
 				board.Blocked[key] = state.tokenBudgetHold(CodexAgent)
-			case !state.Providers[CodexAgent].Ready:
+			case !e.finishedReviewProviderAvailable(state):
 				board.Blocked[key] = firstNonempty(state.Providers[CodexAgent].Reason, "Waiting for Codex reviewer availability")
 			case !state.Providers[run.Agent].Ready:
 				board.Blocked[key] = firstNonempty(state.Providers[run.Agent].Reason, "Waiting for the original agent to be available")
@@ -791,6 +797,20 @@ func (e *Engine) accept(ctx context.Context, key string, review acceptance) erro
 	if err != nil {
 		return err
 	}
+	manualWithoutReviewer := review.Approve && !automatic && proof == nil &&
+		e.manualReviewWithoutReviewer(state, task, run, project) != ""
+	var observedWorker *Session
+	if proof != nil || manualWithoutReviewer {
+		observedWorker = state.Sessions[sessionKey(run.Agent, run.SessionID)]
+	}
+	var workerResponse, manualTargetBranch string
+	if manualWithoutReviewer {
+		workerResponse, err = e.workerCompletion(ctx, run, *observedWorker)
+		if err != nil {
+			return err
+		}
+		manualTargetBranch = integrationBranch(ctx, *project)
+	}
 	deliverable := strings.TrimSpace(review.Deliverable)
 	var accepted string
 	var applyIntegration func() error
@@ -819,7 +839,7 @@ func (e *Engine) accept(ctx context.Context, key string, review acceptance) erro
 				switch {
 				case accepted != "":
 					var requiredParent string
-					if proof != nil {
+					if proof != nil || manualWithoutReviewer {
 						requiredParent = run.Base
 					}
 					applyIntegration, err = prepareReviewIntegration(ctx, *project, accepted, requiredParent)
@@ -830,6 +850,15 @@ func (e *Engine) accept(ctx context.Context, key string, review acceptance) erro
 					deliverable = strings.TrimSpace(proof.Report.Deliverable)
 				case run.currentRepair() != nil && run.currentRepair().Failure.Kind != "verification":
 					return errors.New("the repaired task needs a commit before it can be approved")
+				case manualWithoutReviewer:
+					report, err := readCompletion(workerResponse)
+					if err == nil {
+						err = report.validate(run, accepted)
+					}
+					if err != nil {
+						return fmt.Errorf("verify the deliverable in the original session before approving: %w", err)
+					}
+					deliverable = strings.TrimSpace(report.Deliverable)
 				default:
 					deliverable = firstNonempty(strings.TrimSpace(review.Handoff), "Approved session result")
 				}
@@ -862,16 +891,21 @@ func (e *Engine) accept(ctx context.Context, key string, review acceptance) erro
 			}
 		}
 	}
+	if manualWithoutReviewer {
+		currentResponse, err := e.workerCompletion(ctx, run, *observedWorker)
+		if err != nil {
+			return err
+		}
+		if currentResponse != workerResponse {
+			return errors.New("the worker result changed during approval")
+		}
+	}
 	if automatic {
 		// Native RPC can deliver events that write to the store. Read the live
 		// reviewer before the transaction, which checks the stored pin and policy.
 		if err := e.checkProjectReviewer(ctx, project); err != nil {
 			return err
 		}
-	}
-	var observedWorker *Session
-	if proof != nil {
-		observedWorker = state.Sessions[sessionKey(run.Agent, run.SessionID)]
 	}
 	err = e.store.Change(ctx, func(state *State) error {
 		current := state.Tasks[key]
@@ -900,17 +934,28 @@ func (e *Engine) accept(ctx context.Context, key string, review acceptance) erro
 			if review.Approve && latest != nil && (latest.Status == SessionActive || latest.Status == SessionWaiting) {
 				return errors.New("finish the active turn and answer any pending requests before approving")
 			}
-			if proof != nil {
-				currentProof := stored.currentProjectReview()
-				if currentProof == nil || currentProof.ID != proof.ID || currentProof.Status != proof.Status ||
-					!currentProof.matches(*state, current, stored) || !currentTaskDefinition(*state, current, stored) || !proof.belongsTo(currentProject) {
-					return changedProjectResult("The project-agent review changed during approval")
-				}
+			if proof != nil || manualWithoutReviewer {
 				if latest == nil || !finishedSession(*latest) {
 					return errors.New("finish the worker turn and answer its pending requests before accepting")
 				}
 				if observedWorker == nil || latest.Updated != observedWorker.Updated || latest.TurnID != observedWorker.TurnID {
 					return errCompletionChanged
+				}
+			}
+			if manualWithoutReviewer {
+				if stored.SessionID != run.SessionID || e.manualReviewWithoutReviewer(*state, current, stored, currentProject) == "" ||
+					integrationBranch(ctx, *currentProject) != manualTargetBranch {
+					return errors.New("the review policy, task, session, or integration branch changed during approval")
+				}
+				if commit, err := reviewedCommit(ctx, *currentProject, stored); err != nil || commit != accepted {
+					return changedProjectResult("The worker checkout changed during approval. Review the current result.")
+				}
+			}
+			if proof != nil {
+				currentProof := stored.currentProjectReview()
+				if currentProof == nil || currentProof.ID != proof.ID || currentProof.Status != proof.Status ||
+					!currentProof.matches(*state, current, stored) || !currentTaskDefinition(*state, current, stored) || !proof.belongsTo(currentProject) {
+					return changedProjectResult("The project-agent review changed during approval")
 				}
 				if pendingLegacyReview(*state, currentProject, current, stored) {
 					return errors.New("answer the pending request in the pinned Planning Chat before approving")
@@ -923,14 +968,14 @@ func (e *Engine) accept(ctx context.Context, key string, review acceptance) erro
 				if err := checkProjectReviewCommit(ctx, *currentProject, stored, proof); err != nil {
 					return err
 				}
-				if accepted == "" {
-					if _, err := integratedCommit(ctx, *currentProject, run.Base); err != nil {
-						return &integrationFailure{fmt.Errorf("the verified starting commit is no longer on the integration branch: %w", err)}
-					}
-				}
 				currentProof.Status, currentProof.Reason = projectReviewAccepted, ""
 			}
-			if codex, ok := e.providers[CodexAgent].(*Codex); ok && proof != nil {
+			if (proof != nil || manualWithoutReviewer) && accepted == "" {
+				if _, err := integratedCommit(ctx, *currentProject, run.Base); err != nil {
+					return &integrationFailure{fmt.Errorf("the verified starting commit is no longer on the integration branch: %w", err)}
+				}
+			}
+			if codex, ok := e.providers[CodexAgent].(*Codex); ok && (proof != nil || manualWithoutReviewer) {
 				if (run.Agent == CodexAgent && codex.completionPending(run.SessionID)) ||
 					(automatic && codex.completionPending(proof.SessionID)) {
 					return errCompletionChanged

@@ -17,6 +17,7 @@ test('review shows the current blocker and only offers approval for human review
     { key: 'input', projectId: 'site', title: 'Needs a decision', reason: 'Which branch should I use?', action: 'Send Answers' },
     { key: 'planning', projectId: 'site', title: 'Planning decision', reason: 'Can I integrate this result?', action: 'Open Planning Chat' },
     { key: 'reviewer', projectId: 'tool', title: 'Reviewer decision', reason: 'Which fixture should I use?', action: 'Open Review Session' },
+    { key: 'claude', projectId: 'tool', title: 'Claude result', reason: 'The dedicated reviewer is unavailable.', action: 'Approve' },
     { key: 'manual', projectId: 'tool', title: 'Manual review', reason: 'Final review is required by the VS Code setting', action: 'Approve' }
   ];
   const tasks = {}, runs = {}, blocked = {};
@@ -30,7 +31,9 @@ test('review shows the current blocker and only offers approval for human review
   runs.manual.projectReviews = [{ dedicated: true, status: 'manual', reason: blocked.manual, report: { commit: 'fixture-commit', summary: 'Independent review passed.',
     checks: [{ command: 'go test ./...', status: 'passed', detail: 'All packages passed.' }],
     criteria: [{ status: 'passed', detail: 'Verified the fixture requirement.' }] } }];
-  const state = { projects, tasks, runs, blocked, automaticReview: { git: true, reviewer: true }, reviewInPlanning: { planning: true },
+  runs.claude.agent = 'claude';
+  runs.claude.projectReviews = [{ dedicated: true, status: 'stale', reason: 'The previous worker result changed.' }];
+  const state = { projects, tasks, runs, blocked, automaticReview: { git: true, reviewer: true, claude: false }, reviewInPlanning: { planning: true },
     reviewerSessions: { reviewer: 'dedicated-review-thread' },
     sessions: { 'codex:planning': { status: 'idle', input: { question: blocked.planning } } },
     running: 0, waiting: 1, available: 1, settings: { maxConcurrent: 1 }, details: {

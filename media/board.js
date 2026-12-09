@@ -763,8 +763,8 @@ function renderDetails(task, run, details) {
   const planning = state?.sessions?.[`codex:${project?.planningSession}`];
   const reviewPending = (openPlanning && (planning?.status === 'waiting' || planning?.input?.question)) ||
     !!project?.coordination?.turn?.reviews?.[task.spec.id]?.report ||
-    (projectReview?.runUpdated === run?.updated && ['pending', 'blocked', 'worker', 'recheck'].includes(projectReview?.status)) ||
-    projectReview?.status === 'stale';
+    (automaticReview === undefined && (projectReview?.status === 'stale' ||
+      (projectReview?.runUpdated === run?.updated && ['pending', 'blocked', 'worker', 'recheck'].includes(projectReview?.status))));
   if (task.status === 'review' && ['final', 'interrupted'].includes(task.reviewKind) && !live && !details?.requests?.length &&
       !reviewPending && !automaticReview) {
     appendApproval(body, task, run, details);
