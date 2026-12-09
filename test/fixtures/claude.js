@@ -55,7 +55,7 @@ if (args[0] === '--version') {
     execFileSync('git', ['add', 'verified.txt'], { cwd });
     execFileSync('git', ['commit', '-m', 'Complete fixture task'], { cwd });
   }
-  const state = process.env.AGENT_DASHBOARD_TEST_SCOPE === 'projectRun' ? 'working' : 'done';
+  const state = ['projectRun', 'projectActivity'].includes(process.env.AGENT_DASHBOARD_TEST_SCOPE) ? 'working' : 'done';
   const session = { id, sessionId, name, cwd, kind: 'background', state, startedAt: Date.now() };
   if (/\b(?:AUTO-01|AUTO-02|HUM-01|MAN-01)\b/.test(name)) {
     const prefix = 'Dashboard verification: ';

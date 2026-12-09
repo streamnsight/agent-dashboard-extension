@@ -10,7 +10,8 @@ const vscode = require('vscode');
 const { Runner } = require('../extension/runner');
 const {
   verifyBoardRouting, verifyChatIntakeWorkbench, verifyPackageSmoke, verifyWorkerInputWorkbench,
-  verifyProjectRunWorkbench, verifyProjectAgentLimit, verifyPlanReviewWorkbench, verifyWorkbench, verifyPlanningReopen,
+  verifyProjectRunWorkbench, verifyProjectAgentLimit, verifyProjectActivityWorkbench,
+  verifyPlanReviewWorkbench, verifyWorkbench, verifyPlanningReopen,
   verifyPlanningChatFailure, verifyReviewPolicy, verifyReviewWorktree, until, importedFixtureId
 } = require('./workbench');
 
@@ -71,6 +72,10 @@ async function run() {
   }
   if (scope === 'projectAgentLimit') {
     await verifyProjectAgentLimit(runner, first, second);
+    return;
+  }
+  if (scope === 'projectActivity') {
+    await verifyProjectActivityWorkbench(dashboard, runner, first, second);
     return;
   }
   if (scope === 'projectRun' || scope === 'projectRunReopen') {

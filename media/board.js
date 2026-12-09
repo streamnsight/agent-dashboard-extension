@@ -121,15 +121,16 @@ function renderBoard() {
   header.append(heading, actions);
 
   const capacity = node('section', 'capacity');
-  capacity.setAttribute('aria-label', 'Agent activity across projects');
+  capacity.setAttribute('aria-label', focused ? 'Agent activity for this project' : 'Agent activity across projects');
   capacity.append(stat('Agents active', state.running, 'active'), stat('Waiting for input', state.waiting, 'waiting'),
-    stat('Slots available', `${state.available} / ${state.settings.maxConcurrent}`, 'available'));
+    stat(focused ? 'Shared slots available' : 'Slots available', `${state.available} / ${state.settings.maxConcurrent}`, 'available'));
   if (Number.isInteger(state.ready)) capacity.append(stat('Ready to start', state.ready, ''));
   const limit = state.settings.tokenLimit;
   const used = state.budgetTokensUsed;
   const reached = limit > 0 && used >= limit;
-  if (limit > 0) capacity.append(stat('Budget tokens used', `${used.toLocaleString()} / ${limit.toLocaleString()}`, reached ? 'waiting' : ''));
-  if (reached) capacity.append(node('p', 'budget-hold', 'Token limit reached.'));
+  if (limit > 0) capacity.append(stat(focused ? 'Shared budget tokens used' : 'Budget tokens used',
+    `${used.toLocaleString()} / ${limit.toLocaleString()}`, reached ? 'waiting' : ''));
+  if (reached) capacity.append(node('p', 'budget-hold', focused ? 'Shared token limit reached.' : 'Token limit reached.'));
   const usage = drawer.querySelector('#recorded-budget-tokens');
   if (usage && used !== undefined) usage.textContent = `${used.toLocaleString()} tokens used since the last reset.`;
 
