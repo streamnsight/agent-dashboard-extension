@@ -90,8 +90,8 @@ async function verifyProjectAgentLimit(runner, first, second) {
     const projectLimit = limitRow(projectPage).locator('input');
     assert.equal(await projectLimit.inputValue(), '4');
     await setLimit(projectLimit, 1);
-    await until(() => haveLimits(3, undefined, 1), 'the Project Board did not open the native Workspace limit');
-    assert.equal(config().get(agentLimitSetting), 1);
+    await until(async () => config().get(agentLimitSetting) === 1 && await haveLimits(3, undefined, 1),
+      'the native Workspace limit did not reach the runner and the multi-root window');
     assert.equal(vscode.workspace.getConfiguration(undefined, vscode.workspace.workspaceFolders[1].uri).get(agentLimitSetting), 3);
     console.log('The Global Board opened the native Folder limit and the Project Board opened the native Workspace limit. The other project kept its User default.');
   } finally {
