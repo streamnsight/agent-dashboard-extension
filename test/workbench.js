@@ -11,7 +11,6 @@ const { execFile, execFileSync } = require('node:child_process');
 const { promisify } = require('node:util');
 const { chromium } = require('playwright-core');
 const vscode = require('vscode');
-const { planningReceiptFile } = require('./fixtures/planning-terminal');
 
 const draft = '# Test project\n\n## Tasks\n\n### TEST-01 Sample task\n\nDraft text.\n\n#### Acceptance criteria\n\n- The test passes.\n';
 const importedFixtureId = '2b31aad7-18c5-41aa-a7f8-6b64c8a61c24';
@@ -920,6 +919,22 @@ async function verifyPlanReviewWorkbench(runner, first, second) {
     await column(global, site).getByRole('button', { name: 'Start directly', exact: true }).waitFor();
     await card(projectBoard, site).waitFor({ state: 'detached' });
     console.log('New and adopted plan review, held starts, Run and immediate publication passed in the installed VSIX');
+
+    await fs.writeFile(path.join(second, 'PLAN.md'), '# Tool plan\n\n## Tasks\n');
+    const importPreview = await checkPlan(global, tool.name);
+    const failResume = planningReceiptFile('fail-resume');
+    await fs.writeFile(failResume, '');
+    try {
+      await assert.rejects(draftInSelectedChat(browser, page, tool, importPreview, 'Import with Planning Chat'), error => {
+        assert.match(error.message, /Planning Chat launch failed/);
+        assert.ok(error.message.includes(tool.path));
+        assert.match(error.message, /exit code:? 23/);
+        return true;
+      });
+      console.log('The adopted project window reported the Planning Chat terminal exit code');
+    } finally {
+      await fs.rm(failResume, { force: true });
+    }
   } finally {
     await browser.close();
   }
@@ -1647,6 +1662,10 @@ function connectWorkbench() {
   const port = process.env.AGENT_DASHBOARD_TEST_UI_PORT;
   assert.match(port, /^\d+$/, 'expect a disposable VS Code debug port');
   return chromium.connectOverCDP(`http://127.0.0.1:${port}`, { timeout: 15000 });
+}
+
+function planningReceiptFile(action) {
+  return `${process.env.AGENT_DASHBOARD_TEST_CLAUDE_STATE}.planning-${action}`;
 }
 
 async function clearPlanningReceipt(action) {
