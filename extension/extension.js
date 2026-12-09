@@ -203,7 +203,7 @@ class Dashboard {
       const saved = state.plans?.[preview?.projectId];
       if (preview?.plan && saved && (saved.revision !== preview.plan.revision ||
           saved.publishedRevision !== preview.plan.publishedRevision || saved.changeCount !== preview.plan.changes.length)) {
-        await this.preview(connection, preview.projectId).catch(() => {});
+        await this.updatePreview(connection, preview).catch(() => {});
       }
       // A revealed webview can still be loading. Open the requested drawer after it receives the scoped board.
       if (pendingDetail && connection.pendingDetail === pendingDetail && connection.ready && connection.panel.visible) {
@@ -303,6 +303,11 @@ class Dashboard {
     if (!folder) return;
     const directory = await fs.realpath(folder);
     const registered = await this.runner.call('resolveProject', { path: directory });
+    if (registered?.path === directory && registered.completed) {
+      const project = await this.runner.call('restoreProject', { projectId: registered.id });
+      await this.refresh(await this.open(''));
+      return project;
+    }
     const selection = await this.choosePlanning(registered?.path === directory ? registered : { path: directory }, {
       confirm: true, title: `Confirm a planning chat for ${fromChat ? directory : path.basename(directory)}`, preferredSession
     });
@@ -383,7 +388,7 @@ class Dashboard {
     const runtime = await this.requireRunner();
     if (!runtime) return null;
     const scope = await this.defaultScope();
-    const state = await this.runner.call('board');
+    const state = await this.runner.call('board', { projectId: scope });
     if (state.projects[scope]) return state.projects[scope];
     const items = Object.values(state.projects).map(project => ({ label: project.name, description: project.path, project }));
     if (!items.length) throw new Error('Register a project with New Project Plan or Adopt Existing Project.');
@@ -399,19 +404,25 @@ class Dashboard {
 
   async preview(connection, projectId, loaded) {
     const previous = connection.preview;
-    const preview = { projectId };
+    const preview = { projectId, drawerId: crypto.randomUUID() };
     connection.preview = preview;
     connection.detail = null;
-    let plan;
     try {
-      plan = loaded ?? await this.runner.call('preview', { projectId });
+      return await this.updatePreview(connection, preview, loaded);
     } catch (error) {
       if (connection.preview === preview) connection.preview = previous?.plan ? previous : null;
       throw error;
     }
-    if (connection.preview === preview) {
+  }
+
+  async updatePreview(connection, preview, loaded) {
+    const { projectId, drawerId } = preview;
+    const request = loaded ?? this.runner.call('preview', { projectId });
+    preview.request = request;
+    const plan = await request;
+    if (connection.preview === preview && preview.request === request) {
       preview.plan = plan;
-      await this.post(connection, { type: 'preview', projectId, plan, projectName: connection.state?.projects[projectId]?.name });
+      await this.post(connection, { type: 'preview', drawerId, projectId, plan, projectName: connection.state?.projects[projectId]?.name });
     }
     return plan;
   }
@@ -725,7 +736,7 @@ class Dashboard {
   }
 
   async draftAdoption(connection, project, revision) {
-    const plan = await this.preview(connection, project.id);
+    const plan = await this.updatePreview(connection, connection.preview);
     if (plan.revision !== revision) {
       await this.post(connection, { type: 'notice', message: 'The saved plan changed. Review the refreshed preview.' });
       return;
@@ -997,14 +1008,19 @@ class Dashboard {
         connection.ready = true;
         connection.lastState = undefined;
         await this.refresh(connection);
-        if (connection.preview) await this.preview(connection, connection.preview.projectId);
+        if (connection.preview) await this.updatePreview(connection, connection.preview);
         return;
       case 'start': await this.start(); break;
       case 'globalPlan': await this.openFile(path.join(this.runner.dataDir, 'GLOBAL_PLAN.md')); break;
       case 'global': await this.open(''); break;
       case 'newProject': await this.newProject(); break;
       case 'adoptProject': await this.adoptProject(); break;
-      case 'close': connection.preview = null; connection.detail = null; break;
+      case 'close':
+        if (!msg.drawerId || msg.drawerId === connection.preview?.drawerId) {
+          connection.preview = null;
+          connection.detail = null;
+        }
+        break;
       case 'plan': if (project) await this.openFile(path.join(project.path, 'PLAN.md')); break;
       case 'projectBoard': if (project) await this.openProjectBoard(project); break;
       case 'planning': if (project) await this.planning(project); break;
@@ -1015,23 +1031,34 @@ class Dashboard {
           await this.runner.call('projectRunState', { projectId: project.id, paused: msg.paused });
         }
         break;
+      case 'completeProject':
+        if (project && !connection.projectId) await this.runner.call('completeProject', { projectId: project.id });
+        break;
       case 'projectPreference':
         if (project && projectPreferenceSettings.includes(msg.setting)) await this.openProjectPreference(project, msg.setting);
         return;
       case 'projectCodexApprovals': if (project) await this.projectCodexApprovals(project); break;
       case 'preview': if (project) await this.preview(connection, project.id); break;
+      case 'refreshPreview':
+        if (connection.preview && connection.preview.drawerId === msg.drawerId) await this.updatePreview(connection, connection.preview);
+        break;
       case 'draftAdoption': if (project && connection.preview?.projectId === project.id) await this.draftAdoption(connection, project, msg.revision); break;
       case 'publish': {
         const preview = connection.preview;
-        if (project && preview?.projectId === project.id && typeof msg.start === 'boolean') {
-          if (!connection.state.plans) throw new Error('Restart the Agent Dashboard runner to publish this draft.');
-          try {
-            await this.runner.call('publish', { projectId: project.id, revision: msg.revision, start: msg.start });
-          } finally {
-            if (connection.preview === preview) await this.preview(connection, project.id).catch(() => {});
-          }
-          await this.post(connection, { type: 'notice', message: 'Plan published.' });
+        const { drawerId, projectId, revision, start } = msg;
+        if (!preview || preview.projectId !== projectId || preview.drawerId !== drawerId || typeof start !== 'boolean') break;
+        try {
+          if (connection.state && !connection.state.plans) throw new Error('Restart the Agent Dashboard runner to publish this draft.');
+          await this.runner.call('publish', { projectId, revision, start });
+        } catch (error) {
+          if (connection.preview === preview) await this.updatePreview(connection, preview).catch(() => {});
+          await this.post(connection, { type: 'publication', drawerId, error: error.message });
+          break;
         }
+        // A newer preview load may hold this opening as its fallback.
+        preview.plan = null;
+        if (connection.preview === preview) connection.preview = null;
+        await this.post(connection, { type: 'publication', drawerId });
         break;
       }
       case 'details': {

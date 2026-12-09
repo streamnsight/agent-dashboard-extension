@@ -168,6 +168,10 @@ func (api *localAPI) invoke(ctx context.Context, in apiRequest) (any, error) {
 		return e.Board(ctx, in.ProjectID)
 	case "register":
 		return e.store.Register(ctx, in.Path, in.Agent)
+	case "completeProject":
+		return e.SetProjectCompleted(ctx, in.ProjectID, true)
+	case "restoreProject":
+		return e.SetProjectCompleted(ctx, in.ProjectID, false)
 	case "projectRunState":
 		if in.Paused == nil {
 			return nil, errors.New("choose Run or Pause for this project")

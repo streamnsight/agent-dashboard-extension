@@ -17,6 +17,7 @@ const runsByTask = new Map();
 let laneDrag;
 let state = null;
 let overlay = '';
+let previewDrawer;
 let detailKey;
 let detailDrawerId;
 let lastDetails;
@@ -212,7 +213,7 @@ function lane(project, tasks, collapsible) {
   if (hasRunState) {
     const pausing = state.projectPausing?.[project.id];
     label.append(node('span', `project-run-state ${project.paused ? 'held' : ''}`,
-      pausing ? `Pausing · ${pausing}` : project.paused ? 'Paused' : 'Running'));
+      project.completed ? 'Completed' : pausing ? `Pausing · ${pausing}` : project.paused ? 'Paused' : 'Running'));
   }
   const planningSession = project.planningSession && state.sessions[`${project.planningAgent}:${project.planningSession}`];
   if (planningSession?.status === 'active' || planningSession?.status === 'waiting') {
@@ -229,7 +230,7 @@ function lane(project, tasks, collapsible) {
   }
   if (project.id) {
     const actions = node('div', 'actions lane-actions');
-    if (hasRunState) {
+    if (hasRunState && !project.completed) {
       const action = button(project.paused ? 'Run' : 'Pause', () => send('projectRunState', { projectId: project.id, paused: !project.paused }),
         project.paused ? 'project-run-control held' : 'project-run-control');
       action.title = project.paused ? 'Start running the plan for this project' : 'Pause this project';
@@ -247,6 +248,15 @@ function lane(project, tasks, collapsible) {
     const options = node('div', 'more-options');
     options.append(button('Open Plan', () => { more.removeAttribute('open'); send('plan', { projectId: project.id }); }),
       button('Planning Instructions', () => { more.removeAttribute('open'); send('planningInstructions', { projectId: project.id }); }));
+    if (!projectId) {
+      more.dataset.projectMore = project.id;
+      const complete = button('Mark Project Complete', () => {
+        more.removeAttribute('open');
+        renderProjectCompletion(project);
+      });
+      complete.setAttribute('aria-haspopup', 'dialog');
+      options.append(complete);
+    }
     more.append(options);
     actions.append(more);
     heading.append(actions);
@@ -408,7 +418,7 @@ function showDrawer(title, name, subtitle) {
   const panel = node('section', 'drawer-panel');
   panel.setAttribute('role', 'dialog');
   panel.setAttribute('aria-label', title);
-  root.inert = name === 'project-settings';
+  root.inert = name === 'project-settings' || name === 'project-completion';
   if (root.inert) panel.setAttribute('aria-modal', 'true');
   const header = node('header', 'drawer-header');
   const labels = node('div');
@@ -426,14 +436,31 @@ function showDrawer(title, name, subtitle) {
 
 function closeDrawer() {
   const settingsProject = drawer.querySelector('[data-settings-project]')?.dataset.settingsProject;
+  const completingProject = drawer.querySelector('[data-completing-project]')?.dataset.completingProject;
+  const drawerId = overlay === 'preview' ? previewDrawer?.drawerId : undefined;
   drawer.hidden = true;
   root.inert = false;
   overlay = '';
+  previewDrawer = null;
   detailKey = null;
   detailDrawerId = null;
   lastDetails = null;
-  send('close');
+  send('close', { drawerId });
   if (settingsProject) root.querySelector(`[data-project-settings="${settingsProject}"]`)?.focus({ preventScroll: true });
+  if (completingProject) root.querySelector(`[data-project-more="${completingProject}"] summary`)?.focus({ preventScroll: true });
+}
+
+function renderProjectCompletion(project) {
+  const body = showDrawer(`Mark "${project.name}" complete?`, 'project-completion');
+  body.dataset.completingProject = project.id;
+  const actions = node('div', 'actions');
+  const cancel = button('Cancel', closeDrawer);
+  actions.append(cancel, button('Mark Project Complete', () => {
+    closeDrawer();
+    send('completeProject', { projectId: project.id });
+  }, 'primary'));
+  body.append(node('p', '', 'This will pause the project and hide it from the Global Board. To restore its cards and history, choose Adopt Existing Project and select the same folder.'), actions);
+  cancel.focus();
 }
 
 function renderProjectSettings(project) {
@@ -489,7 +516,8 @@ function renderSettings() {
   body.append(form);
 }
 
-function renderPreview(project, plan, title) {
+function renderPreview(preview) {
+  const { projectId: project, plan, projectName: title, drawerId } = preview;
   const body = showDrawer('Plan Preview', 'preview', title || state?.projects[project]?.name);
   const repair = plan.issues.length > 0;
   const importTasks = !repair && plan.tasks.length === 0;
@@ -529,17 +557,15 @@ function renderPreview(project, plan, title) {
   }
   const publishButtons = ['Publish Plan', 'Publish and Start Working'].map((title, index) => {
     const publish = button(title, () => {
-      for (const action of publishButtons) {
-        action.disabled = true;
-        action.dataset.publish = 'pending';
-      }
-      send('publish', { projectId: project, revision: plan.revision, start: index === 1 });
+      preview.pending = true;
+      for (const action of publishButtons) action.disabled = true;
+      send('publish', { projectId: project, revision: plan.revision, start: index === 1, drawerId });
     }, index === 0 && !repair && !importTasks ? 'primary' : '');
-    publish.disabled = repair || !plan.needsReview;
+    publish.disabled = repair || !plan.needsReview || !!preview.pending || (index === 1 && !!state?.projects[project]?.completed);
     return publish;
   });
   actions.append(...publishButtons, button('Open PLAN.md', () => send('plan', { projectId: project })),
-    button('Refresh Preview', () => send('preview', { projectId: project })));
+    button('Refresh Preview', () => send('refreshPreview', { drawerId })));
   body.append(actions);
 }
 
@@ -647,8 +673,9 @@ function renderDetails(task, run, details) {
     .sort((a, b) => b.acceptedAt - a.acceptedAt || a.id.localeCompare(b.id));
   const repair = run?.approvalRepairs?.at(-1);
   const boardReason = state?.blocked?.[task.key];
+  const automaticReview = state?.automaticReview?.[task.key];
   const openPlanning = state?.reviewInPlanning?.[task.key];
-  const raw = JSON.stringify([task, run, details, attempts, previous, boardReason, openPlanning]);
+  const raw = JSON.stringify([task, run, details, attempts, previous, boardReason, automaticReview, openPlanning]);
   if (overlay === 'details' && raw === lastDetails) return;
   const draft = new Map(Array.from(drawer.querySelectorAll('[data-draft]'))
     .filter(input => !input.hasAttribute('data-handoff') || input.value !== input.defaultValue)
@@ -659,7 +686,8 @@ function renderDetails(task, run, details) {
   const historyOpen = drawer.querySelector('.previous-results')?.open || false;
   lastDetails = raw;
   const body = showDrawer(task.spec.title, 'details', `${task.spec.id} · ${statusName(task.status)}`);
-  const reason = boardReason || (task.reviewKind === 'final' && run?.completionIssue) || (task.status === 'todo' && task.spec.hold) || task.reason;
+  const reason = details?.importedReview ? details.importedReview.blocker :
+    boardReason || (task.reviewKind === 'final' && run?.completionIssue) || (task.status === 'todo' && task.spec.hold) || task.reason;
   if (reason) body.append(node('p', 'review-reason', reason));
   if (repair) appendRepair(body, task, run, repair);
   appendProjectReviews(body, run?.projectReviews);
@@ -719,11 +747,12 @@ function renderDetails(task, run, details) {
   const projectReview = run?.projectReviews?.at(-1);
   const project = state?.projects?.[task.projectId];
   const planning = state?.sessions?.[`codex:${project?.planningSession}`];
-  const reviewPending = (openPlanning && planning?.status === 'waiting') ||
+  const reviewPending = (openPlanning && (planning?.status === 'waiting' || planning?.input?.question)) ||
     !!project?.coordination?.turn?.reviews?.[task.spec.id]?.report ||
-    (projectReview?.runUpdated === run?.updated && ['pending', 'blocked', 'worker'].includes(projectReview?.status)) ||
+    (projectReview?.runUpdated === run?.updated && ['pending', 'blocked', 'worker', 'recheck'].includes(projectReview?.status)) ||
     projectReview?.status === 'stale';
-  if (task.status === 'review' && ['final', 'interrupted'].includes(task.reviewKind) && !live && !details?.requests?.length && !reviewPending) {
+  if (task.status === 'review' && ['final', 'interrupted'].includes(task.reviewKind) && !live && !details?.requests?.length &&
+      !reviewPending && !automaticReview) {
     appendApproval(body, task, run, details);
   }
   if (details?.requests?.length) {
@@ -775,7 +804,6 @@ function appendApproval(body, task, run, details) {
       body.append(node('p', 'subtle', 'Checking the original session result…'));
       return;
     }
-    if (result.blocker) body.append(node('p', 'review-reason', result.blocker));
     if (result.commit) {
       body.append(node('p', 'preserve', `${result.subject}\nCommit ${result.commit}`),
         node('p', 'subtle', result.integrated ? `Already integrated into ${result.branch}` : `Approve integrates this commit into ${result.branch}.`),
@@ -908,7 +936,20 @@ window.addEventListener('message', event => {
       renderBoard();
       break;
     case 'offline': renderOffline(); break;
-    case 'preview': renderPreview(msg.projectId, msg.plan, msg.projectName); break;
+    case 'preview':
+      if (previewDrawer?.drawerId === msg.drawerId) Object.assign(previewDrawer, msg);
+      else previewDrawer = msg;
+      renderPreview(previewDrawer);
+      break;
+    case 'publication':
+      if (overlay === 'preview' && previewDrawer?.drawerId === msg.drawerId) {
+        if (msg.error) {
+          previewDrawer.pending = false;
+          renderPreview(previewDrawer);
+        } else closeDrawer();
+      }
+      showNotice(msg.error || 'Plan published.', !!msg.error);
+      break;
     case 'details':
       if (msg.open) {
         detailKey = msg.key;
@@ -920,15 +961,7 @@ window.addEventListener('message', event => {
       if (overlay === 'details' && detailKey === msg.taskKey && detailDrawerId === msg.drawerId) closeDrawer();
       break;
     case 'notice': showNotice(msg.message, false); break;
-    case 'error':
-      showNotice(msg.message, true);
-      if (overlay === 'preview') {
-        for (const publish of drawer.querySelectorAll('[data-publish="pending"]')) {
-          publish.disabled = false;
-          delete publish.dataset.publish;
-        }
-      }
-      break;
+    case 'error': showNotice(msg.message, true); break;
   }
 });
 window.addEventListener('keydown', event => { if (event.key === 'Escape' && !drawer.hidden) closeDrawer(); });

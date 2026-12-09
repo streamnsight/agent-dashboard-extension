@@ -1,8 +1,3 @@
-<!--
-Copyright (c) 2020-2022 Oracle and/or its affiliates. All rights reserved.
-Licensed under the Universal Permissive License v 1.0 as shown at http://oss.oracle.com/licenses/upl.
--->
-
 # Agent Dashboard project planning
 
 - Start with the user's planning brief. Clarify open questions about the goal, scope, and how to verify the result.

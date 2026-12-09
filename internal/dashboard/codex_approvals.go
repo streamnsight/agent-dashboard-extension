@@ -16,6 +16,8 @@ import (
 type codexApprovals struct {
 	Policy   *json.RawMessage `json:"approval_policy"`
 	Reviewer string           `json:"approvals_reviewer"`
+
+	planningSettingsRead bool
 }
 
 func (c *Codex) projectApprovals(ctx context.Context, client *rpcSocket, project *Project) codexApprovals {
@@ -27,7 +29,9 @@ func (c *Codex) projectApprovals(ctx context.Context, client *rpcSocket, project
 		var snapshot struct{ Thread codexThread }
 		id := project.PlanningSession
 		if err := client.call(ctx, "thread/read", map[string]any{"threadId": id, "includeTurns": false}, &snapshot); err == nil && snapshot.Thread.ID == id {
-			approvals = savedCodexApprovals(snapshot.Thread.Path, id)
+			saved, read := savedCodexApprovals(snapshot.Thread.Path, id)
+			approvals = saved
+			approvals.planningSettingsRead = read
 		}
 	}
 	approvals.Reviewer = firstNonempty(project.CodexApprovalReviewer, approvals.Reviewer)
@@ -43,17 +47,20 @@ func (c *Codex) projectApprovals(ctx context.Context, client *rpcSocket, project
 	return approvals
 }
 
-func savedCodexApprovals(path, id string) codexApprovals {
+func savedCodexApprovals(path, id string) (codexApprovals, bool) {
 	var approvals codexApprovals
+	if path == "" {
+		return approvals, true // This thread has no saved rollout yet.
+	}
 	if !filepath.IsAbs(path) || !strings.HasSuffix(filepath.Base(path), "-"+id+".jsonl") {
-		return approvals
+		return approvals, false
 	}
 	if info, err := os.Stat(path); err != nil || !info.Mode().IsRegular() {
-		return approvals
+		return approvals, false
 	}
 	file, err := os.Open(path)
 	if err != nil {
-		return approvals
+		return approvals, false
 	}
 	defer file.Close()
 	lines := bufio.NewScanner(file)
@@ -71,7 +78,30 @@ func savedCodexApprovals(path, id string) codexApprovals {
 			approvals = record.Payload
 		}
 	}
-	return approvals
+	return approvals, lines.Err() == nil
+}
+
+type projectReviewerHold string
+
+func (hold projectReviewerHold) Error() string { return string(hold) }
+
+func (e *Engine) checkProjectReviewer(ctx context.Context, project *Project) error {
+	reviewer := project.CodexApprovalReviewer
+	if reviewer == "" {
+		if codex, ok := e.providers[CodexAgent].(*Codex); ok {
+			if client, err := codex.connected(ctx); err == nil {
+				approvals := codex.projectApprovals(ctx, client, project)
+				// A default cannot establish the inherited reviewer when the pin could not be read.
+				if approvals.planningSettingsRead {
+					reviewer = approvals.Reviewer
+				}
+			}
+		}
+	}
+	if reason := projectApprovalHold(reviewer); reason != "" {
+		return projectReviewerHold(reason)
+	}
+	return nil
 }
 
 func (a codexApprovals) apply(params map[string]any) {

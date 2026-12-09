@@ -99,9 +99,8 @@ func (e *Engine) queueApprovalRepair(ctx context.Context, project Project, task 
 		}
 		proof := stored.currentProjectReview()
 		if failure.ProjectReviewID != "" {
-			if proof == nil || proof.ID != failure.ProjectReviewID || !proof.matches(current, stored) ||
-				registered.PlanningSession != proof.SessionID ||
-				(proof.Status != projectReviewPending && proof.Status != projectReviewManual) {
+			if !proof.canApply() || proof.ID != failure.ProjectReviewID || !proof.matches(current, stored) ||
+				registered.PlanningSession != proof.SessionID {
 				return changedProjectResult("The project-agent review changed before repair")
 			}
 			if planning := state.Sessions[sessionKey(CodexAgent, proof.SessionID)]; planning != nil &&
@@ -390,6 +389,51 @@ func (e *Engine) restoreApprovalRepairs(ctx context.Context) {
 		return nil
 	}); err != nil {
 		slog.Warn("restore approval repairs", "error", err)
+	}
+}
+
+func (e *Engine) recheckGitRepairs(ctx context.Context) {
+	state, err := e.store.Read(ctx)
+	if err != nil {
+		return
+	}
+	for _, task := range state.Tasks {
+		run, project := state.Runs[task.RunID], state.Projects[task.ProjectID]
+		repair := run.currentRepair()
+		if task.Status != Review || task.ReviewKind != "repair" || repair == nil || run.Phase != phaseReview ||
+			(repair.State != repairQueued && repair.State != repairManual) || repair.Failure.Kind != "" ||
+			repair.Failure.Operation == projectReviewOperation || project == nil || project.Paused {
+			continue
+		}
+		session := state.Sessions[sessionKey(run.Agent, run.SessionID)]
+		if session == nil || !finishedSession(*session) {
+			continue
+		}
+		branch := integrationBranch(ctx, *project)
+		target, err := integrationHead(ctx, *project)
+		if err != nil {
+			continue
+		}
+		commit, err := reviewedCommit(ctx, *project, run)
+		if err != nil || (repair.SourceSnapshot == "" && commit == repair.Failure.SourceCommit &&
+			branch == repair.Failure.TargetBranch && target == repair.Failure.TargetCommit) {
+			continue
+		}
+		// The old diagnosis describes a different checkout or target. Re-evaluate
+		// the finished result before sending a repair for the old Git state.
+		_ = e.store.Change(ctx, func(state *State) error {
+			current, stored := state.Tasks[task.Key], state.Runs[run.ID]
+			pending := stored.currentRepair()
+			latest := state.Sessions[sessionKey(run.Agent, run.SessionID)]
+			if current == nil || current.RunID != run.ID || current.ReviewKind != "repair" || pending == nil ||
+				pending.ID != repair.ID || pending.State != repair.State || stored.Phase != phaseReview ||
+				stored.Updated != run.Updated || latest == nil || !finishedSession(*latest) {
+				return nil
+			}
+			pending.State, pending.Reason = repairFinished, "The task checkout or integration target changed."
+			updateRunFromSession(state, current, stored, *latest)
+			return nil
+		})
 	}
 }
 
