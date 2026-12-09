@@ -222,6 +222,11 @@ func fastForwardIntegrationCheckout(ctx context.Context, checkout, ref, head, ca
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		// An editor can save an ignored draft while filters or backup copies
+		// run. Recheck the live paths before read-tree can replace them.
+		if err := checkIntegrationOverlap(ctx, checkout, head, changedPaths, ignoreCase == "true"); err != nil {
+			return err
+		}
 
 		// Finish publishing or restoring the checkout together with the ref update.
 		applyCtx := context.WithoutCancel(ctx)

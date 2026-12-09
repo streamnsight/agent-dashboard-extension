@@ -16,6 +16,88 @@ import (
 	"time"
 )
 
+func TestApprovePreservesIgnoredDraftSavedDuringFilterPreflight(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the checkout filter uses a POSIX shell")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	store, root := testStore(t)
+	project := registerTestProject(t, store, filepath.Join(root, "app"), CodexAgent)
+	checkout := project.Path
+	const name, draft = "draft.local", "user draft saved while the filter ran\n"
+	write(t, filepath.Join(checkout, ".gitignore"), "/"+name+"\n")
+	write(t, filepath.Join(checkout, ".gitattributes"), "tracked.txt filter=approval\n")
+	gitMust(t, checkout, "add", "--", ".gitignore", ".gitattributes")
+	gitMust(t, checkout, "commit", "-m", "Configure the target checkout")
+	target := gitMust(t, checkout, "rev-parse", "HEAD")
+	worker := filepath.Join(root, "worker")
+	gitMust(t, checkout, "worktree", "add", "-b", "worker", worker, target)
+	write(t, filepath.Join(worker, name), "candidate content\n")
+	gitMust(t, worker, "add", "-f", "--", name)
+	candidate := commitReviewFile(t, worker, "reviewed content\n")
+	before := checkoutSnapshot(t, checkout)
+
+	gate := t.TempDir()
+	entered, release := filepath.Join(gate, "entered"), filepath.Join(gate, "release")
+	filter := filepath.Join(gate, "smudge")
+	t.Setenv("APPROVAL_DRAFT_FILTER_ENTERED", entered)
+	t.Setenv("APPROVAL_DRAFT_FILTER_RELEASE", release)
+	must(t, os.WriteFile(filter, []byte(`#!/bin/sh
+: > "$APPROVAL_DRAFT_FILTER_ENTERED"
+while [ ! -e "$APPROVAL_DRAFT_FILTER_RELEASE" ]; do sleep 0.02; done
+cat
+`), 0o700))
+	gitMust(t, checkout, "config", "filter.approval.smudge", "'"+filter+"'")
+	gitMust(t, checkout, "config", "filter.approval.clean", "cat")
+	gitMust(t, checkout, "config", "filter.approval.required", "true")
+
+	done := make(chan struct{})
+	var approveErr error
+	go func() {
+		defer close(done)
+		approveErr = advanceIntegration(ctx, project, "main", target, candidate, checkout)
+	}()
+	defer func() {
+		_ = os.WriteFile(release, nil, 0o600)
+		<-done
+	}()
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		if _, err := os.Stat(entered); err == nil {
+			break
+		}
+		select {
+		case <-done:
+			t.Fatalf("approval returned before reaching the checkout filter: %v", approveErr)
+		case <-ctx.Done():
+			t.Fatal("approval never reached the checkout filter")
+		case <-ticker.C:
+		}
+	}
+
+	draftPath := filepath.Join(checkout, name)
+	write(t, draftPath, draft)
+	gitMust(t, checkout, "check-ignore", "--", name)
+	must(t, os.WriteFile(release, nil, 0o600))
+	<-done
+	if approveErr == nil || !strings.Contains(approveErr.Error(), "Set aside the ignored drafts") || !strings.Contains(approveErr.Error(), name) {
+		t.Fatalf("expected approval to identify the late ignored draft: %v", approveErr)
+	}
+	actual, err := os.ReadFile(draftPath)
+	must(t, err)
+	if string(actual) != draft || !reflect.DeepEqual(checkoutSnapshot(t, checkout), before) ||
+		gitMust(t, worker, "rev-parse", "HEAD") != candidate {
+		t.Fatal("approval changed the draft, checkout, or worker branch")
+	}
+	must(t, os.Rename(draftPath, filepath.Join(root, "saved draft")))
+	must(t, advanceIntegration(ctx, project, "main", target, candidate, checkout))
+	if gitMust(t, checkout, "rev-parse", "HEAD") != candidate {
+		t.Fatal("retry did not apply the verified commit after the draft was set aside")
+	}
+}
+
 func TestApproveRestoresCheckoutAfterFilterFailure(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("the checkout filter uses a POSIX shell")
