@@ -55,8 +55,10 @@ var reviewCheckObjectID = regexp.MustCompile(`\b[[:xdigit:]]{4,64}\b`)
 
 const reviewGrepSwitch = `(?:-[aEFGHIPchilLnopqsvwWxz]+|--(?:quiet|fixed-strings|extended-regexp|ignore-case|line-number|count|name-only|word-regexp|invert-match|text))`
 const reviewGrepPattern = `(?:'[^']*'|"[^"\\]*"|[^ '"\\;&|<>-][^ '"\\;&|<>]*)`
+const reviewGrepExplicitPattern = `-[ef] ` + reviewGrepPattern
+const reviewGrepExpression = reviewGrepExplicitPattern + `(?: ` + reviewGrepSwitch + `| --(?:and|or|not)| ` + reviewGrepExplicitPattern + `)*`
 
-var reviewGrepTree = regexp.MustCompile(`^(git grep(?: ` + reviewGrepSwitch + `)*(?: -[ef])? ` + reviewGrepPattern + `) (\S+)( --(?: .*)?)?$`)
+var reviewGrepTree = regexp.MustCompile(`^(git grep(?: ` + reviewGrepSwitch + `)* (?:` + reviewGrepPattern + `|` + reviewGrepExpression + `)) (\S+)( --(?: .*)?)?$`)
 
 func normalizeReviewGrep(command, candidate string) string {
 	match := reviewGrepTree.FindStringSubmatch(command)

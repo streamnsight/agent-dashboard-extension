@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
-	"path"
 	"path/filepath"
 	"strings"
 )
@@ -185,65 +184,16 @@ func advanceIntegration(ctx context.Context, project Project, branch, head, resu
 	if path, err := integrationCheckout(ctx, project.Path, ref); err != nil || path != checkout || current != head {
 		return changed
 	}
-	if checkout == "" {
-		_, err = gitText(ctx, project.Path, "update-ref", "-m", "Agent Dashboard approval", ref, result, head)
-	} else {
-		currentBranch, branchErr := gitText(ctx, checkout, "symbolic-ref", "HEAD")
-		currentHead, headErr := gitText(ctx, checkout, "rev-parse", "HEAD")
-		if branchErr != nil || headErr != nil || currentBranch != ref || currentHead != head {
-			return changed
-		}
-		if err := checkStagedIntegrationOverlap(ctx, checkout, head, result); err != nil {
-			return err
-		}
-		_, err = gitText(ctx, checkout, "merge", "--ff-only", "--no-autostash", "--no-overwrite-ignore", result)
-		if err != nil {
-			err = fmt.Errorf("Fast-forward %s in %s: %w", branch, checkout, err)
-		}
+	if checkout != "" {
+		return fastForwardIntegrationCheckout(ctx, checkout, ref, head, result, changed)
 	}
+	_, err = gitText(ctx, project.Path, "update-ref", "-m", "Agent Dashboard approval", ref, result, head)
 	if latest, headErr := integrationHead(ctx, project); headErr == nil && latest == result {
 		return nil
 	} else if headErr != nil || latest != head || err == nil {
 		return changed
 	}
 	return err
-}
-
-func checkStagedIntegrationOverlap(ctx context.Context, checkout, head, candidate string) error {
-	staged, err := gitOutput(ctx, checkout, "diff", "--cached", "--name-only", "--no-renames", "--ignore-submodules=none", "-z", head, "--")
-	if err != nil || len(staged) == 0 {
-		return err
-	}
-	changed, err := gitOutput(ctx, checkout, "diff", "--name-only", "--no-renames", "--ignore-submodules=none", "-z", head, candidate, "--")
-	if err != nil || len(changed) == 0 {
-		return err
-	}
-	ignoreCase, _ := gitText(ctx, checkout, "config", "--bool", "--get", "core.ignorecase")
-	stagedFiles, stagedDirs := map[string]bool{}, map[string]bool{}
-	for _, name := range strings.Split(strings.TrimSuffix(string(staged), "\x00"), "\x00") {
-		if ignoreCase == "true" {
-			name = strings.ToLower(name)
-		}
-		stagedFiles[name] = true
-		for dir := path.Dir(name); dir != "."; dir = path.Dir(dir) {
-			stagedDirs[dir] = true
-		}
-	}
-	for _, name := range strings.Split(strings.TrimSuffix(string(changed), "\x00"), "\x00") {
-		key := name
-		if ignoreCase == "true" {
-			key = strings.ToLower(name)
-		}
-		overlap := stagedFiles[key] || stagedDirs[key]
-		for dir := path.Dir(key); !overlap && dir != "."; dir = path.Dir(dir) {
-			overlap = stagedFiles[dir]
-		}
-		if overlap {
-			// Git can otherwise fold identical staged content into the new HEAD.
-			return fmt.Errorf("Commit or set aside the staged changes before approving. The candidate overlaps %q in %q.", name, checkout)
-		}
-	}
-	return nil
 }
 
 func integrationCheckout(ctx context.Context, repo, ref string) (string, error) {

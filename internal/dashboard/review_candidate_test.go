@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -458,7 +459,7 @@ func TestFinishedReviewMatchesFailedChecksAcrossCommitAbbreviations(t *testing.T
 func TestFinishedReviewMatchesGrepChecksAcrossCandidateForms(t *testing.T) {
 	candidate := strings.Repeat("abcd", 10)
 	source := strings.Repeat("e012", 10)
-	const grep = "git grep --quiet -e '^required value$'"
+	const grep = "git grep --quiet -e '^required value$' -e '^accepted alias$'"
 	const paths = " -- tracked.txt"
 	review := projectReview{Commit: source, Report: &projectReviewReport{
 		Commit: candidate,
@@ -510,15 +511,16 @@ func resolveCandidate(t *testing.T, reviewer *finishedReviewTurn, contents strin
 
 func failingCandidateReview(t *testing.T, reviewer *finishedReviewTurn, revision string) projectReviewReport {
 	t.Helper()
-	args := []string{"grep", "-q", "^passing worker$"}
-	command := "git grep -q '^passing worker$'"
+	args := []string{"grep", "-q", "-e", "^passing worker$", "-e", "^accepted alias$"}
+	command := "git grep -q -e '^passing worker$' -e '^accepted alias$'"
 	if revision != "" {
 		args = append(args, revision)
 		command += " " + revision
 	}
 	args = append(args, "--", "tracked.txt")
-	if _, err := gitText(context.Background(), reviewer.Turn.Directory, args...); err == nil {
-		t.Fatal("the bad candidate unexpectedly passed the implementation check")
+	var exit *exec.ExitError
+	if _, err := gitText(context.Background(), reviewer.Turn.Directory, args...); !errors.As(err, &exit) || exit.ExitCode() != 1 {
+		t.Fatalf("the implementation check should find neither accepted value: %v", err)
 	}
 	commit := gitMust(t, reviewer.Turn.Directory, "rev-parse", "--verify", firstNonempty(revision, "HEAD"))
 	return projectReviewReport{Decision: "revise", Commit: commit, Summary: "The implementation check could not find the required worker value.",
