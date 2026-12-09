@@ -143,15 +143,12 @@ func (e *Engine) dispatch(ctx context.Context) {
 		e.stopAtTokenLimit(ctx, state)
 		return
 	}
-	if !state.Settings.DispatchEnabled || remainingCapacity(state) == 0 {
+	if remainingCapacity(state) == 0 {
 		return
 	}
 	var claims []Run
 	var coordinators []coordinationDispatch
 	err = e.store.Change(ctx, func(state *State) error {
-		if !state.Settings.DispatchEnabled {
-			return nil
-		}
 		available := remainingCapacity(*state)
 		workers := countProjectWorkers(*state)
 		var ready []*Task
@@ -430,7 +427,7 @@ func authorizeWorker(state State, run Run) error {
 	stored, task := state.Runs[run.ID], state.Tasks[run.TaskKey]
 	_, _, occupied := activeCounts(state)
 	if stored == nil || task == nil || task.RunID != run.ID || state.Projects[task.ProjectID] == nil ||
-		state.Projects[task.ProjectID].Paused || !state.Settings.DispatchEnabled || !state.Providers[run.Agent].Ready ||
+		state.Projects[task.ProjectID].Paused || !state.Providers[run.Agent].Ready ||
 		occupied > state.Settings.MaxConcurrent || stored.Phase != phaseStarting || stored.StartRequested ||
 		task.Status != TODO || !task.Published || !run.Spec.equal(task.Spec) || len(prerequisites(state, task)) != 0 ||
 		!slices.Equal(run.Prerequisites, prerequisiteResults(state, task)) || state.tokenBudgetHold(run.Agent) != "" {
@@ -641,14 +638,14 @@ func (e *Engine) Board(ctx context.Context, projectID string) (Board, error) {
 				board.Blocked[key] = task.Spec.Hold
 			case len(blockedBy) > 0:
 				board.Blocked[key] = "Waiting for " + strings.Join(blockedBy, ", ")
+			case project != nil && project.Paused:
+				board.Blocked[key] = projectPausedReason
 			case agent != "" && budgetHold != "":
 				board.Blocked[key] = budgetHold
-			case project != nil && !project.Paused && limitHold != "":
+			case project != nil && limitHold != "":
 				board.Blocked[key] = limitHold
 			case task.Reason != "":
 				board.Blocked[key] = task.Reason
-			case !state.Settings.DispatchEnabled:
-				board.Blocked[key] = "Ready · dispatch paused"
 			case agent != "" && !state.Providers[agent].Ready:
 				board.Blocked[key] = firstNonempty(state.Providers[agent].Reason, "Checking agent sign-in")
 			case needsAssignment(state, task):
@@ -905,7 +902,7 @@ func (e *Engine) accept(ctx context.Context, key string, review acceptance) erro
 				if planning != nil && (planning.Input.pending() || planning.Status == SessionWaiting) {
 					return errors.New("answer the pending request in the pinned Planning Chat before approving")
 				}
-				if automatic && (requiresFinishedWorkReview(*state, currentProject) || !state.Settings.DispatchEnabled ||
+				if automatic && (requiresFinishedWorkReview(*state, currentProject) ||
 					currentProject.CodexApprovalReviewer != review.projectReviewer || !currentTaskDefinition(*state, current, stored) ||
 					planning == nil || !finishedSession(*planning)) {
 					return errCompletionChanged

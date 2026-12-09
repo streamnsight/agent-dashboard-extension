@@ -1,3 +1,6 @@
+// Copyright (c) 2020-2022 Oracle and/or its affiliates. All rights reserved.
+// Licensed under the Universal Permissive License v 1.0 as shown at http://oss.oracle.com/licenses/upl.
+
 package dashboard
 
 import (
@@ -385,11 +388,12 @@ func TestCodexDispatchWithTokenBudget(t *testing.T) {
 			_ = codex.client.conn.Close()
 		}
 	}()
+	must(t, engine.SetProjectPaused(ctx, project.ID, true))
 	runCycle(t, engine)
 	empty, err := engine.Board(ctx, project.ID)
 	must(t, err)
 	health := empty.Providers[CodexAgent]
-	if len(empty.Tasks) != 0 || empty.Settings.DispatchEnabled || health.Ready ||
+	if len(empty.Tasks) != 0 || !empty.Projects[project.ID].Paused || health.Ready ||
 		!strings.Contains(health.Reason, "signed in with ChatGPT") || !strings.Contains(health.Reason, "shared workspace credits") ||
 		!strings.Contains(health.Reason, "Runner token limit") {
 		t.Fatalf("the paused empty board should explain the Codex hold: %+v", health)
@@ -403,11 +407,12 @@ func TestCodexDispatchWithTokenBudget(t *testing.T) {
 	dependent := projectTaskKey(project.ID, "APP-03")
 	paused, err := engine.Board(ctx, project.ID)
 	must(t, err)
-	if paused.Providers[CodexAgent] != health || paused.Blocked[first] != "Ready · dispatch paused" || paused.Blocked[dependent] != "Waiting for APP-01" {
+	if paused.Providers[CodexAgent] != health || paused.Blocked[first] != projectPausedReason || paused.Blocked[dependent] != "Waiting for APP-01" {
 		t.Fatalf("the paused board should retain the hold and both card reasons: %+v", paused.Blocked)
 	}
 
-	must(t, engine.Settings(ctx, Settings{MaxConcurrent: 1, DispatchEnabled: true}))
+	must(t, engine.Settings(ctx, Settings{MaxConcurrent: 1}))
+	must(t, engine.SetProjectPaused(ctx, project.ID, false))
 	runCycle(t, engine)
 	held, err := engine.Board(ctx, project.ID)
 	must(t, err)
@@ -416,7 +421,7 @@ func TestCodexDispatchWithTokenBudget(t *testing.T) {
 	}
 
 	limit := int64(100)
-	must(t, engine.Settings(ctx, Settings{MaxConcurrent: 1, DispatchEnabled: true, TokenLimit: &limit}))
+	must(t, engine.Settings(ctx, Settings{MaxConcurrent: 1, TokenLimit: &limit}))
 	runCycle(t, engine)
 	runCycle(t, engine)
 	board, err := engine.Board(ctx, project.ID)
@@ -426,7 +431,7 @@ func TestCodexDispatchWithTokenBudget(t *testing.T) {
 		t.Fatalf("saving a budget should start one eligible task and preserve queue limits: turns=%d blocked=%v", turns.Load(), board.Blocked)
 	}
 
-	must(t, engine.Settings(ctx, Settings{MaxConcurrent: 1, DispatchEnabled: true}))
+	must(t, engine.Settings(ctx, Settings{MaxConcurrent: 1}))
 	if !readState(t, store).Settings.codexWorkspaceCreditsAllowed() {
 		t.Fatal("an older client updating concurrency should preserve the saved billing choice")
 	}
@@ -436,7 +441,7 @@ func TestCodexDispatchWithTokenBudget(t *testing.T) {
 	}
 	apiKey.Store(false)
 	zero := int64(0)
-	must(t, engine.Settings(ctx, Settings{MaxConcurrent: 2, DispatchEnabled: true, TokenLimit: &zero}))
+	must(t, engine.Settings(ctx, Settings{MaxConcurrent: 2, TokenLimit: &zero}))
 	runCycle(t, engine)
 	if state := readState(t, store); state.Providers[CodexAgent].Ready || state.Tasks[second].RunID != "" || turns.Load() != 1 {
 		t.Fatal("removing the limit should hold new work even with a free slot")

@@ -1,3 +1,6 @@
+// Copyright (c) 2020-2022 Oracle and/or its affiliates. All rights reserved.
+// Licensed under the Universal Permissive License v 1.0 as shown at http://oss.oracle.com/licenses/upl.
+
 package dashboard
 
 import (
@@ -120,7 +123,7 @@ func (e *Engine) sendCoordination(ctx context.Context, dispatch coordinationDisp
 				return errProjectPaused
 			}
 			if turn == nil || turn.ID != dispatch.Turn.ID || turn.Phase != coordinationReserved ||
-				project.PlanningSession != session.ID || !state.Settings.DispatchEnabled ||
+				project.PlanningSession != session.ID ||
 				!state.Providers[CodexAgent].Ready || state.tokenBudgetHold(CodexAgent) != "" ||
 				occupied > state.Settings.MaxConcurrent || planningChatHold(state.Sessions[key]) != "" {
 				return errors.New("Waiting for the Planning Chat and an available runner slot")

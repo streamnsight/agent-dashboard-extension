@@ -1,3 +1,6 @@
+// Copyright (c) 2020-2022 Oracle and/or its affiliates. All rights reserved.
+// Licensed under the Universal Permissive License v 1.0 as shown at http://oss.oracle.com/licenses/upl.
+
 package dashboard
 
 import (
@@ -19,20 +22,24 @@ func (e *Engine) SetProjectPaused(ctx context.Context, id string, paused bool) e
 		if project == nil {
 			return errors.New("project is unavailable")
 		}
-		project.Paused = paused
-		if turn := project.coordinationTurn(); paused && turn != nil {
-			if turn.Phase == coordinationReserved {
-				project.Coordination.Turn = nil
-				return nil
-			}
-			forgetUnclaimedAssignments(project.Coordination, turn)
-		}
+		project.setPaused(paused)
 		return nil
 	})
 	if err == nil {
 		e.Signal()
 	}
 	return err
+}
+
+func (p *Project) setPaused(paused bool) {
+	p.Paused = paused
+	if turn := p.coordinationTurn(); paused && turn != nil {
+		if turn.Phase == coordinationReserved {
+			p.Coordination.Turn = nil
+		} else {
+			forgetUnclaimedAssignments(p.Coordination, turn)
+		}
+	}
 }
 
 func workerTurnMarker(run *Run) string { return "Agent Dashboard worker " + run.ID }
@@ -145,8 +152,6 @@ func pausedWorkerHold(state State, task *Task, run *Run, slots projectWorkerSlot
 	switch {
 	case project == nil || project.Paused:
 		return projectPausedReason
-	case !state.Settings.DispatchEnabled:
-		return "Dispatch is paused"
 	case state.tokenBudgetHold(run.Agent) != "":
 		return state.tokenBudgetHold(run.Agent)
 	case !state.Providers[run.Agent].Ready:

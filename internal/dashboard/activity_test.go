@@ -23,7 +23,7 @@ func TestBoardScopesProjectActivity(t *testing.T) {
 	planning.Status = SessionWaiting
 	claude.add(planning)
 	claude.add(Session{ID: "outside", Agent: ClaudeAgent, CWD: root, Title: "Unassigned session", Status: SessionActive})
-	settings := Settings{MaxConcurrent: 2, DispatchEnabled: true}
+	settings := Settings{MaxConcurrent: 2}
 	must(t, engine.Settings(ctx, settings))
 	runCycle(t, engine)
 	state := readState(t, store)
