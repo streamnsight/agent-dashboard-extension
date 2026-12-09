@@ -20,8 +20,18 @@ func TestApprovePreservesConcurrentCheckoutChanges(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("the Git barrier uses a POSIX shell")
 	}
-	for _, action := range []string{"stage before lock", "switch before lock", "changes while locked"} {
-		t.Run(action, func(t *testing.T) {
+	for _, test := range []struct {
+		action, step string
+		checkedOut   bool
+	}{
+		{"stage before lock", "index", true},
+		{"switch before lock", "index", true},
+		{"changes while locked", "read-tree", true},
+		{"checkout before reservation", "reserve", false},
+		{"checkout while reserved", "update-ref", false},
+		{"checkout already in flight", "update-ref", false},
+	} {
+		t.Run(test.action, func(t *testing.T) {
 			store, root := testStore(t)
 			project := registerTestProject(t, store, filepath.Join(root, "app"), CodexAgent)
 			checkout := project.Path
@@ -32,18 +42,20 @@ func TestApprovePreservesConcurrentCheckoutChanges(t *testing.T) {
 			const resolution = "reviewed candidate\n"
 			candidate := commitReviewFile(t, worker, resolution)
 
-			step := "index"
-			if action == "changes while locked" {
-				step = "read-tree"
+			branch, targetCheckout := "main", checkout
+			if !test.checkedOut {
+				branch, targetCheckout = "pilot", ""
+				gitMust(t, checkout, "branch", branch, target)
+				project.IntegrationBranch = branch
 			}
-			release, entered := pauseIntegrationGit(t, checkout, step)
+			release, entered := pauseIntegrationGit(t, checkout, test.step)
 			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 			defer cancel()
 			done := make(chan struct{})
 			var approveErr error
 			go func() {
 				defer close(done)
-				approveErr = advanceIntegration(ctx, project, "main", target, candidate, checkout)
+				approveErr = advanceIntegration(ctx, project, branch, target, candidate, targetCheckout)
 			}()
 			defer func() {
 				_ = os.WriteFile(release, nil, 0o600)
@@ -57,16 +69,23 @@ func TestApprovePreservesConcurrentCheckoutChanges(t *testing.T) {
 				}
 				select {
 				case <-done:
-					t.Fatalf("approval returned before %s: %v", step, approveErr)
+					t.Fatalf("approval returned before %s: %v", test.step, approveErr)
 				case <-ctx.Done():
-					t.Fatalf("approval never reached %s", step)
+					t.Fatalf("approval never reached %s", test.step)
 				case <-ticker.C:
 				}
 			}
 
 			tracked := filepath.Join(checkout, "tracked.txt")
-			switch action {
-			case "stage before lock":
+			switch test.action {
+			case "stage before lock", "checkout before reservation", "checkout already in flight":
+				switch test.action {
+				case "checkout before reservation":
+					gitMust(t, checkout, "switch", branch)
+				case "checkout already in flight":
+					// Model a switch that passed Git's ownership check before the reservation.
+					gitMust(t, checkout, "switch", "--ignore-other-worktrees", branch)
+				}
 				write(t, tracked, resolution)
 				gitMust(t, checkout, "add", "--", "tracked.txt")
 				write(t, tracked, resolution+"unfinished user draft\n")
@@ -84,25 +103,56 @@ func TestApprovePreservesConcurrentCheckoutChanges(t *testing.T) {
 						t.Fatalf("git %s bypassed the approval locks", strings.Join(args, " "))
 					}
 				}
+			case "checkout while reserved":
+				for _, args := range [][]string{
+					{"switch", branch},
+					{"worktree", "add", "--", filepath.Join(root, "competing"), branch},
+				} {
+					if _, err := gitText(ctx, checkout, args...); err == nil {
+						t.Fatalf("git %s took the reserved branch", strings.Join(args, " "))
+					}
+				}
+				var changed changedProjectResult
+				if err := advanceIntegration(ctx, project, branch, target, candidate, ""); !errors.As(err, &changed) {
+					t.Fatalf("a concurrent approval bypassed the reservation: %v", err)
+				}
+				write(t, tracked, resolution)
+				gitMust(t, checkout, "add", "--", "tracked.txt")
+				write(t, tracked, resolution+"unfinished user draft\n")
 			}
 
 			before := checkoutSnapshot(t, checkout)
 			must(t, os.WriteFile(release, nil, 0o600))
 			<-done
-			switch action {
+			if strings.Contains(gitMust(t, checkout, "worktree", "list", "--porcelain"), "agent-dashboard-approval-") {
+				t.Fatal("approval left its temporary branch reservation behind")
+			}
+			switch test.action {
 			case "stage before lock":
 				if approveErr == nil || !strings.Contains(approveErr.Error(), `overlaps "tracked.txt"`) {
 					t.Fatalf("approval failed to preserve the overlapping stage: %v", approveErr)
 				}
-			case "switch before lock":
+			case "switch before lock", "checkout before reservation", "checkout already in flight":
 				var changed changedProjectResult
 				if !errors.As(approveErr, &changed) {
-					t.Fatalf("approval failed to detect the checkout switch: %v", approveErr)
+					t.Fatalf("approval failed to detect the changed target checkout: %v", approveErr)
 				}
 			case "changes while locked":
 				must(t, approveErr)
 				if head, status := gitMust(t, checkout, "rev-parse", "HEAD"), gitMust(t, checkout, "status", "--porcelain=v1"); head != candidate || status != before["status"] {
 					t.Fatalf("approval installed HEAD %s with status %q, want %s with status %q", head, status, candidate, before["status"])
+				}
+				return
+			case "checkout while reserved":
+				must(t, approveErr)
+				if gitMust(t, checkout, "rev-parse", branch) != candidate {
+					t.Fatal("approval did not apply the verified commit to the reserved branch")
+				}
+				after := checkoutSnapshot(t, checkout)
+				delete(before, "refs")
+				delete(after, "refs")
+				if !reflect.DeepEqual(after, before) || gitMust(t, worker, "rev-parse", "HEAD") != candidate {
+					t.Fatal("approval changed the shared checkout or worker commit")
 				}
 				return
 			}
@@ -121,11 +171,16 @@ func pauseIntegrationGit(t *testing.T, checkout, step string) (release, entered 
 	release, entered = filepath.Join(directory, "release"), filepath.Join(directory, "entered")
 	must(t, os.WriteFile(filepath.Join(directory, "git"), []byte(`#!/bin/sh
 if [ "$(pwd -P)" = "$APPROVAL_TEST_CHECKOUT" ]; then
-    if { [ "$APPROVAL_TEST_STEP" = index ] && [ "$1" = rev-parse ] && [ "$4" = index ]; } ||
-       { [ "$APPROVAL_TEST_STEP" = read-tree ] && [ "$1" = read-tree ]; }; then
+	if { [ "$APPROVAL_TEST_STEP" = index ] && [ "$1" = rev-parse ] && [ "$4" = index ]; } ||
+	   { [ "$APPROVAL_TEST_STEP" = read-tree ] && [ "$1" = read-tree ]; } ||
+	   { [ "$APPROVAL_TEST_STEP" = reserve ] && [ "$1" = worktree ] && [ "$2" = add ] && [ "$3" = --no-checkout ]; }; then
         : > "$APPROVAL_TEST_ENTERED"
         while [ ! -e "$APPROVAL_TEST_RELEASE" ]; do sleep 0.02; done
     fi
+fi
+if [ "$APPROVAL_TEST_STEP" = update-ref ] && [ "$1" = update-ref ] && [ "$2" = --stdin ]; then
+    : > "$APPROVAL_TEST_ENTERED"
+    while [ ! -e "$APPROVAL_TEST_RELEASE" ]; do sleep 0.02; done
 fi
 exec "$APPROVAL_TEST_GIT" "$@"
 `), 0o700))

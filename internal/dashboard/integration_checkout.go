@@ -16,6 +16,36 @@ import (
 	"time"
 )
 
+func advanceIntegrationWithoutCheckout(ctx context.Context, repo, branch, ref, head, candidate string, changed error) error {
+	// Register a temporary owner so Git refuses new checkout attempts while
+	// approval updates the ref. The worktree can stay empty.
+	checkout, remove, err := addApprovalWorktree(ctx, repo, branch, "--no-checkout", "--no-guess-remote")
+	if err != nil {
+		if active, _ := integrationCheckout(ctx, repo, ref); active != "" {
+			return changed
+		}
+		return err
+	}
+	defer remove()
+	return withPreparedIntegrationRef(ctx, checkout, ref, head, candidate, func(commit func() error) error {
+		if current, err := gitText(ctx, checkout, "symbolic-ref", "HEAD"); err != nil || current != ref {
+			return changed
+		}
+		worktrees, err := gitOutput(ctx, checkout, "worktree", "list", "--porcelain", "-z")
+		if err != nil {
+			return err
+		}
+		// A checkout already in progress can appear after the reservation.
+		if bytes.Count(worktrees, []byte("\x00branch "+ref+"\x00")) != 1 {
+			return changed
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return commit()
+	})
+}
+
 func fastForwardIntegrationCheckout(ctx context.Context, checkout, ref, head, candidate string, changed error) error {
 	index, err := gitText(ctx, checkout, "rev-parse", "--path-format=absolute", "--git-path", "index")
 	if err != nil {

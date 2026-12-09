@@ -187,7 +187,7 @@ func advanceIntegration(ctx context.Context, project Project, branch, head, resu
 	if checkout != "" {
 		return fastForwardIntegrationCheckout(ctx, checkout, ref, head, result, changed)
 	}
-	_, err = gitText(ctx, project.Path, "update-ref", "-m", "Agent Dashboard approval", ref, result, head)
+	err = advanceIntegrationWithoutCheckout(ctx, project.Path, branch, ref, head, result, changed)
 	if latest, headErr := integrationHead(ctx, project); headErr == nil && latest == result {
 		return nil
 	} else if headErr != nil || latest != head || err == nil {
@@ -202,21 +202,31 @@ func integrationCheckout(ctx context.Context, repo, ref string) (string, error) 
 }
 
 func mergeInReviewWorktree(ctx context.Context, repo, head, commit string) (string, error) {
-	directory, err := os.MkdirTemp("", "agent-dashboard-approval-")
+	checkout, remove, err := addApprovalWorktree(ctx, repo, head, "--detach")
 	if err != nil {
 		return "", err
 	}
-	defer os.Remove(directory)
-	checkout := filepath.Join(directory, "checkout")
-	if _, err := gitText(ctx, repo, "worktree", "add", "--detach", "--", checkout, head); err != nil {
-		return "", err
+	defer remove()
+	return mergeReviewCheckout(ctx, checkout, head, commit)
+}
+
+func addApprovalWorktree(ctx context.Context, repo, start string, options ...string) (string, func(), error) {
+	directory, err := os.MkdirTemp("", "agent-dashboard-approval-")
+	if err != nil {
+		return "", nil, err
 	}
-	defer func() {
+	checkout := filepath.Join(directory, "checkout")
+	args := append([]string{"worktree", "add"}, options...)
+	if _, err := gitText(ctx, repo, append(args, "--", checkout, start)...); err != nil {
+		_ = os.Remove(directory)
+		return "", nil, err
+	}
+	return checkout, func() {
 		if _, err := gitText(context.WithoutCancel(ctx), repo, "worktree", "remove", "--force", "--", checkout); err != nil {
 			slog.Warn("remove temporary approval worktree", "error", err)
 		}
-	}()
-	return mergeReviewCheckout(ctx, checkout, head, commit)
+		_ = os.Remove(directory)
+	}, nil
 }
 
 func mergeReviewCheckout(ctx context.Context, checkout, head, commit string) (string, error) {
