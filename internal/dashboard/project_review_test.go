@@ -151,6 +151,112 @@ func TestProjectAgentAcceptsCurrentWorkerVerificationWithoutPlanningReport(t *te
 	gitMust(t, project.Path, "merge-base", "--is-ancestor", commit, project.IntegrationBranch)
 }
 
+func TestProjectAgentUsesInheritedReviewerForDirectGitApproval(t *testing.T) {
+	ctx := context.Background()
+	for _, scenario := range []struct {
+		name, reviewer, configReviewer, hold string
+		missingRollout                       bool
+	}{
+		{name: "human reviewer", reviewer: "user", hold: "requires manual approval in Review"},
+		{name: "automatic reviewer", reviewer: "auto_review"},
+		{name: "native default", configReviewer: "auto_review"},
+		{name: "unverifiable reviewer", hold: "approval settings could not be verified"},
+		{name: "missing rollout", reviewer: "user", configReviewer: "auto_review", missingRollout: true, hold: "approval settings could not be verified"},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			engine, fixture, project, planning, run, commit := projectReviewFixture(t, "")
+			evidence, err := json.Marshal(passingEvidence(run, commit))
+			must(t, err)
+			fixture.finish(t, run.SessionID, "## Handoff\nVerified the exact worker commit.\n\n"+verificationPrefix+string(evidence), 0)
+			fixture.finish(t, planning.ID, "No separate project review was submitted.", 0)
+			rollout := fixture.setSavedReviewer(t, planning.ID, scenario.reviewer)
+			runCycle(t, engine)
+			if scenario.missingRollout {
+				must(t, os.Remove(rollout))
+			}
+			fixture.mu.Lock()
+			fixture.configReviewer = scenario.configReviewer
+			fixture.mu.Unlock()
+			optional := false
+			must(t, engine.syncReviewPolicy(ctx, reviewPolicyUpdate{ReviewDefault: &optional}))
+			engine = fixture.restart(t, engine)
+			runCycle(t, engine)
+
+			board, err := engine.Board(ctx, project.ID)
+			must(t, err)
+			if board.Projects[project.ID].CodexApprovalReviewer != "" {
+				t.Fatal("the review must use the inherited policy")
+			}
+			if scenario.hold != "" {
+				if board.Tasks[run.TaskKey].Status != Review || board.AutomaticReview[run.TaskKey] ||
+					!strings.Contains(board.Blocked[run.TaskKey], scenario.hold) || gitMust(t, project.Path, "rev-parse", "HEAD") != run.Base {
+					t.Fatalf("expected an actionable review hold with the target untouched; task=%s reason=%q", board.Tasks[run.TaskKey].Status, board.Blocked[run.TaskKey])
+				}
+				must(t, engine.accept(ctx, run.TaskKey, acceptance{Approve: true, RunID: run.ID,
+					RunUpdated: &board.Runs[run.ID].Updated, Handoff: "Approved the verified commit."}))
+			} else if board.Runs[run.ID].Completion == nil || board.Runs[run.ID].Handoff != "Verified the exact worker commit." {
+				t.Fatal("the inherited automatic reviewer did not accept the worker evidence and handoff")
+			}
+			current := readState(t, engine.store)
+			if current.Tasks[run.TaskKey].Status != Done || gitMust(t, project.Path, "rev-parse", "HEAD") != commit {
+				t.Fatal("the reviewed commit did not reach Done and the exact integration target")
+			}
+		})
+	}
+}
+
+func TestProjectAgentRechecksInheritedReviewerBeforeIntegration(t *testing.T) {
+	ctx := context.Background()
+	for _, route := range []string{"worker evidence", "Planning Chat report"} {
+		t.Run(route, func(t *testing.T) {
+			engine, fixture, project, planning, run, commit := projectReviewFixture(t, "")
+			evidence, err := json.Marshal(passingEvidence(run, commit))
+			must(t, err)
+			fixture.finish(t, run.SessionID, "## Handoff\nVerified the exact worker commit.\n\n"+verificationPrefix+string(evidence), 0)
+			if route == "Planning Chat report" {
+				turn := readState(t, engine.store).Projects[project.ID].coordinationTurn()
+				_, err := engine.submitProjectReview(ctx, project.Path, planning.ID, turn.ID, run.Spec.ID, &projectReviewReport{
+					Decision: "integrate", Commit: commit, Summary: "Verified the offered commit.", Tests: []string{"git diff --check passed"}})
+				must(t, err)
+			}
+			fixture.finish(t, planning.ID, "Finished reviewing.", 0)
+			engine.confirmCoordination(ctx)
+			path := fixture.setSavedReviewer(t, planning.ID, "auto_review")
+			rollout, err := os.ReadFile(path)
+			must(t, err)
+			optional := false
+			must(t, engine.syncReviewPolicy(ctx, reviewPolicyUpdate{ReviewDefault: &optional}))
+
+			var reads int
+			var changed error
+			fixture.mu.Lock()
+			fixture.onThreadRead = func(id string, includeTurns bool) {
+				if id == planning.ID && !includeTurns {
+					reads++
+					if reads == 2 {
+						updated := bytes.Replace(rollout, []byte(`"approvals_reviewer":"auto_review"`), []byte(`"approvals_reviewer":"user"`), 1)
+						changed = os.WriteFile(path, updated, 0o600)
+					}
+				}
+			}
+			fixture.mu.Unlock()
+			engine.reviewFinishedWork(ctx)
+			fixture.mu.Lock()
+			fixture.onThreadRead = nil
+			checks, changeErr := reads, changed
+			fixture.mu.Unlock()
+			must(t, changeErr)
+
+			board, err := engine.Board(ctx, project.ID)
+			must(t, err)
+			if checks < 2 || board.Tasks[run.TaskKey].Status != Review || board.AutomaticReview[run.TaskKey] ||
+				!strings.Contains(board.Blocked[run.TaskKey], "requires manual approval in Review") || gitMust(t, project.Path, "rev-parse", "HEAD") != run.Base {
+				t.Fatalf("changed inherited reviewer must stop integration; reviewer checks=%d task=%s reason=%q", checks, board.Tasks[run.TaskKey].Status, board.Blocked[run.TaskKey])
+			}
+		})
+	}
+}
+
 func TestProjectAgentRetriesLegacyIntegrationHoldOnConfiguredBranch(t *testing.T) {
 	ctx := context.Background()
 	engine, fixture, project, planning, run, commit := projectReviewFixtureOnBranch(t, "auto_review", "pilot")

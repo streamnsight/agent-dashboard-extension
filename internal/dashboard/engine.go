@@ -827,6 +827,11 @@ func (e *Engine) accept(ctx context.Context, key string, review acceptance) erro
 			if err == nil {
 				switch {
 				case accepted != "":
+					if review.automatic && project.coordinates() {
+						if err := e.checkProjectReviewer(ctx, project); err != nil {
+							return err
+						}
+					}
 					var requiredParent string
 					if automatic {
 						requiredParent = run.Base
@@ -878,6 +883,13 @@ func (e *Engine) accept(ctx context.Context, key string, review acceptance) erro
 			if err := e.checkProjectReviewPlanning(ctx, state, proof); err != nil {
 				return err
 			}
+		}
+	}
+	if applyIntegration != nil && automatic && project.coordinates() {
+		// Native RPC can deliver events that write to the store. Read the live
+		// reviewer before the transaction, which checks the stored pin and policy.
+		if err := e.checkProjectReviewer(ctx, project); err != nil {
+			return err
 		}
 	}
 	err = e.store.Change(ctx, func(state *State) error {

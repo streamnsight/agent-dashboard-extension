@@ -304,12 +304,13 @@ func (e *Engine) resolveProjectReviews(ctx context.Context) {
 			var changed changedProjectResult
 			var git *integrationFailure
 			var signOff humanSignOff
+			var reviewerHold projectReviewerHold
 			switch {
 			case errors.As(err, &changed):
 				status = projectReviewStale
 			case errors.As(err, &git):
 				status = projectReviewGit
-			case errors.As(err, &signOff):
+			case errors.As(err, &signOff) || errors.As(err, &reviewerHold):
 				status = projectReviewManual
 			}
 			_ = e.updateProjectReview(ctx, run.ID, review.ID, status, bounded(err.Error(), 1000))
@@ -379,14 +380,11 @@ func (e *Engine) applyProjectReview(ctx context.Context, state State, task *Task
 			SourceCommit: review.Commit, ProjectReviewID: review.ID, snapshot: review.SourceSnapshot,
 		}, true)
 	}
-	codex := e.providers[CodexAgent].(*Codex)
-	client, err := codex.connected(ctx)
-	if err != nil {
-		return err
-	}
-	approval := codex.projectApprovals(ctx, client, &project)
-	if reason := firstNonempty(review.Report.ApprovalReason, projectApprovalHold(approval.Reviewer)); reason != "" {
+	if reason := review.Report.ApprovalReason; reason != "" {
 		return e.updateProjectReview(ctx, run.ID, review.ID, projectReviewManual, reason)
+	}
+	if err := e.checkProjectReviewer(ctx, &project); err != nil {
+		return err
 	}
 	if requiresFinishedWorkReview(state, &project) {
 		return e.updateProjectReview(ctx, run.ID, review.ID, projectReviewManual, finishedWorkReviewHold)

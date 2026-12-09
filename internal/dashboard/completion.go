@@ -172,10 +172,15 @@ func (e *Engine) acceptFinishedWork(ctx context.Context) {
 		if err == nil || errors.Is(err, errCompletionChanged) || errors.Is(err, errProjectPaused) || errors.As(err, &repair) {
 			continue
 		}
+		reason := err.Error()
+		var reviewerHold projectReviewerHold
+		if errors.As(err, &reviewerHold) {
+			reason = humanSignOff(reviewerHold).Error()
+		}
 		_ = e.store.Change(ctx, func(current *State) error {
 			latest, stored := current.Tasks[task.Key], current.Runs[run.ID]
 			if automaticReviewCandidate(*current, latest, stored) && latest.RunID == run.ID && stored.Updated == run.Updated {
-				stored.CompletionIssue = bounded(err.Error(), 850)
+				stored.CompletionIssue = bounded(reason, 850)
 			}
 			return nil
 		})
