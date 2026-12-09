@@ -409,18 +409,18 @@ class Dashboard {
     if (document.uri.scheme === 'file' && path.basename(document.uri.fsPath) === 'PLAN.md') this.refreshAll();
   }
 
-  async planning(project, choose) {
+  async planning(project) {
     try {
       if (!await this.runner.health()) throw new Error('Start the runner and retry.');
       project = await this.resolveRegisteredProject(project.path, project.id);
-      const selection = await this.choosePlanning(project, { confirm: choose });
+      const selection = await this.choosePlanning(project);
       if (selection) return this.openPlanning(project, selection);
     } catch (error) {
-      return this.planningLaunchError(error.message, () => this.planning(project, choose));
+      return this.planningLaunchError(error.message, () => this.planning(project));
     }
   }
 
-  async choosePlanning(project, { confirm, title = `Pin a planning chat for ${project.name}`, agent, preferredSession, unavailableSession } = {}) {
+  async choosePlanning(project, { confirm, title = `Choose a planning chat for ${project.name}`, agent, preferredSession, unavailableSession } = {}) {
     if (!confirm && project.planningSession) return {};
     const sessions = await this.runner.call('planningChoices', { projectId: project.id, path: project.path }) || [];
     if (!confirm && !sessions.length) return { agent };
@@ -503,8 +503,11 @@ class Dashboard {
     if (!vscode.workspace.workspaceFile) {
       for (const kind of windowOpenKinds) {
         const request = this.runner.windowRequestPath(kind, root);
+        const directory = path.dirname(request);
+        // The project window can open before the first request creates this directory.
+        await fs.mkdir(directory, { recursive: true, mode: 0o700 });
         const watcher = vscode.workspace.createFileSystemWatcher(
-          new vscode.RelativePattern(path.dirname(request), path.basename(request)), false, false, true);
+          new vscode.RelativePattern(directory, path.basename(request)), false, false, true);
         const resume = () => void this.guard(() => this.resumeWindowOpens());
         this.context.subscriptions.push(watcher, watcher.onDidCreate(resume), watcher.onDidChange(resume));
       }
@@ -715,7 +718,7 @@ class Dashboard {
     this.requireSavedPlan(project);
     project = await this.resolveRegisteredProject(project.path, project.id);
     const selection = project.planningSession ? {} : await this.choosePlanning(project, {
-      confirm: true, title: 'Pin a planning chat for the draft'
+      confirm: true, title: 'Choose a planning chat for the draft'
     });
     if (!selection) return;
     const issues = plan.issues.map(issue => `- Line ${issue.line}${issue.task ? ` (${issue.task})` : ''}. ${issue.reason}`).join('\n');
@@ -986,7 +989,7 @@ class Dashboard {
       case 'close': connection.preview = null; connection.detail = null; break;
       case 'plan': if (project) await this.openFile(path.join(project.path, 'PLAN.md')); break;
       case 'projectBoard': if (project) await this.openProjectBoard(project); break;
-      case 'planning': if (project) await this.planning(project, msg.choose === true); break;
+      case 'planning': if (project) await this.planning(project); break;
       case 'planningInstructions': if (project) await this.showPlanningInstructions(project); break;
       case 'projectSettings': if (project) await this.projectSettings(project); break;
       case 'projectRunState':

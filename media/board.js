@@ -114,7 +114,7 @@ function renderBoard() {
   heading.append(node('h1', '', focused?.name || 'Global Board'));
   heading.append(node('p', 'subtle', focused ? focused.path : `${projects.length} ${projects.length === 1 ? 'project' : 'projects'} · ${tasks.length} ${tasks.length === 1 ? 'task' : 'tasks'}`));
   const actions = node('div', 'actions');
-  actions.append(focused ? button('Open Global Board', () => send('global')) : button('New Project Plan', () => send('newProject'), 'primary'));
+  actions.append(focused ? button('View All Projects', () => send('global')) : button('New Project Plan', () => send('newProject'), 'primary'));
   if (!focused) actions.append(button('Adopt Existing Project', () => send('adoptProject')),
     button('Global Plan', () => send('globalPlan')));
   actions.append(button('Settings', renderSettings));
@@ -230,9 +230,8 @@ function lane(project, tasks, collapsible) {
   if (project.id) {
     const actions = node('div', 'actions lane-actions');
     if (hasRunState) {
-      const action = button('', () => send('projectRunState', { projectId: project.id, paused: !project.paused }),
+      const action = button(project.paused ? 'Run' : 'Pause', () => send('projectRunState', { projectId: project.id, paused: !project.paused }),
         project.paused ? 'project-run-control held' : 'project-run-control');
-      action.setAttribute('aria-label', project.paused ? 'Run' : 'Pause');
       action.title = project.paused ? 'Start running the plan for this project' : 'Pause this project';
       action.dataset.projectRun = project.id;
       actions.append(action);
@@ -247,7 +246,6 @@ function lane(project, tasks, collapsible) {
     more.append(node('summary', '', 'More'));
     const options = node('div', 'more-options');
     options.append(button('Open Plan', () => { more.removeAttribute('open'); send('plan', { projectId: project.id }); }),
-      button('Pin Planning Chat', () => { more.removeAttribute('open'); send('planning', { projectId: project.id, choose: true }); }),
       button('Planning Instructions', () => { more.removeAttribute('open'); send('planningInstructions', { projectId: project.id }); }));
     more.append(options);
     actions.append(more);
