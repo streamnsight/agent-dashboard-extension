@@ -1069,6 +1069,13 @@ class Dashboard {
         break;
       }
       case 'session': if (task) await this.openSession(connection, task, msg.terminal === true); break;
+      case 'reviewSession': {
+        const id = task && connection.state.reviewerSessions?.[task.key];
+        const session = id && connection.state.sessions?.[`codex:${id}`];
+        const runtime = session && await this.runner.health();
+        if (runtime) await this.sessions.open(session, runtime, { terminal: true });
+        break;
+      }
       case 'originatingChat': if (task) await this.openOriginatingChat(connection, task); break;
       case 'worktree': if (task && connection.state.runs[task.runId]?.worktree) await this.openFolder(connection.state.runs[task.runId].worktree); break;
       case 'changes': if (task) await this.showChanges(connection, task); break;

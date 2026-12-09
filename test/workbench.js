@@ -55,7 +55,10 @@ async function verifyProjectCompletion(runner, first, second) {
     await runner.call('publish', { projectId, revision, start: true });
     const key = `${projectId}:TEST-01`;
     const getBoard = () => runner.call('board');
-    await until(async () => (await getBoard()).tasks[key]?.reviewKind === 'final', 'the completed fixture run was not ready for review');
+    await until(async () => {
+      const board = await getBoard();
+      return board.runs[board.tasks[key]?.runId]?.projectReviews?.at(-1)?.status === 'manual';
+    }, 'the completed fixture run did not have a checked result ready for approval');
     const runId = (await getBoard()).tasks[key].runId;
     const handoff = 'Accepted the fixture result and saved its history.';
     await runner.call('accept', { taskKey: key, runId, handoff, approve: true });
@@ -372,11 +375,14 @@ async function verifyReviewCompletion(browser, frame, runner, site, tool, setPro
     await fs.rename(temporary, inventoryFile);
   };
   const final = evidence => `## Handoff\nVerified the fixture file.\n\nDashboard verification: ${JSON.stringify(evidence)}`;
+  const workerFile = path.join(run.worktree, 'verified.txt');
+  await fs.writeFile(workerFile, 'Incorrect fixture content.\n');
+  git(run.worktree, 'commit', '-am', 'Submit incorrect fixture content');
   await updateWorker('done', evidence => [['user', 'Integrate the fixture file.'], ['assistant', final({ ...evidence, commit: autoBase })]]);
   review = await openDrawer(site, 'review', 'Automatic fixture');
   const repair = review.locator('.approval-repair');
-  await repair.getByText('Verification repair', { exact: true }).waitFor();
-  await repair.getByText(/but the task worktree is at/).waitFor();
+  await repair.getByText('Requested changes', { exact: true }).waitFor();
+  await repair.getByText(/does not contain the expected fixture result/).waitFor();
   assert.equal(gitHead(site.path), autoBase);
 
   const clipboard = await vscode.env.clipboard.readText();
@@ -386,7 +392,7 @@ async function verifyReviewCompletion(browser, frame, runner, site, tool, setPro
     await until(async () => JSON.parse(await fs.readFile(`${inventoryFile}.attached`, 'utf8').catch(() => '{}')).id === run.sessionId.slice(0, 8),
       'the verification repair did not open the original worker');
     prompt = await vscode.env.clipboard.readText();
-    assert.match(prompt, /but the task worktree is at/);
+    assert.match(prompt, /does not contain the expected fixture result/);
   } finally {
     await vscode.env.clipboard.writeText(clipboard);
   }
@@ -396,7 +402,9 @@ async function verifyReviewCompletion(browser, frame, runner, site, tool, setPro
   await runControl(site, 'Pause').click();
   await until(async () => (await runner.call('board')).projects[site.id].paused, 'the project did not pause');
   assert.equal((await runner.call('board')).projects[tool.id].paused, false);
-  await updateWorker('done', evidence => [['assistant', final(evidence)]]);
+  await fs.writeFile(workerFile, 'completed by the Claude fixture\n');
+  git(run.worktree, 'commit', '-am', 'Correct fixture content');
+  await updateWorker('done', evidence => [['assistant', final({ ...evidence, commit: gitHead(run.worktree) })]]);
   await autoCard.waitFor();
   assert.equal(gitHead(site.path), autoBase);
   assert.equal((await runner.call('board')).tasks[successor].runId, undefined);
@@ -436,14 +444,13 @@ async function verifyReviewCompletion(browser, frame, runner, site, tool, setPro
   const next = board.runs[board.tasks[successor].runId];
   assert.equal(board.tasks[manual].status, 'done');
   assert.equal(accepted.integration, git(site.path, 'rev-parse', 'pilot'));
-  assert.equal(accepted.completion.commit, accepted.integration);
-  assert.equal(accepted.handoff, 'Verified the fixture file.');
+  assert.equal(accepted.projectReviews.at(-1).report.commit, accepted.integration);
+  assert.equal(accepted.handoff, 'Added verified.txt. The repository check passed.');
   assert.equal(next.prerequisites[0].handoff, accepted.handoff);
-  assert.equal(next.completion.deliverable, 'Verified the prerequisite file in the successor checkout.');
+  assert.equal(next.deliverable, 'Verified the prerequisite file in the successor checkout.');
   assert.equal(next.integration, undefined);
   review = await openDrawer(site, 'done', 'Automatic fixture');
-  await review.getByText('Accepted verification', { exact: true }).click();
-  await review.getByText(`Verified commit ${accepted.integration}`, { exact: true }).waitFor();
+  await review.getByText(`Reviewed commit ${accepted.integration}`, { exact: false }).waitFor();
   await review.getByRole('button', { name: 'Close details' }).click();
   const humanReview = await openDrawer(site, 'review', 'Needs a decision');
   await humanReview.getByText('Which fixture result should be integrated?', { exact: true }).waitFor();
@@ -894,7 +901,7 @@ async function verifyWorkerInputWorkbench(runner, directory, socket) {
     await close(dialog);
     const projectView = await show('project');
     await lane(projectView.frame, project.name).locator('.column.review article.card')
-      .getByText('Ready for validation', { exact: true }).waitFor();
+      .getByText('Final review is required by the VS Code setting', { exact: true }).waitFor();
     console.log('Global and Project Boards passed native, fallback, active and canceled worker input');
   } finally {
     await browser.close();

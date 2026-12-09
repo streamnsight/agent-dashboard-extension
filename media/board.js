@@ -628,20 +628,32 @@ function appendAcceptedResult(body, result, run) {
   }
 }
 
-function appendProjectReviews(body, reviews = []) {
+function appendProjectReviews(body, reviews = [], currentReason) {
   for (const review of reviews.slice().reverse()) {
     if (!review.report) continue;
     const section = node('details', 'result-history project-review');
-    section.open = review === reviews.at(-1);
-    section.append(node('summary', '', 'Project-agent review'));
-    if (review.commit) section.append(node('p', 'preserve', `Reviewed commit ${review.commit}\nIntegration branch ${review.targetBranch}`));
+    const latest = review === reviews.at(-1);
+    section.open = latest;
+    section.append(node('summary', '', review.dedicated ? 'Dedicated review' : 'Project-agent review'));
+    const commit = review.report.commit || review.commit;
+    if (commit) section.append(node('p', 'preserve', `Reviewed commit ${commit}\nIntegration branch ${review.targetBranch}`));
     section.append(node('p', 'preserve', review.report.summary));
     if (review.report.tests?.length) {
       const evidence = node('ul', 'criteria');
       for (const test of review.report.tests) evidence.append(node('li', 'preserve', test));
       section.append(node('strong', '', 'Project-agent test evidence'), evidence);
     }
-    if (review.reason) section.append(node('p', 'preserve', review.reason));
+    for (const [label, checks] of [['Test results', review.report.checks], ['Criteria outcomes', review.report.criteria]]) {
+      if (!checks?.length) continue;
+      const evidence = node(label === 'Criteria outcomes' ? 'ol' : 'ul', 'criteria');
+      for (const check of checks) evidence.append(node('li', 'preserve', [check.command, check.status, check.detail].filter(Boolean).join(' · ')));
+      section.append(node('strong', '', label), evidence);
+    }
+    if (review.report.noTests) section.append(node('p', 'preserve', review.report.noTests));
+    if (review.report.deliverable) section.append(node('p', 'preserve', review.report.deliverable));
+    if (review.reason && review.reason !== review.report.summary && (!latest || review.reason !== currentReason)) {
+      section.append(node('p', 'preserve', review.reason));
+    }
     body.append(section);
   }
 }
@@ -675,7 +687,8 @@ function renderDetails(task, run, details) {
   const boardReason = state?.blocked?.[task.key];
   const automaticReview = state?.automaticReview?.[task.key];
   const openPlanning = state?.reviewInPlanning?.[task.key];
-  const raw = JSON.stringify([task, run, details, attempts, previous, boardReason, automaticReview, openPlanning]);
+  const reviewer = state?.reviewerSessions?.[task.key];
+  const raw = JSON.stringify([task, run, details, attempts, previous, boardReason, automaticReview, openPlanning, reviewer]);
   if (overlay === 'details' && raw === lastDetails) return;
   const draft = new Map(Array.from(drawer.querySelectorAll('[data-draft]'))
     .filter(input => !input.hasAttribute('data-handoff') || input.value !== input.defaultValue)
@@ -690,7 +703,7 @@ function renderDetails(task, run, details) {
     boardReason || (task.reviewKind === 'final' && run?.completionIssue) || (task.status === 'todo' && task.spec.hold) || task.reason;
   if (reason) body.append(node('p', 'review-reason', reason));
   if (repair) appendRepair(body, task, run, repair);
-  appendProjectReviews(body, run?.projectReviews);
+  appendProjectReviews(body, run?.projectReviews, reason);
   if (run?.revision && task.revision !== run.revision) body.append(node('p', 'subtle', 'This run uses the task definition from the earlier published revision.'));
   if (task.status === 'done') appendAcceptedResult(body, task, run);
   if (previous.length) {
@@ -719,6 +732,7 @@ function renderDetails(task, run, details) {
   const live = ['active', 'waiting'].includes(session?.status) || !!session?.input?.question;
   const managedCodex = run?.agent === 'codex' && !run.imported;
   if (openPlanning) actions.append(button('Open Planning Chat', () => send('planning', { projectId: task.projectId })));
+  if (reviewer) actions.append(button('Open Review Session', () => send('reviewSession', { taskKey: task.key })));
   if ((run?.sessionId && (!managedCodex || details?.codexSidebar)) || task.reviewKind === 'trust') actions.append(button(task.reviewKind === 'trust' ? 'Open Claude Code to Trust Worktree' : 'Open Session', () => send('session', { taskKey: task.key }), 'primary'));
   if ((managedCodex && run.sessionId) || (session?.launcher === 'codex-vscode' && !live)) {
     actions.append(button('Open in Terminal', () => send('session', { taskKey: task.key, terminal: true })));
@@ -749,8 +763,8 @@ function renderDetails(task, run, details) {
   const planning = state?.sessions?.[`codex:${project?.planningSession}`];
   const reviewPending = (openPlanning && (planning?.status === 'waiting' || planning?.input?.question)) ||
     !!project?.coordination?.turn?.reviews?.[task.spec.id]?.report ||
-    (projectReview?.runUpdated === run?.updated && ['pending', 'blocked', 'worker', 'recheck'].includes(projectReview?.status)) ||
-    projectReview?.status === 'stale';
+    (automaticReview === undefined && (projectReview?.status === 'stale' ||
+      (projectReview?.runUpdated === run?.updated && ['pending', 'blocked', 'worker', 'recheck'].includes(projectReview?.status))));
   if (task.status === 'review' && ['final', 'interrupted'].includes(task.reviewKind) && !live && !details?.requests?.length &&
       !reviewPending && !automaticReview) {
     appendApproval(body, task, run, details);
@@ -828,7 +842,8 @@ function appendApproval(body, task, run, details) {
   form.append(label);
   const verificationOnly = result?.canVerify === true;
   input.required = verificationOnly;
-  if (run?.branch && !run.imported) {
+  const checked = run?.projectReviews?.at(-1);
+  if (run?.branch && !run.imported && !(checked?.dedicated && checked.report?.deliverable && !checked.commit)) {
     form.append(node('p', 'subtle', 'Approve merges the committed work into the project’s integration branch.'));
   }
   form.append(node('button', 'primary', verificationOnly ? 'Approve Verification' : 'Approve'));

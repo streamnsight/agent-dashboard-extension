@@ -72,6 +72,9 @@ func TestQueueTaskDispatchAndRetry(t *testing.T) {
 	assertRetry(InProgress)
 	codex.status(run.SessionID, SessionDone)
 	runCycle(t, engine)
+	report := verifiedReview(run.Base, "Verified the fixture.")
+	report.Deliverable = "Verified the existing fixture."
+	recordCheckedFixtureResult(t, engine, run, projectReviewManual, report)
 	must(t, engine.accept(ctx, queued.Key, acceptance{Approve: true, RunID: run.ID, Handoff: "Verified the fixture."}))
 	assertRetry(Done)
 	runCycle(t, engine)

@@ -39,6 +39,8 @@ func TestProjectCompletionPreservesHistoryAcrossDiscoveryAndRestart(t *testing.T
 	claude.status(run.SessionID, SessionDone)
 	runCycle(t, engine)
 	const handoff = "Updated the project file and checked the result."
+	commit := gitMust(t, run.Worktree, "rev-parse", "HEAD")
+	recordCheckedFixtureResult(t, engine, run, projectReviewManual, verifiedReview(commit, handoff))
 	must(t, engine.accept(ctx, doneKey, acceptance{Approve: true, RunID: run.ID, Handoff: handoff}))
 	plan += taskMarkdown(queuedID, doneID, ClaudeAgent)
 	write(t, planFile, plan)

@@ -178,5 +178,7 @@ func TestManagedCodexQuestionsStayWithOriginalRun(t *testing.T) {
 	must(t, engine.Reply(ctx, key, Reply{RequestID: cancelQuestion.ID, Decision: "cancel"}))
 	reconnect()
 	details(func(result SessionDetails) bool { return len(result.Requests) == 0 })
+	checkBoard(Review, "final", "", 1)
+	runCycle(t, engine)
 	checkBoard(Review, "final", "", 0)
 }

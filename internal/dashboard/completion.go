@@ -129,62 +129,8 @@ func managedFinishedReview(task *Task, run *Run) bool {
 		hasTaskWorktree(run) && run.Phase == phaseReview
 }
 
-func automaticReviewCandidate(state State, task *Task, run *Run) bool {
-	if !managedFinishedReview(task, run) {
-		return false
-	}
-	project := state.Projects[task.ProjectID]
-	session := state.Sessions[sessionKey(run.Agent, run.SessionID)]
-	if project == nil || project.Paused || requiresFinishedWorkReview(state, project) || session == nil || !finishedSession(*session) ||
-		(run.currentRepair() != nil && run.currentRepair().State != repairFinished) {
-		return false
-	}
-	if !project.coordinates() {
-		return true
-	}
-	if turn := project.coordinationTurn(); turn != nil && turn.Events[handoffEvent(task.Spec.ID)] != "" {
-		return false
-	}
-	if review := run.currentProjectReview(); review != nil && review.RunUpdated == run.Updated {
-		planning := state.Sessions[sessionKey(CodexAgent, project.PlanningSession)]
-		return review.Status == "" && review.Report == nil &&
-			(planning == nil || (planning.Status != SessionWaiting && !planning.Input.pending()))
-	}
-	return true
-}
-
 func finishedSession(session Session) bool {
 	return !session.Input.pending() && (session.Status == SessionDone || session.Status == SessionIdle)
-}
-
-func (e *Engine) acceptFinishedWork(ctx context.Context) {
-	state, err := e.store.Read(ctx)
-	if err != nil {
-		return
-	}
-	for _, task := range state.Tasks {
-		run := state.Runs[task.RunID]
-		if !automaticReviewCandidate(state, task, run) {
-			continue
-		}
-		err := e.accept(ctx, task.Key, acceptance{Approve: true, RunID: run.ID, RunUpdated: &run.Updated, automatic: true})
-		var repair *approvalRepairRequested
-		if err == nil || errors.Is(err, errCompletionChanged) || errors.Is(err, errProjectPaused) || errors.As(err, &repair) {
-			continue
-		}
-		reason := err.Error()
-		var reviewerHold projectReviewerHold
-		if errors.As(err, &reviewerHold) {
-			reason = humanSignOff(reviewerHold).Error()
-		}
-		_ = e.store.Change(ctx, func(current *State) error {
-			latest, stored := current.Tasks[task.Key], current.Runs[run.ID]
-			if automaticReviewCandidate(*current, latest, stored) && latest.RunID == run.ID && stored.Updated == run.Updated {
-				stored.CompletionIssue = bounded(reason, 850)
-			}
-			return nil
-		})
-	}
 }
 
 func currentTaskDefinition(state State, task *Task, run *Run) bool {
@@ -225,13 +171,11 @@ func (e *Engine) workerCompletion(ctx context.Context, run *Run, session Session
 		!sameDirectory(run.Worktree, details.Session.CWD) {
 		return "", errCompletionChanged
 	}
-	if reason := needsInputReason(details.completionResponse); reason != "" {
+	response := firstNonempty(details.completionResponse, latestWorkerResponse(details.Activity))
+	if reason := needsInputReason(response); reason != "" {
 		return "", errors.New(reason)
 	}
-	if details.logOnly {
-		return "", errors.New("The original session has no available final response to verify")
-	}
-	return details.completionResponse, nil
+	return response, nil
 }
 
 func (e *Engine) queueVerificationRepair(ctx context.Context, project Project, task *Task, run *Run, commit string, reason error) error {

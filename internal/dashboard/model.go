@@ -43,6 +43,7 @@ type Project struct {
 	PlanningSession       string                  `json:"planningSession,omitempty"`
 	CodexApprovalReviewer string                  `json:"codexApprovalReviewer"`
 	Coordination          *projectCoordination    `json:"coordination,omitempty"`
+	ReviewTurn            *finishedReviewTurn     `json:"reviewTurn,omitempty"`
 	ReviewPolicy          projectPreference[bool] `json:"reviewPolicy"`
 	AgentLimit            projectPreference[int]  `json:"agentLimit"`
 }

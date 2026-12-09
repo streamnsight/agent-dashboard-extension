@@ -44,6 +44,7 @@ func TestDependentWorkerReceivesAcceptedHandoffsAfterRestart(t *testing.T) {
 			t.Fatalf("a prerequisite in Review released the successor: %+v", waiting)
 		}
 		handoff := "Verified " + id + ".txt with the project tests."
+		recordCheckedFixtureResult(t, engine, run, projectReviewManual, verifiedReview(commit, handoff))
 		must(t, engine.accept(ctx, key, acceptance{Approve: true, RunID: run.ID, Handoff: handoff}))
 		expected = append(expected, PrerequisiteResult{TaskID: id, RunID: run.ID, Integration: commit, Handoff: handoff})
 	}

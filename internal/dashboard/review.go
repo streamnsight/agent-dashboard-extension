@@ -205,7 +205,7 @@ func (e *Engine) detailsForRun(ctx context.Context, state State, task *Task, run
 	}
 	if task.Status == Review && task.ReviewKind == "final" {
 		details.HandoffDraft = handoffDraft(details.Activity)
-		if review := run.currentProjectReview(); review.canApply() && review.RunUpdated == run.Updated &&
+		if review := run.currentProjectReview(); review.canApply() && review.matches(state, task, run) && currentTaskDefinition(state, task, run) &&
 			(review.Status == projectReviewManual || review.Status == projectReviewGit) {
 			details.HandoffDraft = firstNonempty(review.Report.Handoff, review.Report.Summary)
 		}

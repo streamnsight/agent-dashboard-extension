@@ -64,6 +64,13 @@ func countActivity(state State, includes func(key, reservedProject string) bool)
 			// resume its turn without a separate dispatch.
 			reserve(sessionKey(CodexAgent, turn.SessionID), project.ID)
 		}
+		if turn := project.reviewCodexTurn(); turn != nil {
+			key := "review:" + turn.ID
+			if turn.SessionID != "" {
+				key = sessionKey(CodexAgent, turn.SessionID)
+			}
+			reserve(key, project.ID)
+		}
 	}
 	return running, waiting, occupied
 }
@@ -73,6 +80,9 @@ func projectActivityFilter(ctx context.Context, state State, projectID string) f
 	for _, project := range state.Projects {
 		if project.PlanningSession != "" {
 			pinned[sessionKey(project.PlanningAgent, project.PlanningSession)] = project.ID
+		}
+		if turn := project.reviewCodexTurn(); turn != nil && turn.SessionID != "" {
+			pinned[sessionKey(CodexAgent, turn.SessionID)] = project.ID
 		}
 	}
 	bySession := map[string]*Task{}

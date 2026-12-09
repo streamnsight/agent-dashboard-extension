@@ -18,7 +18,7 @@ import (
 
 func TestProjectAgentReviewsRepairsAndIntegrates(t *testing.T) {
 	ctx := context.Background()
-	engine, fixture, project, planning, run, first := projectReviewFixture(t, "auto_review")
+	engine, fixture, project, planning, run, first := legacyProjectReviewFixture(t, "auto_review", "main")
 	turn := readState(t, engine.store).Projects[project.ID].coordinationTurn()
 	const check = "git grep -q '^passing$' "
 	const draft = "Reviewed handoff edited on the original card."
@@ -45,19 +45,17 @@ func TestProjectAgentReviewsRepairsAndIntegrates(t *testing.T) {
 	gitMust(t, run.Worktree, "grep", "-q", "^passing$", second, "--", "tracked.txt")
 	fixture.finish(t, run.SessionID, "## Handoff\nCorrected tracked.txt and reran the check.", 0)
 	runCycle(t, engine)
-	turn = readState(t, engine.store).Projects[project.ID].coordinationTurn()
-	passed := projectReviewReport{Decision: "integrate", Commit: second, Summary: "The committed result passes the acceptance check.",
-		Tests: []string{check + second + " -- tracked.txt — passed"}, Handoff: "Reviewed the corrected file and reproduced the passing check."}
-	_, err := engine.submitProjectReview(ctx, project.Path, planning.ID, turn.ID, run.Spec.ID, &passed)
-	must(t, err)
+	reviewer := requireReviewTurn(t, engine, project, run)
+	passed := verifiedReview(second, "Reviewed the corrected file and reproduced the passing check.")
+	passed.Checks[0].Command = check + second + " -- tracked.txt"
 	engine = fixture.restart(t, engine)
 	runCycle(t, engine)
-	assertProjectReviewHeld(t, engine, project, run, "reviewing the worker result", true)
+	assertProjectReviewHeld(t, engine, project, run, "checking the worker result", false)
 	if head := gitMust(t, project.Path, "rev-parse", "HEAD"); head != run.Base {
 		t.Fatal("a review submission integrated while its Planning Chat turn was active")
 	}
-	fixture.finish(t, planning.ID, "Verified the corrected commit.", 0)
-	engine.confirmCoordination(ctx)
+	finishReview(t, fixture, reviewer, passed, 0)
+	engine.confirmFinishedReviews(ctx)
 	must(t, engine.SetProjectPaused(ctx, project.ID, true))
 	engine = fixture.restart(t, engine)
 	runCycle(t, engine)
@@ -68,7 +66,7 @@ func TestProjectAgentReviewsRepairsAndIntegrates(t *testing.T) {
 	}
 	must(t, engine.SetProjectPaused(ctx, project.ID, false))
 	runCycle(t, engine)
-	assertProjectReviewHeld(t, engine, project, run, finishedWorkReviewHold, true)
+	assertProjectReviewHeld(t, engine, project, run, finishedWorkReviewHold, false)
 	if head := gitMust(t, project.Path, "rev-parse", "HEAD"); head != run.Base {
 		t.Fatal("the default VS Code policy let a project review integrate automatically")
 	}
@@ -79,7 +77,7 @@ func TestProjectAgentReviewsRepairsAndIntegrates(t *testing.T) {
 	task, stored := state.Tasks[run.TaskKey], state.Runs[run.ID]
 	proof := stored.currentProjectReview()
 	if task.Status != Done || stored.Integration != second || stored.Handoff != draft || len(stored.ProjectReviews) != 2 ||
-		proof.Status != projectReviewAccepted || proof.Commit != second || proof.Report.Tests[0] != passed.Tests[0] ||
+		proof.Status != projectReviewAccepted || proof.Commit != second || proof.Report.Checks[0] != passed.Checks[0] ||
 		stored.ProjectReviews[0].Commit != first || stored.ProjectReviews[0].Report.Tests[0] != failed.Tests[0] {
 		t.Fatalf("missing accepted commit or prior review evidence after restart: %+v %+v", task, stored.ProjectReviews)
 	}
@@ -98,6 +96,7 @@ func TestProjectAgentReviewsRepairsAndIntegrates(t *testing.T) {
 func TestProjectAgentRecordsVerificationOnlyWorkerResult(t *testing.T) {
 	ctx := context.Background()
 	engine, fixture, project, planning := coordinationFixture(t, 2)
+	must(t, engine.store.ConfigureCodexReviewer(ctx, project.ID, "auto_review"))
 	requireReview := false
 	must(t, engine.syncReviewPolicy(ctx, reviewPolicyUpdate{ReviewDefault: &requireReview}))
 	saveCoordinationPlan(t, engine.store, project, "APP-01", "APP-03")
@@ -114,10 +113,15 @@ func TestProjectAgentRecordsVerificationOnlyWorkerResult(t *testing.T) {
 	must(t, err)
 	fixture.finish(t, run.SessionID, "## Handoff\nThe existing checkout passed.\n\n"+verificationPrefix+string(evidence), 0)
 	runCycle(t, engine)
+	reviewer := requireReviewTurn(t, engine, project, run)
+	verified := verifiedReview(run.Base, "Independently checked the existing result.")
+	verified.Deliverable = report.Deliverable
+	finishReview(t, fixture, reviewer, verified, 0)
+	runCycle(t, engine)
 	state := readState(t, engine.store)
 	stored := state.Runs[run.ID]
 	if state.Tasks[run.TaskKey].Status != Done || stored.Deliverable != report.Deliverable ||
-		stored.Completion == nil || stored.Completion.Commit != run.Base || stored.Integration != "" {
+		stored.currentProjectReview().Report.Commit != run.Base || stored.Integration != "" {
 		t.Fatalf("the verified deliverable was not accepted: %+v", stored)
 	}
 	if gitMust(t, project.Path, "rev-parse", "HEAD") != run.Base {
@@ -125,33 +129,35 @@ func TestProjectAgentRecordsVerificationOnlyWorkerResult(t *testing.T) {
 	}
 }
 
-func TestProjectAgentAcceptsCurrentWorkerVerificationWithoutPlanningReport(t *testing.T) {
+func TestFinishedReviewQueuesUnansweredLegacyOfferWithWorkerEvidence(t *testing.T) {
 	ctx := context.Background()
-	engine, fixture, project, planning, run, commit := projectReviewFixture(t, "auto_review")
+	engine, fixture, project, planning, run, commit := legacyProjectReviewFixture(t, "auto_review", "main")
 	report, err := json.Marshal(passingEvidence(run, commit))
 	must(t, err)
 	fixture.finish(t, run.SessionID, "## Handoff\nVerified the exact worker commit.\n\n"+verificationPrefix+string(report), 0)
 	fixture.finish(t, planning.ID, "No separate project review was submitted.", 0)
 	runCycle(t, engine)
-	board := assertProjectReviewHeld(t, engine, project, run, "finished without submitting", true)
-	if board.Tasks[run.TaskKey].Status != Review {
-		t.Fatal("the required policy accepted the work early")
+	reviewer := requireReviewTurn(t, engine, project, run)
+	stored := readState(t, engine.store).Runs[run.ID]
+	if len(stored.ProjectReviews) != 1 || !strings.Contains(stored.ProjectReviews[0].Reason, "finished without submitting") {
+		t.Fatal("the runner lost the legacy attempt")
 	}
 	requireReview := false
 	must(t, engine.syncReviewPolicy(ctx, reviewPolicyUpdate{ReviewDefault: &requireReview}))
 	engine = fixture.restart(t, engine)
+	finishReview(t, fixture, reviewer, verifiedReview(commit, "Verified the exact worker commit."), 0)
 	runCycle(t, engine)
 	state := readState(t, engine.store)
-	stored := state.Runs[run.ID]
-	if state.Tasks[run.TaskKey].Status != Done || stored.Integration != commit || stored.Completion == nil ||
-		stored.Completion.Commit != commit || stored.Handoff != "Verified the exact worker commit." ||
+	stored = state.Runs[run.ID]
+	if state.Tasks[run.TaskKey].Status != Done || stored.Integration != commit || len(stored.ProjectReviews) != 2 ||
+		stored.currentProjectReview().Report.Commit != commit || stored.Handoff != "Verified the exact worker commit." ||
 		len(prerequisites(state, state.Tasks[projectTaskKey(project.ID, "APP-03")])) != 0 {
 		t.Fatalf("the current worker evidence did not complete the card and release its successor: %+v", stored)
 	}
 	gitMust(t, project.Path, "merge-base", "--is-ancestor", commit, project.IntegrationBranch)
 }
 
-func TestProjectAgentUsesInheritedReviewerForDirectGitApproval(t *testing.T) {
+func TestFinishedReviewUsesInheritedReviewerForApproval(t *testing.T) {
 	ctx := context.Background()
 	for _, scenario := range []struct {
 		name, reviewer, configReviewer, hold string
@@ -164,13 +170,8 @@ func TestProjectAgentUsesInheritedReviewerForDirectGitApproval(t *testing.T) {
 		{name: "missing rollout", reviewer: "user", configReviewer: "auto_review", missingRollout: true, hold: "approval settings could not be verified"},
 	} {
 		t.Run(scenario.name, func(t *testing.T) {
-			engine, fixture, project, planning, run, commit := projectReviewFixture(t, "")
-			evidence, err := json.Marshal(passingEvidence(run, commit))
-			must(t, err)
-			fixture.finish(t, run.SessionID, "## Handoff\nVerified the exact worker commit.\n\n"+verificationPrefix+string(evidence), 0)
-			fixture.finish(t, planning.ID, "No separate project review was submitted.", 0)
+			engine, fixture, project, planning, run, commit := reviewWorkerFixture(t, "", "main")
 			rollout := fixture.setSavedReviewer(t, planning.ID, scenario.reviewer)
-			runCycle(t, engine)
 			if scenario.missingRollout {
 				must(t, os.Remove(rollout))
 			}
@@ -180,6 +181,9 @@ func TestProjectAgentUsesInheritedReviewerForDirectGitApproval(t *testing.T) {
 			optional := false
 			must(t, engine.syncReviewPolicy(ctx, reviewPolicyUpdate{ReviewDefault: &optional}))
 			engine = fixture.restart(t, engine)
+			runCycle(t, engine)
+			reviewer := requireReviewTurn(t, engine, project, run)
+			finishReview(t, fixture, reviewer, verifiedReview(commit, "Verified the exact worker commit."), 0)
 			runCycle(t, engine)
 
 			board, err := engine.Board(ctx, project.ID)
@@ -194,8 +198,8 @@ func TestProjectAgentUsesInheritedReviewerForDirectGitApproval(t *testing.T) {
 				}
 				must(t, engine.accept(ctx, run.TaskKey, acceptance{Approve: true, RunID: run.ID,
 					RunUpdated: &board.Runs[run.ID].Updated, Handoff: "Approved the verified commit."}))
-			} else if board.Runs[run.ID].Completion == nil || board.Runs[run.ID].Handoff != "Verified the exact worker commit." {
-				t.Fatal("the inherited automatic reviewer did not accept the worker evidence and handoff")
+			} else if board.Runs[run.ID].currentProjectReview().Status != projectReviewAccepted || board.Runs[run.ID].Handoff != "Verified the exact worker commit." {
+				t.Fatal("the inherited automatic policy did not accept the reviewed evidence and handoff")
 			}
 			current := readState(t, engine.store)
 			if current.Tasks[run.TaskKey].Status != Done || gitMust(t, project.Path, "rev-parse", "HEAD") != commit {
@@ -207,20 +211,21 @@ func TestProjectAgentUsesInheritedReviewerForDirectGitApproval(t *testing.T) {
 
 func TestProjectAgentRechecksInheritedReviewerBeforeIntegration(t *testing.T) {
 	ctx := context.Background()
-	for _, route := range []string{"worker evidence", "Planning Chat report"} {
+	for _, route := range []string{"dedicated report", "Planning Chat report"} {
 		t.Run(route, func(t *testing.T) {
-			engine, fixture, project, planning, run, commit := projectReviewFixture(t, "")
-			evidence, err := json.Marshal(passingEvidence(run, commit))
-			must(t, err)
-			fixture.finish(t, run.SessionID, "## Handoff\nVerified the exact worker commit.\n\n"+verificationPrefix+string(evidence), 0)
+			engine, fixture, project, planning, run, commit := reviewWorkerFixture(t, "", "main")
 			if route == "Planning Chat report" {
-				turn := readState(t, engine.store).Projects[project.ID].coordinationTurn()
+				turn := startLegacyReview(t, engine, project, planning, run, commit)
 				_, err := engine.submitProjectReview(ctx, project.Path, planning.ID, turn.ID, run.Spec.ID, &projectReviewReport{
 					Decision: "integrate", Commit: commit, Summary: "Verified the offered commit.", Tests: []string{"git diff --check passed"}})
 				must(t, err)
+				fixture.finish(t, planning.ID, "Finished reviewing.", 0)
+				engine.confirmCoordination(ctx)
+			} else {
+				runCycle(t, engine)
+				finishReview(t, fixture, requireReviewTurn(t, engine, project, run), verifiedReview(commit, "Verified the offered commit."), 0)
+				engine.confirmFinishedReviews(ctx)
 			}
-			fixture.finish(t, planning.ID, "Finished reviewing.", 0)
-			engine.confirmCoordination(ctx)
 			path := fixture.setSavedReviewer(t, planning.ID, "auto_review")
 			rollout, err := os.ReadFile(path)
 			must(t, err)
@@ -259,7 +264,7 @@ func TestProjectAgentRechecksInheritedReviewerBeforeIntegration(t *testing.T) {
 
 func TestProjectAgentRetriesLegacyIntegrationHoldOnConfiguredBranch(t *testing.T) {
 	ctx := context.Background()
-	engine, fixture, project, planning, run, commit := projectReviewFixtureOnBranch(t, "auto_review", "pilot")
+	engine, fixture, project, planning, run, commit := legacyProjectReviewFixture(t, "auto_review", "pilot")
 	turn := readState(t, engine.store).Projects[project.ID].coordinationTurn()
 	report := projectReviewReport{Decision: "integrate", Commit: commit, Summary: "Verified the offered commit.",
 		Tests: []string{"git show verified the expected content"}, Handoff: "Verified the exact result for pilot."}
@@ -310,7 +315,7 @@ func TestProjectAgentRechecksHeldResultOnTargetAfterHumanInput(t *testing.T) {
 			name = "unanswered human request"
 		}
 		t.Run(name, func(t *testing.T) {
-			engine, fixture, project, planning, run, commit := projectReviewFixtureOnBranch(t, "auto_review", "pilot")
+			engine, fixture, project, planning, run, commit := legacyProjectReviewFixture(t, "auto_review", "pilot")
 			optional := false
 			must(t, engine.syncReviewPolicy(ctx, reviewPolicyUpdate{ReviewDefault: &optional}))
 			turn := readState(t, engine.store).Projects[project.ID].coordinationTurn()
@@ -338,22 +343,17 @@ func TestProjectAgentRechecksHeldResultOnTargetAfterHumanInput(t *testing.T) {
 				}
 				fixture.humanTurn(t, planning.ID, 0)
 				runCycle(t, engine)
-			} else {
-				assertProjectReviewHeld(t, engine, project, run, "The reviewed commit is on pilot", true)
 			}
 			state := readState(t, engine.store)
-			turn = state.Projects[project.ID].coordinationTurn()
-			if turn == nil || turn.Reviews[run.Spec.ID].Commit != commit || !turn.Reviews[run.Spec.ID].OnTarget || state.Tasks[run.TaskKey].Status != Review {
+			reviewer := requireReviewTurn(t, engine, project, run)
+			if reviewer.Result.Commit != commit || !reviewer.Result.OnTarget || state.Tasks[run.TaskKey].Status != Review {
 				t.Fatal("the runner did not reopen the hold for the exact result on pilot")
 			}
-			verified := projectReviewReport{Decision: "integrate", Commit: commit, Summary: "Rechecked the exact result on pilot.",
-				Tests: []string{"git merge-base --is-ancestor and git show passed"}}
-			_, err = engine.submitProjectReview(ctx, project.Path, planning.ID, turn.ID, run.Spec.ID, &verified)
-			must(t, err)
-			fixture.finish(t, planning.ID, verified.Summary, 0)
+			verified := verifiedReview(commit, "Rechecked the exact result on pilot.")
+			finishReview(t, fixture, reviewer, verified, 0)
 			runCycle(t, engine)
 			state = readState(t, engine.store)
-			if state.Tasks[run.TaskKey].Status != Done || state.Runs[run.ID].Handoff != verified.Summary ||
+			if state.Tasks[run.TaskKey].Status != Done || state.Runs[run.ID].Handoff != verified.Handoff ||
 				len(state.Runs[run.ID].ProjectReviews) != 2 || gitMust(t, project.Path, "rev-parse", "pilot") != commit {
 				t.Fatal("rechecking the hold did not record the existing result without a second integration")
 			}
@@ -363,7 +363,7 @@ func TestProjectAgentRechecksHeldResultOnTargetAfterHumanInput(t *testing.T) {
 
 func TestProjectAgentHoldsChangedCommitAndMergeConflict(t *testing.T) {
 	ctx := context.Background()
-	engine, fixture, project, planning, run, commit := projectReviewFixture(t, "auto_review")
+	engine, fixture, project, planning, run, commit := legacyProjectReviewFixture(t, "auto_review", "main")
 	requireReview := false
 	must(t, engine.syncReviewPolicy(ctx, reviewPolicyUpdate{ReviewDefault: &requireReview}))
 	turn := readState(t, engine.store).Projects[project.ID].coordinationTurn()
@@ -389,16 +389,14 @@ func TestProjectAgentHoldsChangedCommitAndMergeConflict(t *testing.T) {
 	newCommit := commitReviewFile(t, run.Worktree, "changed after review\n")
 	fixture.finish(t, planning.ID, "Verified the first commit.", 0)
 	runCycle(t, engine)
-	board := assertProjectReviewHeld(t, engine, project, run, "The worker result changed from "+commit+" to "+newCommit, true)
+	board, err := engine.Board(ctx, project.ID)
+	must(t, err)
 	if board.Runs[run.ID].currentProjectReview().Status != projectReviewStale || gitMust(t, project.Path, "rev-parse", "HEAD") != run.Base {
 		t.Fatal("a different worker commit was integrated")
 	}
 
 	target := commitReviewFile(t, project.Path, "conflicting integration change\n")
-	report.Commit, report.Summary = newCommit, "Verified the updated worker commit."
-	turn = board.Projects[project.ID].coordinationTurn()
-	must(t, submit(project.Path, planning.ID, run.Spec.ID))
-	fixture.finish(t, planning.ID, "Verified the new result.", 0)
+	finishReview(t, fixture, requireReviewTurn(t, engine, project, run), verifiedReview(newCommit, "Verified the updated worker commit."), 0)
 	runCycle(t, engine)
 	board = assertProjectReviewHeld(t, engine, project, run, "merge conflict in tracked.txt", false)
 	repair := board.Runs[run.ID].currentRepair()
@@ -421,38 +419,34 @@ func TestProjectAgentHoldsUnansweredDecisionsAndRequiredApproval(t *testing.T) {
 		{"Repository rule", "auto_review", "Repository requires a human reviewer.", "Repository requires a human reviewer."},
 	} {
 		t.Run(scenario.name, func(t *testing.T) {
-			engine, fixture, project, planning, run, commit := projectReviewFixture(t, scenario.reviewer)
+			engine, fixture, project, _, run, commit := reviewWorkerFixture(t, scenario.reviewer, "main")
 			if scenario.reason != finishedWorkReviewHold {
 				requireReview := false
 				must(t, engine.syncReviewPolicy(ctx, reviewPolicyUpdate{ReviewDefault: &requireReview}))
 			}
-			report := projectReviewReport{Decision: "integrate", Commit: commit, Summary: "Verified the worker commit.",
-				Tests: []string{"git diff --check — passed"}, Handoff: "Reviewed the committed change.", ApprovalReason: scenario.rule}
-			submit := func() {
-				turn := readState(t, engine.store).Projects[project.ID].coordinationTurn()
-				_, err := engine.submitProjectReview(ctx, project.Path, planning.ID, turn.ID, run.Spec.ID, &report)
-				must(t, err)
+			report := verifiedReview(commit, "Reviewed the committed change.")
+			report.ApprovalReason = scenario.rule
+			runCycle(t, engine)
+			reviewer := requireReviewTurn(t, engine, project, run)
+			fixture.setStatus(reviewer.Turn.SessionID, "active", "waitingOnApproval")
+			runCycle(t, engine)
+			board := assertProjectReviewHeld(t, engine, project, run, "Waiting for Codex", false)
+			if board.ReviewerSessions[run.TaskKey] != reviewer.Turn.SessionID {
+				t.Fatal("the pending request did not keep a route to its reviewer session")
 			}
-			submit()
-			fixture.setStatus(planning.ID, "active", "waitingOnApproval")
+			fixture.finish(t, reviewer.Turn.SessionID, "Which approach should we ship? [[dashboard:needs-input]]", 0)
 			runCycle(t, engine)
-			assertProjectReviewHeld(t, engine, project, run, "Waiting for Codex", true)
-			fixture.setStatus(planning.ID, "active")
-			fixture.finish(t, planning.ID, "Which approach should we ship? [[dashboard:needs-input]]", 0)
-			runCycle(t, engine)
-			assertProjectReviewHeld(t, engine, project, run, "Which approach should we ship?", true)
+			assertProjectReviewHeld(t, engine, project, run, "Which approach should we ship?", false)
 			engine = fixture.restart(t, engine)
 			runCycle(t, engine)
-			assertProjectReviewHeld(t, engine, project, run, "Which approach should we ship?", true)
+			assertProjectReviewHeld(t, engine, project, run, "Which approach should we ship?", false)
 			if gitMust(t, project.Path, "rev-parse", "HEAD") != run.Base {
 				t.Fatal("the runner integrated a result with an unanswered decision")
 			}
-			fixture.humanTurn(t, planning.ID, 0)
+			fixture.humanTurn(t, reviewer.Turn.SessionID, 0)
+			finishReview(t, fixture, reviewer, report, 0)
 			runCycle(t, engine)
-			submit()
-			fixture.finish(t, planning.ID, "Asked the runner to integrate subject to approval.", 0)
-			runCycle(t, engine)
-			board := assertProjectReviewHeld(t, engine, project, run, scenario.reason, true)
+			board = assertProjectReviewHeld(t, engine, project, run, scenario.reason, false)
 			details, err := engine.Details(ctx, run.TaskKey, false)
 			must(t, err)
 			if details.HandoffDraft != report.Handoff || gitMust(t, project.Path, "rev-parse", "HEAD") != run.Base {
@@ -462,7 +456,7 @@ func TestProjectAgentHoldsUnansweredDecisionsAndRequiredApproval(t *testing.T) {
 			// approval remains outstanding until an explicit Review action.
 			gitMust(t, project.Path, "merge", "--ff-only", run.Branch)
 			runCycle(t, engine)
-			assertProjectReviewHeld(t, engine, project, run, scenario.reason, true)
+			assertProjectReviewHeld(t, engine, project, run, scenario.reason, false)
 			stored := board.Runs[run.ID]
 			must(t, engine.accept(ctx, run.TaskKey, acceptance{Approve: true, RunID: run.ID, RunUpdated: &stored.Updated, Handoff: details.HandoffDraft}))
 			state := readState(t, engine.store)
@@ -473,12 +467,14 @@ func TestProjectAgentHoldsUnansweredDecisionsAndRequiredApproval(t *testing.T) {
 	}
 }
 
-func projectReviewFixture(t *testing.T, reviewer string) (*Engine, *projectAgentFixture, Project, Session, *Run, string) {
+func legacyProjectReviewFixture(t *testing.T, approval, branch string) (*Engine, *projectAgentFixture, Project, Session, *Run, string) {
 	t.Helper()
-	return projectReviewFixtureOnBranch(t, reviewer, "main")
+	engine, fixture, project, planning, run, commit := reviewWorkerFixture(t, approval, branch)
+	startLegacyReview(t, engine, project, planning, run, commit)
+	return engine, fixture, project, planning, run, commit
 }
 
-func projectReviewFixtureOnBranch(t *testing.T, reviewer, branch string) (*Engine, *projectAgentFixture, Project, Session, *Run, string) {
+func reviewWorkerFixture(t *testing.T, reviewer, branch string) (*Engine, *projectAgentFixture, Project, Session, *Run, string) {
 	t.Helper()
 	ctx := context.Background()
 	engine, fixture, project, planning := coordinationFixture(t, 2)
@@ -501,17 +497,79 @@ func projectReviewFixtureOnBranch(t *testing.T, reviewer, branch string) (*Engin
 	run := readState(t, engine.store).Runs[receipt.RunID]
 	commit := commitReviewFile(t, run.Worktree, "first result\n")
 	fixture.finish(t, run.SessionID, "## Handoff\nWorker claims its result is ready.", 0)
-	runCycle(t, engine)
-	prompts := fixture.prompts(planning.ID)
-	if len(prompts) != 2 {
-		t.Fatalf("expected one assignment and one review prompt: %v", prompts)
-	}
-	for _, value := range []string{run.Worktree, run.Base, commit, "The task passes its tests.", "review ", "Worker claims its result is ready."} {
-		if !strings.Contains(prompts[1], value) {
-			t.Fatalf("review prompt was missing %q: %s", value, prompts[1])
-		}
-	}
+	engine.reconcile(ctx)
+	run = readState(t, engine.store).Runs[run.ID]
 	return engine, fixture, project, planning, run, commit
+}
+
+func startLegacyReview(t *testing.T, engine *Engine, project Project, planning Session, run *Run, commit string) *coordinationTurn {
+	t.Helper()
+	ctx := context.Background()
+	codex := engine.providers[CodexAgent].(*Codex)
+	client, err := codex.connected(ctx)
+	must(t, err)
+	turnID, err := newID()
+	must(t, err)
+	worker := readState(t, engine.store).Sessions[sessionKey(run.Agent, run.SessionID)]
+	turn := &coordinationTurn{ID: turnID, SessionID: planning.ID, Directory: planning.CWD, Phase: coordinationSubmitted, Started: nowMillis(),
+		Events: map[string]string{handoffEvent(run.Spec.ID): "legacy"}, Reviews: map[string]*projectReview{
+			run.Spec.ID: {ID: turnID, RunID: run.ID, RunUpdated: run.Updated, SessionID: planning.ID, Commit: commit,
+				TargetBranch: project.IntegrationBranch, WorkerTurn: worker.TurnID},
+		}}
+	turn.NativeID, err = codex.startTurn(ctx, client, planning, Reply{Text: turn.marker() + "\nReview the offered result."}, codex.projectApprovals(ctx, client, &project))
+	must(t, err)
+	must(t, engine.store.Change(ctx, func(state *State) error {
+		state.Projects[project.ID].Coordination = &projectCoordination{Turn: turn, Seen: turn.Events}
+		return nil
+	}))
+	return turn
+}
+
+func requireReviewTurn(t *testing.T, engine *Engine, project Project, run *Run) *finishedReviewTurn {
+	t.Helper()
+	state := readState(t, engine.store)
+	reviewer := state.Projects[project.ID].ReviewTurn
+	if reviewer == nil || reviewer.TaskKey != run.TaskKey || reviewer.Turn.Phase != coordinationSubmitted {
+		t.Fatalf("expected a dedicated reviewer for %s: ticket %+v, issue %s", run.Spec.ID, reviewer, state.Runs[run.ID].CompletionIssue)
+	}
+	return reviewer
+}
+
+func verifiedReview(commit, handoff string) projectReviewReport {
+	return projectReviewReport{Decision: "integrate", Commit: commit, Summary: "Verified the result.",
+		Handoff: handoff, Checks: []completionCheck{{Command: "git diff --check", Status: "passed", Detail: "No whitespace errors."}},
+		Criteria: []completionCheck{{Status: "passed", Detail: "Verified the fixture content."}}}
+}
+
+func finishReview(t *testing.T, fixture *projectAgentFixture, reviewer *finishedReviewTurn, report projectReviewReport, tokens int64) {
+	t.Helper()
+	encoded, err := json.Marshal(report)
+	must(t, err)
+	fixture.finish(t, reviewer.Turn.SessionID, reviewReportPrefix+string(encoded), tokens)
+}
+
+// Integration unit tests supply a checked result directly. The native fixtures
+// exercise receipt and settlement of reviewer turns.
+func recordCheckedFixtureResult(t *testing.T, engine *Engine, run *Run, status string, report projectReviewReport) {
+	t.Helper()
+	ctx := context.Background()
+	state := readState(t, engine.store)
+	latest, task := state.Runs[run.ID], state.Tasks[run.TaskKey]
+	workerTurn, err := engine.finishedWorkerTurn(ctx, state, latest)
+	must(t, err)
+	id, err := newID()
+	must(t, err)
+	review := projectReview{ID: id, RunID: run.ID, RunUpdated: latest.Updated, WorkerTurn: workerTurn, Dedicated: true,
+		Definition: taskDefinition(task.Spec), TargetBranch: integrationBranch(ctx, *state.Projects[task.ProjectID]),
+		Status: status, Reason: finishedWorkReviewHold, Report: &report}
+	if report.Commit != run.Base {
+		review.Commit = report.Commit
+	}
+	must(t, engine.store.Change(ctx, func(state *State) error {
+		stored := state.Runs[run.ID]
+		stored.ProjectReviews = append(stored.ProjectReviews, review)
+		return nil
+	}))
 }
 
 func commitReviewFile(t *testing.T, checkout, contents string) string {

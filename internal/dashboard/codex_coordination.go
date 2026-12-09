@@ -16,6 +16,8 @@ import (
 	"time"
 )
 
+var errManagedCodexThreadMissing = errors.New("The managed Codex session is unavailable")
+
 func (e *Engine) startCoordination(ctx context.Context, dispatch coordinationDispatch) {
 	start, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
@@ -84,23 +86,12 @@ func (e *Engine) sendCoordination(ctx context.Context, dispatch coordinationDisp
 		}
 	}
 	handoffs := map[string]string{}
-	reviews := map[string]*projectReview{}
 	for _, task := range dispatch.Handoffs {
 		if run := state.Runs[task.RunID]; run != nil {
 			handoffs[run.ID] = run.Handoff
-			if task.Status == Review {
-				details, err := e.detailsForRun(ctx, state, task, run)
-				if err != nil {
-					return "", err
-				}
-				handoffs[run.ID] = bounded(details.HandoffDraft, 2000)
-				if hasTaskWorktree(run) {
-					reviews[task.Spec.ID] = e.offerProjectReview(ctx, state, dispatch.Project, run, dispatch.Turn)
-				}
-			}
 		}
 	}
-	reply := Reply{Text: dispatch.prompt(e.executable, e.store.dataDir, state, handoffs, reviews)}
+	reply := Reply{Text: dispatch.prompt(e.executable, e.store.dataDir, state, handoffs)}
 	reply.beforeTurn = func() error {
 		thread, err := c.readCoordinationThread(ctx, client, session)
 		if err != nil {
@@ -138,7 +129,6 @@ func (e *Engine) sendCoordination(ctx context.Context, dispatch coordinationDisp
 				return errors.New("The Planning Chat assignment changed before it could start")
 			}
 			turn.Phase, turn.Started, turn.Watermark = coordinationSending, nowMillis(), baseline
-			turn.Reviews = reviews
 			for key, version := range turn.Events {
 				project.Coordination.Seen[key] = version
 			}
@@ -174,6 +164,9 @@ func (c *Codex) readCoordinationThread(ctx context.Context, client *rpcSocket, s
 		if err == nil && result.Thread.Preview != "" {
 			return codexThread{}, errors.New("Codex could not read the pinned Planning Chat's history")
 		}
+	}
+	if (err == nil && result.Thread.ID == "") || missingCodexThread(err, session.ID) {
+		return codexThread{}, errManagedCodexThreadMissing
 	}
 	if err == nil && (result.Thread.ID != session.ID || !sameDirectory(session.CWD, result.Thread.CWD)) {
 		err = errors.New("Codex could not verify the pinned Planning Chat's working directory")
@@ -219,6 +212,26 @@ func (e *Engine) confirmCoordinationTurn(ctx context.Context, c *Codex, project 
 	key := sessionKey(CodexAgent, ticket.SessionID)
 	session := Session{ID: ticket.SessionID, Agent: CodexAgent, CWD: ticket.Directory, Owned: true, Launcher: "codex-app-server"}
 	thread, err := c.readCoordinationThread(probe, client, session)
+	if errors.Is(err, errManagedCodexThreadMissing) && len(ticket.Reviews) != 0 && nowMillis()-ticket.Started >= 15000 {
+		return e.store.Change(probe, func(state *State) error {
+			current := state.Projects[project.ID]
+			turn := current.coordinationTurn()
+			if turn == nil || turn.ID != ticket.ID {
+				return nil
+			}
+			if planning := state.Sessions[key]; planning != nil {
+				if planning.Status == SessionWaiting || planning.Input.pending() {
+					return nil
+				}
+				planning.Status = SessionUnknown
+			}
+			const reason = "The old Planning Chat review could not be confirmed."
+			finishProjectReviews(state, current, turn, turn.NativeID, reason)
+			forgetUnclaimedAssignments(current.Coordination, turn)
+			current.Coordination.Turn, current.Coordination.Reason = nil, reason
+			return nil
+		})
+	}
 	if err != nil {
 		return err
 	}
@@ -257,6 +270,9 @@ func (e *Engine) confirmCoordinationTurn(ctx context.Context, c *Codex, project 
 			}
 			switch {
 			case needsInput:
+				if len(turn.Reviews) != 0 {
+					observed.Input = trackedInput(observed.Input, blockingInput(codexTurnResponse(native), native.ID))
+				}
 				reviewBlocker = firstNonempty(observed.Reason, "The pinned Planning Chat needs a decision about this result")
 			case native.Status != "completed":
 				reviewBlocker = "The pinned Planning Chat did not finish reviewing this result"
@@ -298,13 +314,17 @@ func turnHasPrompt(turn codexTurn, marker string) bool {
 }
 
 func turnNeedsInput(turn codexTurn) bool {
+	return strings.Contains(codexTurnResponse(turn), blockingInputMarker)
+}
+
+func codexTurnResponse(turn codexTurn) string {
 	for i := len(turn.Items) - 1; i >= 0; i-- {
 		activity, _ := codexItem(turn.Items[i])
-		if activity.Kind == "assistant" {
-			return strings.Contains(activity.Text, "[[dashboard:needs-input]]")
+		if activity.Kind == "assistant" && !activity.commentary {
+			return activity.Text
 		}
 	}
-	return false
+	return ""
 }
 
 func forgetCoordinationEvents(current *projectCoordination, turn *coordinationTurn) {

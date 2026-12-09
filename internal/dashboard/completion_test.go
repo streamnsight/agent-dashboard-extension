@@ -32,6 +32,7 @@ func completionFixture(t *testing.T) (*Engine, *completionAgent, Project, *Run, 
 	engine, agent, _, project, run, dependent := approvalRepairFixture(t)
 	worker := &completionAgent{repairFixtureAgent: agent}
 	engine.providers[CodexAgent] = worker
+	must(t, engine.store.ConfigureCodexReviewer(context.Background(), project.ID, "auto_review"))
 	requireReview := false
 	must(t, engine.syncReviewPolicy(context.Background(), reviewPolicyUpdate{ReviewDefault: &requireReview}))
 	return engine, worker, project, run, dependent
@@ -56,6 +57,15 @@ func (a *completionAgent) finish(run *Run, evidence completionEvidence) {
 	a.status(run.SessionID, SessionDone)
 }
 
+func finishCheckedFixture(t *testing.T, engine *Engine, worker *completionAgent, run *Run, evidence completionEvidence) {
+	t.Helper()
+	worker.finish(run, evidence)
+	engine.reconcile(context.Background())
+	report := verifiedReview(evidence.Commit, "The reviewer verified the result.")
+	report.Deliverable = evidence.Deliverable
+	recordCheckedFixtureResult(t, engine, run, projectReviewPending, report)
+}
+
 func restartCompletionRunner(t *testing.T, engine *Engine) *Engine {
 	t.Helper()
 	must(t, engine.store.Close())
@@ -78,7 +88,7 @@ func TestReviewPolicyChangeRechecksFinishedProject(t *testing.T) {
 	}
 	must(t, engine.syncReviewPolicy(ctx, update))
 	commit := completionCommit(t, run, "verified change\n")
-	worker.finish(run, passingEvidence(run, commit))
+	finishCheckedFixture(t, engine, worker, run, passingEvidence(run, commit))
 	runCycle(t, engine)
 
 	// Neither a different workspace with no override nor the task's worktree
@@ -106,7 +116,7 @@ func TestReviewPolicyChangeRechecksFinishedProject(t *testing.T) {
 	state := readState(t, engine.store)
 	accepted := state.Runs[run.ID]
 	if state.Tasks[run.TaskKey].Status != Done || accepted.Integration != commit ||
-		accepted.Handoff != "The worker verified the result." || len(prerequisites(state, state.Tasks[dependent])) != 0 {
+		accepted.Handoff != "The reviewer verified the result." || len(prerequisites(state, state.Tasks[dependent])) != 0 {
 		t.Fatalf("the updated policy did not accept the verified result and release its successor: %+v", accepted)
 	}
 }
@@ -122,7 +132,7 @@ func TestAutomaticApprovalIntegratesRepairsAndReleasesSuccessor(t *testing.T) {
 	gitMust(t, project.Path, "commit", "-am", "Independent conflicting change")
 	target := gitMust(t, project.Path, "rev-parse", "HEAD")
 	write(t, filepath.Join(project.Path, "user draft.txt"), "user draft\n")
-	worker.finish(run, passingEvidence(run, commit))
+	finishCheckedFixture(t, engine, worker, run, passingEvidence(run, commit))
 	engine = restartCompletionRunner(t, engine)
 	runCycle(t, engine)
 	state := readState(t, engine.store)
@@ -139,12 +149,12 @@ func TestAutomaticApprovalIntegratesRepairsAndReleasesSuccessor(t *testing.T) {
 	gitMust(t, run.Worktree, "add", "tracked.txt")
 	gitMust(t, run.Worktree, "commit", "-m", "Resolve the conflict")
 	fixed := gitMust(t, run.Worktree, "rev-parse", "HEAD")
-	worker.finish(run, passingEvidence(run, fixed))
+	finishCheckedFixture(t, engine, worker, run, passingEvidence(run, fixed))
 	runCycle(t, engine)
 	state = readState(t, engine.store)
 	accepted := state.Runs[run.ID]
-	if state.Tasks[run.TaskKey].Status != Done || accepted.Completion == nil || accepted.Completion.Commit != fixed ||
-		accepted.Completion.Definition != taskDefinition(run.Spec) || accepted.Handoff != handoff || accepted.Integration != fixed {
+	if state.Tasks[run.TaskKey].Status != Done || accepted.currentProjectReview().Status != projectReviewAccepted || accepted.currentProjectReview().Commit != fixed ||
+		accepted.currentProjectReview().Definition != taskDefinition(run.Spec) || accepted.Handoff != handoff || accepted.Integration != fixed {
 		t.Fatalf("the repaired result was not accepted with fresh evidence and the saved draft: %+v", accepted)
 	}
 	next := state.Runs[state.Tasks[dependent].RunID]
@@ -159,7 +169,7 @@ func TestAutomaticApprovalIntegratesRepairsAndReleasesSuccessor(t *testing.T) {
 	}
 	engine = restartCompletionRunner(t, engine)
 	state = readState(t, engine.store)
-	if state.Runs[run.ID].Completion.Commit != fixed || state.Runs[run.ID].Handoff != handoff {
+	if state.Runs[run.ID].currentProjectReview().Commit != fixed || state.Runs[run.ID].Handoff != handoff {
 		t.Fatal("the accepted record did not survive restart")
 	}
 }
@@ -171,7 +181,7 @@ func TestAutomaticApprovalRetiresGitRepairWhenExactCommitReachesTarget(t *testin
 	commit := completionCommit(t, run, "verified change\n")
 	write(t, filepath.Join(project.Path, "tracked.txt"), "conflicting change\n")
 	gitMust(t, project.Path, "commit", "-am", "Advance the integration branch")
-	worker.finish(run, passingEvidence(run, commit))
+	finishCheckedFixture(t, engine, worker, run, passingEvidence(run, commit))
 	engine.reconcile(ctx)
 	state := readState(t, engine.store)
 	if repair := state.Runs[run.ID].currentRepair(); repair == nil || repair.State != repairQueued ||
@@ -182,6 +192,8 @@ func TestAutomaticApprovalRetiresGitRepairWhenExactCommitReachesTarget(t *testin
 	gitMust(t, project.Path, "merge", "--no-edit", "-X", "theirs", commit)
 	target := gitMust(t, project.Path, "rev-parse", "HEAD")
 	engine = restartCompletionRunner(t, engine)
+	engine.recheckGitRepairs(ctx)
+	recordCheckedFixtureResult(t, engine, run, projectReviewPending, verifiedReview(commit, "Rechecked the existing integration."))
 	runCycle(t, engine)
 	state = readState(t, engine.store)
 	stored := state.Runs[run.ID]
@@ -196,20 +208,19 @@ func TestAutomaticApprovalRecordsVerificationOnlyDeliverable(t *testing.T) {
 	engine, worker, project, run, dependent := completionFixture(t)
 	report := passingEvidence(run, run.Base)
 	report.Deliverable = "Confirmed that the initial repository fixture matches its requirements."
-	worker.finish(run, report)
+	finishCheckedFixture(t, engine, worker, run, report)
 	runCycle(t, engine)
 	state := readState(t, engine.store)
 	accepted, next := state.Runs[run.ID], state.Runs[state.Tasks[dependent].RunID]
-	if state.Tasks[run.TaskKey].Status != Done || accepted.Integration != "" || accepted.Completion == nil ||
-		accepted.Deliverable != report.Deliverable || accepted.Handoff != "The worker verified the result." ||
+	if state.Tasks[run.TaskKey].Status != Done || accepted.Integration != "" || accepted.currentProjectReview().Report.Commit != run.Base ||
+		accepted.Deliverable != report.Deliverable || accepted.Handoff != "The reviewer verified the result." ||
 		next == nil || len(next.Prerequisites) != 1 || next.Prerequisites[0].Deliverable != report.Deliverable ||
 		gitMust(t, project.Path, "rev-parse", "HEAD") != run.Base {
 		t.Fatalf("verification should record a deliverable and release the successor without a merge: %+v", accepted)
 	}
 }
 
-func TestAutomaticApprovalReturnsFailedAndStaleEvidence(t *testing.T) {
-	t.Parallel()
+func TestWorkerVerificationRejectsFailedAndStaleEvidence(t *testing.T) {
 	for _, test := range []struct {
 		name, reason string
 		change       func(*completionEvidence, *Run)
@@ -221,30 +232,11 @@ func TestAutomaticApprovalReturnsFailedAndStaleEvidence(t *testing.T) {
 		{"wrong run", "different run or task definition", func(report *completionEvidence, _ *Run) { report.RunID = "another run" }},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			t.Parallel()
-			engine, worker, project, run, dependent := completionFixture(t)
-			commit := completionCommit(t, run, "verified change\n")
-			report := passingEvidence(run, commit)
+			run := &Run{ID: "current-run", Base: "starting-commit", Spec: TaskSpec{Acceptance: []string{"Fixture result passes"}}}
+			report := passingEvidence(run, "checked-commit")
 			test.change(&report, run)
-			worker.finish(run, report)
-			runCycle(t, engine)
-			state := readState(t, engine.store)
-			if state.Tasks[run.TaskKey].Status != InProgress || state.Tasks[dependent].RunID != "" ||
-				worker.starts != 1 || worker.replied != run.SessionID || !strings.Contains(worker.reply.Text, test.reason) ||
-				gitMust(t, project.Path, "rev-parse", "HEAD") != run.Base {
-				t.Fatalf("failed verification should return to the same session with its reason: %q", worker.reply.Text)
-			}
-			worker.finish(run, report)
-			engine = restartCompletionRunner(t, engine)
-			runCycle(t, engine)
-			state = readState(t, engine.store)
-			if state.Tasks[run.TaskKey].Status != Review || worker.textTurns != 1 || !strings.Contains(state.Runs[run.ID].CompletionIssue, test.reason) {
-				t.Fatal("an unchanged failure should stay in Review without repeatedly sending the repair")
-			}
-			worker.finish(run, passingEvidence(run, commit))
-			runCycle(t, engine)
-			if state := readState(t, engine.store); state.Tasks[run.TaskKey].Status != Done {
-				t.Fatal("fresh evidence did not clear the verification failure")
+			if err := report.validate(run, "checked-commit"); err == nil || !strings.Contains(err.Error(), test.reason) {
+				t.Fatalf("expected the evidence to be rejected for %q, got %v", test.reason, err)
 			}
 		})
 	}
@@ -261,11 +253,11 @@ func TestAutomaticApprovalRechecksBeforeIntegration(t *testing.T) {
 				must(t, engine.store.ConfigureProject(ctx, project.ID, CodexAgent, ""))
 			}
 			commit := completionCommit(t, run, "verified change\n")
-			worker.finish(run, passingEvidence(run, commit))
+			finishCheckedFixture(t, engine, worker, run, passingEvidence(run, commit))
 			reads := 0
 			worker.onRead = func(details *SessionDetails) {
 				reads++
-				if reads != 2 {
+				if reads != 3 {
 					return
 				}
 				switch blocker {
@@ -288,9 +280,9 @@ func TestAutomaticApprovalRechecksBeforeIntegration(t *testing.T) {
 					gitMust(t, project.Path, "branch", "dev", run.Base)
 				}
 			}
-			runCycle(t, engine)
+			engine.reviewFinishedWork(ctx)
 			state := readState(t, engine.store)
-			if reads != 2 || state.Tasks[run.TaskKey].Status != Review || state.Tasks[dependent].RunID != "" ||
+			if reads < 3 || state.Tasks[run.TaskKey].Status != Review || state.Tasks[dependent].RunID != "" ||
 				gitMust(t, project.Path, "rev-parse", "HEAD") != run.Base {
 				t.Fatal("automatic approval should stop before changing Git if a guard changes")
 			}
@@ -304,18 +296,6 @@ func TestAutomaticApprovalRechecksBeforeIntegration(t *testing.T) {
 					t.Fatal("running the project did not apply the verified result and release its successor")
 				}
 			}
-			if blocker == "new task definition" {
-				runCycle(t, engine)
-				if !strings.Contains(worker.reply.Text, "Different acceptance criteria") || worker.replied != run.SessionID {
-					t.Fatal("the revised definition did not reach the original worker")
-				}
-				updated := readState(t, engine.store).Runs[run.ID]
-				worker.finish(updated, passingEvidence(updated, commit))
-				runCycle(t, engine)
-				if state := readState(t, engine.store); state.Tasks[run.TaskKey].Status != Done {
-					t.Fatal("the worker could not verify the updated definition")
-				}
-			}
 		})
 	}
 }
@@ -326,11 +306,11 @@ func TestAutomaticApprovalLeavesHumanSignOffInReview(t *testing.T) {
 	commit := completionCommit(t, run, "verified change\n")
 	report := passingEvidence(run, commit)
 	report.HumanReview = "The repository requires a reviewer for this change."
-	worker.finish(run, report)
+	finishCheckedFixture(t, engine, worker, run, report)
 	runCycle(t, engine)
 	state := readState(t, engine.store)
 	if state.Tasks[run.TaskKey].Status != Review || state.Tasks[dependent].RunID != "" || worker.textTurns != 0 ||
-		!strings.Contains(state.Runs[run.ID].CompletionIssue, report.HumanReview) || gitMust(t, project.Path, "rev-parse", "HEAD") != run.Base {
+		!strings.Contains(state.Runs[run.ID].currentProjectReview().Reason, report.HumanReview) || gitMust(t, project.Path, "rev-parse", "HEAD") != run.Base {
 		t.Fatal("a required human sign-off should stay available in Review")
 	}
 	must(t, engine.accept(context.Background(), run.TaskKey, acceptance{Approve: true, RunID: run.ID, Handoff: "Reviewer signed off."}))

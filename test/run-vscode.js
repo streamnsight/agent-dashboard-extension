@@ -35,7 +35,7 @@ async function main() {
       ((workerInput || projectRun || projectComplete || projectAgentLimit || projectActivity || planningChat) && positionals.length)) {
     throw new Error(`Usage: test/run-vscode.js [--${flags.join(' | --')}] [initial.vsix] [update.vsix]`);
   }
-  const useCodexFixture = launcher || workerInput || planningChat;
+  const useCodexFixture = launcher || workerInput || planningChat || reviewPolicy || projectComplete || !selectedModes;
   const [initialPackage, updatePackage] = positionals.map(filename => path.resolve(filename));
   const windows = process.platform === 'win32';
   const root = await fs.mkdtemp(path.join(windows ? os.tmpdir() : '/tmp', 'agent-dashboard-vscode-'));
@@ -152,7 +152,7 @@ async function main() {
         const board = await runner.call('board');
         if (!previous || restarted.pid === previous.pid || board.reviewDefault !== true ||
             Object.values(board.projects).find(project => project.name === 'site')?.reviewPolicy.folder !== false ||
-            !Object.values(board.runs).some(run => run.completion?.deliverable)) {
+            !Object.values(board.runs).some(run => run.phase === 'done' && run.deliverable)) {
           throw new Error('The runner did not retain the policy and the accepted result with VS Code closed.');
         }
       }
