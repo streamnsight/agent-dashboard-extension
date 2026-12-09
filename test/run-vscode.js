@@ -19,19 +19,19 @@ const run = promisify(execFile);
 
 async function main() {
   const flags = ['launcher', 'chat-intake', 'package-smoke', 'review-policy', 'worker-input', 'project-run',
-    'project-agent-limit', 'project-activity', 'planning-chat', 'plan-review'];
+    'project-complete', 'project-agent-limit', 'project-activity', 'planning-chat', 'plan-review'];
   const { values, positionals } = parseArgs({
     options: Object.fromEntries(flags.map(flag => [flag, { type: 'boolean' }])),
     allowPositionals: true
   });
   const { launcher, 'chat-intake': chatIntake, 'package-smoke': smoke, 'review-policy': reviewPolicy,
-    'worker-input': workerInput, 'project-run': projectRun, 'project-agent-limit': projectAgentLimit,
+    'worker-input': workerInput, 'project-run': projectRun, 'project-complete': projectComplete, 'project-agent-limit': projectAgentLimit,
     'project-activity': projectActivity, 'planning-chat': planningChat, 'plan-review': planReview } = values;
   const selectedModes = Object.values(values).filter(Boolean).length;
   if (selectedModes > 1 ||
       positionals.length > (launcher || chatIntake || reviewPolicy ? 1 : 2) ||
       (smoke && !positionals.length) || (planReview && positionals.length !== 1) ||
-      ((workerInput || projectRun || projectAgentLimit || projectActivity || planningChat) && positionals.length)) {
+      ((workerInput || projectRun || projectComplete || projectAgentLimit || projectActivity || planningChat) && positionals.length)) {
     throw new Error(`Usage: test/run-vscode.js [--${flags.join(' | --')}] [initial.vsix] [update.vsix]`);
   }
   const useCodexFixture = launcher || workerInput || planningChat;
@@ -122,6 +122,7 @@ async function main() {
     const scopes = smoke ? [['packageSmoke', first]] : launcher ? [['launcher', master]] : planningChat ? [['planningChat', master]] :
       chatIntake ? [['chatIntake', master]] : workerInput ? [['workerInput', first]] :
       projectRun ? [['projectRun', first], ['projectRunReopen', first]] :
+      projectComplete ? [['projectComplete', master]] :
       planReview ? [['planReview', master]] :
       projectActivity ? [['projectActivity', first]] :
       projectAgentLimit ? [['projectAgentLimit', master]] :
@@ -204,7 +205,7 @@ async function main() {
           'workbench.startupEditor': 'none', 'telemetry.telemetryLevel': 'off', 'window.restoreWindows': 'none', 'window.title': '${rootPath}',
           'files.simpleDialog.enable': true,
           'git.openRepositoryInParentFolders': 'never',
-          ...((launcher || reviewPolicy || planReview) && { 'chat.disableAIFeatures': true }),
+          ...((launcher || reviewPolicy || planReview || projectComplete) && { 'chat.disableAIFeatures': true }),
           ...((launcher || reviewPolicy) && { 'extensions.autoUpdate': false, 'extensions.autoCheckUpdates': false }),
           ...(launcher && {
             'chatgpt.cliExecutable': path.join(await fs.realpath(dataDir), 'bin', 'codex-sidebar'),
@@ -237,7 +238,7 @@ async function main() {
         env.AGENT_DASHBOARD_TEST_PACKAGE_UPGRADE = JSON.stringify(upgrade || null);
         env.AGENT_DASHBOARD_TEST_UPGRADE_STATE = updatePackage ? upgradeState : '';
       }
-      if (['launcher', 'chatIntake', 'workerInput', 'planningChat', 'projectRun', 'projectRunReopen', 'projectAgentLimit',
+      if (['launcher', 'chatIntake', 'workerInput', 'planningChat', 'projectRun', 'projectRunReopen', 'projectComplete', 'projectAgentLimit',
         'projectActivity', 'planReview', 'master', 'project', 'masterWithFolder', 'reviewMaster', 'reviewWorktree'].includes(scope)) {
         const port = await loopbackPort();
         launchArgs.push('--remote-debugging-address=127.0.0.1', `--remote-debugging-port=${port}`);

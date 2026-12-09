@@ -49,10 +49,13 @@ func (s *Store) Register(ctx context.Context, dir, agent string) (Project, error
 	if err != nil {
 		return Project{}, err
 	}
+	id := revisionOf([]byte(root))[:20]
+	if project := state.Projects[id]; project != nil && project.Completed {
+		return Project{}, errProjectCompleted
+	}
 	if err := createFile(filepath.Join(root, "PLAN.md"), []byte(DraftTemplate)); err != nil {
 		return Project{}, fmt.Errorf("create plan: %w", err)
 	}
-	id := revisionOf([]byte(root))[:20]
 	proposed := Project{ID: id, Name: filepath.Base(root), Path: root, DefaultAgent: agent, Paused: true, IntegrationBranch: defaultIntegration(ctx, root)}
 	if state.Projects[id] == nil {
 		state.Projects[id] = &proposed
@@ -77,6 +80,9 @@ func (s *Store) Register(ctx context.Context, dir, agent string) (Project, error
 	registered := proposed
 	err = s.Change(ctx, func(state *State) error {
 		if project := state.Projects[id]; project != nil {
+			if project.Completed {
+				return errProjectCompleted
+			}
 			registered = *project
 		} else {
 			state.Projects[id] = &registered
@@ -203,6 +209,9 @@ func (s *Store) Publish(ctx context.Context, projectID, expected string, start b
 		project := state.Projects[projectID]
 		if project == nil {
 			return errors.New("project is unavailable")
+		}
+		if start && project.Completed {
+			return errProjectCompleted
 		}
 		markdown, err := os.ReadFile(filepath.Join(project.Path, "PLAN.md"))
 		if err != nil {
