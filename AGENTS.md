@@ -1,8 +1,3 @@
-<!--
-Copyright (c) 2020-2022 Oracle and/or its affiliates. All rights reserved.
-Licensed under the Universal Permissive License v 1.0 as shown at http://oss.oracle.com/licenses/upl.
--->
-
 # Project chat and task intake
 
 - Use this repository's pinned Codex **Planning Chat** with the Agent Dashboard runner started. For a new implementation request, save a task under `## Tasks` in `PLAN.md`. Use a unique `ADE-NN` ID, a title, a description, prerequisite IDs or `- Depends on: none`, and `#### Acceptance criteria` with checkable outcomes.
@@ -35,3 +30,4 @@ make sure to include the mention below as a header for every file in this repo (
 # Licensed under the Universal Permissive License v 1.0 as shown at http://oss.oracle.com/licenses/upl.
 
 ```
+Do not add the comment on AGENTS.md or PLAN.md files, or prompt files that are meant to be passed to agents.

@@ -377,6 +377,9 @@ window.addEventListener('resize', fitLanes);
 function card(task, project) {
   const result = node('article', 'card');
   const run = state.runs[task.runId];
+  const opensProject = !projectId && project.id;
+  const openDetails = () => send('details', { taskKey: task.key });
+  const openSession = () => send('session', { taskKey: task.key });
   const question = task.status === 'in_progress' && state.sessions[`${run?.agent}:${run?.sessionId}`]?.input?.question;
   const meta = node('div', 'card-meta');
   meta.append(node('span', 'task-id', task.spec.id));
@@ -387,7 +390,7 @@ function card(task, project) {
   for (const cost of usage.costs) {
     meta.append(node('span', '', `${cost.estimated ? 'Est. ' : ''}${costAmount(cost)}`));
   }
-  result.append(meta, button(task.spec.title, () => send('session', { taskKey: task.key }), 'card-title'));
+  result.append(meta, button(task.spec.title, opensProject ? openDetails : openSession, 'card-title'));
   const reason = state.blocked[task.key] || task.reason;
   if (reason) result.append(node('p', 'card-note', reason));
   if (question) result.append(node('p', 'card-note', question));
@@ -400,7 +403,10 @@ function card(task, project) {
   if (state.reviewInPlanning?.[task.key]) {
     footer.append(button('Open Planning Chat', () => send('planning', { projectId: task.projectId }), 'text-button'));
   }
-  footer.append(button(task.status === 'review' ? 'Review' : 'Details', () => send('details', { taskKey: task.key }), 'text-button'));
+  if (opensProject && (run?.sessionId || task.reviewKind === 'trust')) {
+    footer.append(button('Open Session', openSession, 'text-button'));
+  }
+  footer.append(button(task.status === 'review' ? 'Review' : 'Details', openDetails, 'text-button'));
   result.append(footer);
   return result;
 }

@@ -148,6 +148,7 @@ class Dashboard {
     });
     const visible = panel.onDidChangeViewState(event => {
       if (event.webviewPanel.visible) void this.refresh(connection);
+      else connection.ready = false;
     });
     const refresh = setInterval(() => {
       if (panel.visible) void this.refresh(connection);
@@ -187,6 +188,7 @@ class Dashboard {
   async refresh(connection) {
     if (connection.fetching || connection.disposed) return;
     connection.fetching = true;
+    const pendingDetail = connection.pendingDetail;
     try {
       const state = await this.runner.call('board', { projectId: connection.projectId }, 3000);
       connection.state = state;
@@ -203,7 +205,16 @@ class Dashboard {
           saved.publishedRevision !== preview.plan.publishedRevision || saved.changeCount !== preview.plan.changes.length)) {
         await this.updatePreview(connection, preview).catch(() => {});
       }
-      if (connection.detail) void this.showDetails(connection, connection.detail, false).catch(() => {});
+      // A revealed webview can still be loading. Open the requested drawer after it receives the scoped board.
+      if (pendingDetail && connection.pendingDetail === pendingDetail && connection.ready && connection.panel.visible) {
+        connection.pendingDetail = null;
+        if (state.tasks[pendingDetail]?.projectId === connection.projectId) {
+          void this.showDetails(connection, pendingDetail).catch(error =>
+            this.post(connection, { type: 'error', message: error.message }));
+        } else {
+          await this.post(connection, { type: 'error', message: 'That task is no longer on this Project Board.' });
+        }
+      } else if (connection.detail) void this.showDetails(connection, connection.detail, false).catch(() => {});
     } catch {
       connection.state = null;
       if (connection.lastState !== 'offline') {
@@ -466,15 +477,20 @@ class Dashboard {
     if (root.scheme === 'file') return fs.realpath(root.fsPath).catch(() => undefined);
   }
 
-  async openProjectBoard(project) {
+  async openProjectBoard(project, taskKey) {
     if (!vscode.workspace.workspaceFile && await this.projectWindowRoot() === project.path) {
-      return this.showProjectBoard(await this.resolveRegisteredProject(project.path, project.id));
+      return this.showProjectBoard(await this.resolveRegisteredProject(project.path, project.id), taskKey);
     }
-    return this.openProjectFolder(project, 'board');
+    return this.openProjectFolder(project, 'board', taskKey ? { taskKey } : undefined);
   }
 
-  async showProjectBoard(project) {
+  async showProjectBoard(project, taskKey) {
     const board = await this.open(project.id);
+    if (taskKey) {
+      board.pendingDetail = taskKey;
+      await this.refresh(board);
+      return board;
+    }
     if (project.planningAgent === 'codex' && project.planningSession && vscode.extensions.getExtension('openai.chatgpt')) {
       const runtime = await this.runner.health();
       if (!runtime) return board;
@@ -550,7 +566,7 @@ class Dashboard {
     }
     if (kind === 'board') {
       const project = await this.resolveRegisteredProject(root, request.projectId);
-      return this.showProjectBoard(project);
+      return this.showProjectBoard(project, request.taskKey);
     }
     await this.showPlanning({ path: root }, request);
   }
@@ -871,6 +887,7 @@ class Dashboard {
     try {
       const session = run?.sessionId ? connection.state.sessions[`${run.agent}:${run.sessionId}`] : null;
       const codexSidebar = session?.agent === 'codex' && session.owned && await this.sessions.sharedCodex(await this.runner.health());
+      if (connection.detail !== key || connection.fetchingDetail !== request) return;
       if (open) await this.post(connection, { type: 'details', open: true, key, task, run, details: { session, codexSidebar } });
       const refreshCost = open && Object.values(connection.state.runs).some(attempt =>
         attempt.taskKey === key && attempt.agent === 'codex' && !attempt.imported && attempt.sessionId);
@@ -988,6 +1005,7 @@ class Dashboard {
     const project = connection.state?.projects[msg.projectId];
     switch (msg.type) {
       case 'ready':
+        connection.ready = true;
         connection.lastState = undefined;
         await this.refresh(connection);
         if (connection.preview) await this.updatePreview(connection, connection.preview);
@@ -1043,7 +1061,13 @@ class Dashboard {
         await this.post(connection, { type: 'publication', drawerId });
         break;
       }
-      case 'details': if (task) await this.showDetails(connection, task.key); break;
+      case 'details': {
+        if (!task) return;
+        const owner = connection.state.projects[task.projectId];
+        if (!connection.projectId && owner) return this.openProjectBoard(owner, task.key);
+        await this.showDetails(connection, task.key);
+        break;
+      }
       case 'session': if (task) await this.openSession(connection, task, msg.terminal === true); break;
       case 'originatingChat': if (task) await this.openOriginatingChat(connection, task); break;
       case 'worktree': if (task && connection.state.runs[task.runId]?.worktree) await this.openFolder(connection.state.runs[task.runId].worktree); break;
