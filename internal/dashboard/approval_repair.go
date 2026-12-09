@@ -50,25 +50,65 @@ type approvalRepairRequested struct {
 
 func (r *approvalRepairRequested) Error() string { return r.Reason }
 
-func (review *projectReview) checkSignature(run *Run, directory string) string {
+func (review *projectReview) failedChecks(run *Run, directory string) []string {
 	var checks []string
+	inputs := nonempty(review.Report.Commit, review.Commit, review.TargetCommit, directory, run.Worktree)
 	for _, check := range review.Report.Checks {
-		if check.Status == "passed" {
+		command := strings.Join(strings.Fields(check.Command), " ")
+		if check.Status == "passed" || command == "" {
 			continue
 		}
-		command := strings.Join(strings.Fields(check.Command), " ")
-		for _, value := range nonempty(review.Report.Commit, review.Commit, review.TargetCommit, directory, run.Worktree) {
+		for _, value := range inputs {
 			command = strings.ReplaceAll(command, value, "<review input>")
 		}
-		checks = append(checks, command)
+		checks = append(checks, "command "+command)
 	}
-	for i, criterion := range review.Report.Criteria {
-		if criterion.Status != "passed" {
-			checks = append(checks, fmt.Sprintf("criterion %d", i+1))
+	if len(checks) == 0 {
+		for i, criterion := range review.Report.Criteria {
+			if criterion.Status != "passed" {
+				checks = append(checks, fmt.Sprintf("criterion %d", i+1))
+			}
 		}
 	}
+	if len(checks) == 0 {
+		checks = append(checks, "review findings")
+	}
 	slices.Sort(checks)
-	return revisionOf([]byte(taskDefinition(run.Spec) + "\x00" + strings.Join(slices.Compact(checks), "\x00")))
+	return slices.Compact(checks)
+}
+
+func (e *Engine) checkReviewRepairLimit(run *Run, review *projectReview, failure *approvalFailure) error {
+	// Read earlier reports so repairs persisted with a combined signature still count.
+	repairs := map[string]string{}
+	for _, previous := range run.ApprovalRepairs {
+		if prior := previous.Failure; prior.CheckSignature != "" && prior.TargetBranch == failure.TargetBranch && prior.TargetCommit == failure.TargetCommit {
+			repairs[prior.ProjectReviewID] = prior.SourceCommit
+		}
+	}
+	attempts := map[string]int{}
+	for _, check := range review.failedChecks(run, e.reviewDirectory(review.ID)) {
+		attempts[check] = 0
+	}
+	for _, prior := range run.ProjectReviews {
+		source, repaired := repairs[prior.ID]
+		if !repaired || prior.Definition != review.Definition || prior.Report == nil {
+			continue
+		}
+		for _, check := range prior.failedChecks(run, e.reviewDirectory(prior.ID)) {
+			count, repeated := attempts[check]
+			if !repeated {
+				continue
+			}
+			if source == failure.SourceCommit {
+				return fmt.Errorf("%s\nThe same check failed again on this commit. Open the original session to fix it and submit an updated result.", failure.Message)
+			}
+			if count+1 >= maxReviewRepairs {
+				return fmt.Errorf("%s\nThe same check failed after %d repair attempts. Open the original session to fix it and submit an updated result.", failure.Message, count+1)
+			}
+			attempts[check] = count + 1
+		}
+	}
+	return nil
 }
 
 func (e *Engine) queueApprovalRepair(ctx context.Context, project Project, task *Task, run *Run, draft *string, failure *approvalFailure, automatic bool) error {
@@ -120,21 +160,12 @@ func (e *Engine) queueApprovalRepair(ctx context.Context, project Project, task 
 			!currentPrerequisites(*state, current, stored) || !current.Spec.equal(task.Spec)) {
 			return errCompletionChanged
 		}
-		attempts := 0
-		for _, previous := range stored.ApprovalRepairs {
-			if previous.ID == id {
-				if failure.CheckSignature != "" {
-					return fmt.Errorf("%s\nThe same check failed again on this commit. Open the original session to fix it and submit an updated result.", failure.Message)
+		if failure.CheckSignature == "" {
+			for _, previous := range stored.ApprovalRepairs {
+				if previous.ID == id {
+					return fmt.Errorf("%s. A repair already exists for this result and target. Continue in the original session", failure.Message)
 				}
-				return fmt.Errorf("%s. A repair already exists for this result and target. Continue in the original session", failure.Message)
 			}
-			if failure.CheckSignature != "" && previous.Failure.CheckSignature == failure.CheckSignature &&
-				previous.Failure.TargetBranch == failure.TargetBranch && previous.Failure.TargetCommit == failure.TargetCommit {
-				attempts++
-			}
-		}
-		if attempts >= maxReviewRepairs {
-			return fmt.Errorf("%s\nThe same check failed after %d repair attempts. Open the original session to fix it and submit an updated result.", failure.Message, attempts)
 		}
 		session := state.Sessions[sessionKey(run.Agent, run.SessionID)]
 		if session == nil || session.Status == SessionActive || session.Status == SessionWaiting || session.Input.pending() {
@@ -153,6 +184,9 @@ func (e *Engine) queueApprovalRepair(ctx context.Context, project Project, task 
 				head, err := integrationHead(ctx, *registered)
 				if err != nil || head != failure.TargetCommit || integrationBranch(ctx, *registered) != failure.TargetBranch {
 					return changedProjectResult("The integration target changed before repair. A fresh candidate must be checked.")
+				}
+				if err := e.checkReviewRepairLimit(stored, proof, failure); err != nil {
+					return err
 				}
 			}
 		}

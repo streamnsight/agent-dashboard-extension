@@ -220,6 +220,61 @@ func TestFinishedReviewYieldsForConflictDecisionAndRechecksConcurrentApproval(t 
 	}
 }
 
+func TestFinishedReviewRefreshesWaitingConflictAfterTargetAdvance(t *testing.T) {
+	ctx := context.Background()
+	for _, question := range []struct{ name, reason string }{
+		{name: "dashboard", reason: "Which value should tracked.txt keep?"},
+		{name: "native", reason: "Waiting for Codex input"},
+	} {
+		t.Run(question.name, func(t *testing.T) {
+			engine, fixture, project, _, run, source := reviewWorkerFixture(t, "auto_review", "pilot")
+			target := commitReviewFile(t, project.Path, "conflicting target\n")
+			runCycle(t, engine)
+			waiting := requireReviewTurn(t, engine, project, run)
+			assertConflictedCandidate(t, fixture, waiting, source, target)
+			if question.name == "native" {
+				fixture.setStatus(waiting.Turn.SessionID, "active", "waitingOnUserInput")
+			} else {
+				fixture.finish(t, waiting.Turn.SessionID, blockingInputMarker+"\n"+question.reason, 0)
+			}
+			runCycle(t, engine)
+			board := assertProjectReviewHeld(t, engine, project, run, question.reason, false)
+			if board.ReviewerSessions[run.TaskKey] != waiting.Turn.SessionID {
+				t.Fatal("the current question lost access to its review session")
+			}
+
+			advanced := commitReviewFile(t, project.Path, gitMust(t, run.Worktree, "show", source+":tracked.txt")+"\n")
+			runCycle(t, engine)
+			fresh := requireReviewTurn(t, engine, project, run)
+			state := readState(t, engine.store)
+			prior := state.Runs[run.ID].currentProjectReview()
+			if fresh.Turn.ID == waiting.Turn.ID || fresh.Result.TargetCommit != advanced || len(fresh.Result.Conflicts) != 0 ||
+				state.Projects[project.ID].WaitingReviews[run.TaskKey] != nil || prior == nil || prior.Status != projectReviewStale ||
+				prior.TargetCommit != target || prior.SessionID != waiting.Turn.SessionID {
+				t.Fatal("the obsolete question blocked a fresh review or lost its history")
+			}
+			if question.name == "native" {
+				if gitMust(t, waiting.Turn.Directory, "rev-parse", "MERGE_HEAD") != source {
+					t.Fatal("a live native request lost its original checkout")
+				}
+			} else if _, err := os.Stat(waiting.Turn.Directory); !errors.Is(err, os.ErrNotExist) ||
+				state.Sessions[sessionKey(CodexAgent, waiting.Turn.SessionID)].Input.pending() {
+				t.Fatal("the completed obsolete question or its checkout remained active")
+			}
+			candidate := fresh.Result.PreparedCommit
+			gitMust(t, fresh.Turn.Directory, "diff", "--check", advanced, candidate, "--")
+			gitMust(t, fresh.Turn.Directory, "merge-base", "--is-ancestor", source, candidate)
+			finishReview(t, fixture, fresh, verifiedReview(candidate, "Checked the conflict-free candidate against the new target."), 0)
+			runCycle(t, engine)
+			stored := readState(t, engine.store).Runs[run.ID]
+			must(t, engine.accept(ctx, run.TaskKey, acceptance{Approve: true, RunID: run.ID, RunUpdated: &stored.Updated}))
+			if gitMust(t, project.Path, "rev-parse", "pilot") != candidate || readState(t, engine.store).Tasks[run.TaskKey].Status != Done {
+				t.Fatal("approval did not integrate the fresh candidate")
+			}
+		})
+	}
+}
+
 func TestFinishedReviewLimitsRepeatedCheckRepairs(t *testing.T) {
 	ctx := context.Background()
 	engine, fixture, project, _, run, commit := reviewWorkerFixture(t, "auto_review", "main")
@@ -228,6 +283,11 @@ func TestFinishedReviewLimitsRepeatedCheckRepairs(t *testing.T) {
 		engine.running.Wait()
 		reviewer := requireReviewTurn(t, engine, project, run)
 		failed := failingCandidateReview(t, reviewer, commit)
+		if attempt == maxReviewRepairs {
+			failed.Criteria[0] = completionCheck{Status: "passed", Detail: "Independent acceptance evidence is now present."}
+			failed.Checks = append(failed.Checks, completionCheck{Command: "git grep -q '^secondary value$' " + commit + " -- tracked.txt",
+				Status: "failed", Detail: "Secondary value is missing."})
+		}
 		finishReview(t, fixture, reviewer, failed, 0)
 		runCycle(t, engine)
 		if attempt < maxReviewRepairs {

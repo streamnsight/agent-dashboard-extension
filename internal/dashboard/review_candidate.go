@@ -49,6 +49,9 @@ func (review *projectReview) checkTarget(ctx context.Context, project Project) e
 	if review.TargetCommit == "" {
 		return nil
 	}
+	if integrationBranch(ctx, project) != review.TargetBranch {
+		return changedProjectResult("The configured integration branch changed. A fresh candidate must be checked.")
+	}
 	head, err := integrationHead(ctx, project)
 	if err != nil {
 		return changedProjectResult(err.Error())

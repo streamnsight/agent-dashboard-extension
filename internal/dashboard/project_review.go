@@ -405,7 +405,8 @@ func (e *Engine) applyProjectReview(ctx context.Context, state State, task *Task
 			ProjectReviewID: review.ID, snapshot: review.SourceSnapshot,
 		}
 		if review.Dedicated {
-			failure.CheckSignature = review.checkSignature(run, e.reviewDirectory(review.ID))
+			checks := review.failedChecks(run, e.reviewDirectory(review.ID))
+			failure.CheckSignature = revisionOf([]byte(review.Definition + "\x00" + strings.Join(checks, "\x00")))
 			failure.Output = fmt.Sprintf("Checked candidate %s\n%s", review.Report.Commit, failure.Output)
 		}
 		return e.queueApprovalRepair(ctx, project, task, run, nil, failure, true)

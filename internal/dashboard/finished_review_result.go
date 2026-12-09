@@ -50,13 +50,13 @@ func (e *Engine) confirmFinishedReview(ctx context.Context, codex *Codex, projec
 		session = &Session{ID: ticket.Turn.SessionID, CWD: ticket.Turn.Directory, Agent: CodexAgent, Owned: true, Managed: true}
 	}
 	thread, err := codex.readCoordinationThread(ctx, client, *session)
-	if err != nil && (!errors.Is(err, errManagedCodexThreadMissing) || session.Input.pending() || session.Status == SessionWaiting) {
+	if err != nil && !errors.Is(err, errManagedCodexThreadMissing) {
 		return err
 	}
 	observed := session
 	if err == nil {
 		observed = codex.planningObservation(thread, *session)
-	} else {
+	} else if !session.Input.pending() && session.Status != SessionWaiting {
 		copy := *session
 		copy.Status = SessionUnknown
 		observed = &copy
@@ -128,20 +128,33 @@ func (e *Engine) confirmFinishedReview(ctx context.Context, codex *Codex, projec
 		}
 		state.Sessions[key] = observed
 		if result.Status == projectReviewBlocked && result.Reason == "" {
-			if observed.taskStatus() == SessionWaiting && registered.ReviewTurn == current {
-				// A user request keeps the original session and checkout available.
-				if registered.WaitingReviews == nil {
-					registered.WaitingReviews = make(map[string]*finishedReviewTurn)
-				}
-				registered.WaitingReviews[ticket.TaskKey], registered.ReviewTurn = current, nil
+			if observed.taskStatus() != SessionWaiting {
+				return nil
 			}
-			return nil
+			if err := result.checkTarget(ctx, *registered); err != nil {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				result.Status, result.Reason = projectReviewStale, err.Error()
+				if native.ID == last.ID && native.Status == "completed" && observed.Status == SessionDone {
+					observed.Input = observed.Input.resolve()
+				}
+			} else {
+				if registered.ReviewTurn == current {
+					// A current request keeps the original session and checkout available.
+					if registered.WaitingReviews == nil {
+						registered.WaitingReviews = make(map[string]*finishedReviewTurn)
+					}
+					registered.WaitingReviews[ticket.TaskKey], registered.ReviewTurn = current, nil
+				}
+				return nil
+			}
 		}
 		task, run := state.Tasks[ticket.TaskKey], state.Runs[result.RunID]
 		if run != nil {
 			if !result.matches(*state, task, run) || !currentTaskDefinition(*state, task, run) {
 				result.Status, result.Reason = projectReviewStale, "The task or worker result changed during review."
-			} else if retry {
+			} else if retry && result.Status != projectReviewStale {
 				result.Status, task.RetryAt = projectReviewStale, nowMillis()+4500
 			}
 			run.ProjectReviews = append(run.ProjectReviews, result)
@@ -151,8 +164,9 @@ func (e *Engine) confirmFinishedReview(ctx context.Context, codex *Codex, projec
 		} else {
 			delete(registered.WaitingReviews, ticket.TaskKey)
 		}
-		// Keep the exact commit reachable while a verified merge awaits integration.
-		cleanup = run == nil || result.TargetCommit == "" || result.Status != projectReviewPending || result.Report.Decision != "integrate"
+		// Keep checkouts for live native requests and merges awaiting integration.
+		cleanup = observed.taskStatus() != SessionWaiting &&
+			(run == nil || result.TargetCommit == "" || result.Status != projectReviewPending || result.Report.Decision != "integrate")
 		return nil
 	})
 	if err == nil && cleanup {
