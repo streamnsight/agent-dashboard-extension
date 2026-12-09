@@ -32,6 +32,7 @@ type approvalFailure struct {
 	TargetBranch    string   `json:"targetBranch"`
 	TargetCommit    string   `json:"targetCommit"`
 	ProjectReviewID string   `json:"projectReviewId,omitempty"`
+	CheckSignature  string   `json:"checkSignature,omitempty"`
 	snapshot        string
 }
 
@@ -161,22 +162,41 @@ func prepareReviewIntegration(ctx context.Context, project Project, commit, requ
 			return nil, err
 		}
 	}
-	return func() error {
-		if current, err := integrationCheckout(ctx, project.Path, ref); err != nil || current != checkout || integrationBranch(ctx, project) != branch {
-			return changed
-		}
-		if checkout == "" {
-			_, err := gitText(ctx, project.Path, "update-ref", "-m", "Agent Dashboard approval", ref, result, head)
-			return err
-		}
-		currentBranch, err := gitText(ctx, checkout, "symbolic-ref", "HEAD")
+	return func() error { return advanceIntegration(ctx, project, branch, head, result, checkout) }, nil
+}
+
+func advanceIntegration(ctx context.Context, project Project, branch, head, result, checkout string) error {
+	changed := changedProjectResult("The integration branch or checkout changed during approval. A fresh review is required.")
+	ref := "refs/heads/" + branch
+	current, err := integrationHead(ctx, project)
+	if err != nil || integrationBranch(ctx, project) != branch {
+		return changed
+	}
+	if current == result {
+		return nil
+	}
+	if path, err := integrationCheckout(ctx, project.Path, ref); err != nil || path != checkout || current != head {
+		return changed
+	}
+	if checkout == "" {
+		_, err = gitText(ctx, project.Path, "update-ref", "-m", "Agent Dashboard approval", ref, result, head)
+	} else {
+		currentBranch, branchErr := gitText(ctx, checkout, "symbolic-ref", "HEAD")
 		currentHead, headErr := gitText(ctx, checkout, "rev-parse", "HEAD")
-		if err != nil || headErr != nil || currentBranch != ref || currentHead != head {
+		if branchErr != nil || headErr != nil || currentBranch != ref || currentHead != head {
 			return changed
 		}
 		_, err = gitText(ctx, checkout, "merge", "--ff-only", "--no-autostash", "--no-overwrite-ignore", result)
-		return err
-	}, nil
+		if err != nil {
+			err = fmt.Errorf("Fast-forward %s in %s: %w", branch, checkout, err)
+		}
+	}
+	if latest, headErr := integrationHead(ctx, project); headErr == nil && latest == result {
+		return nil
+	} else if headErr != nil || latest != head || err == nil {
+		return changed
+	}
+	return err
 }
 
 func integrationCheckout(ctx context.Context, repo, ref string) (string, error) {
@@ -199,6 +219,10 @@ func mergeInReviewWorktree(ctx context.Context, repo, head, commit string) (stri
 			slog.Warn("remove temporary approval worktree", "error", err)
 		}
 	}()
+	return mergeReviewCheckout(ctx, checkout, head, commit)
+}
+
+func mergeReviewCheckout(ctx context.Context, checkout, head, commit string) (string, error) {
 	if current, err := gitText(ctx, checkout, "rev-parse", "HEAD"); err != nil || current != head {
 		return "", errors.New("the integration branch changed during approval. Review the result and try again")
 	}
@@ -209,7 +233,7 @@ func mergeInReviewWorktree(ctx context.Context, repo, head, commit string) (stri
 				Operation: "git " + strings.Join(merge, " ") + " (isolated integration checkout)",
 				Message:   fmt.Sprintf("merge conflict in %s", bounded(strings.Join(paths, ", "), 300)),
 				Output:    bounded(firstNonempty(strings.TrimSpace(string(out)), err.Error()), 4000),
-				Conflicts: paths, SourceCommit: commit,
+				Conflicts: paths, SourceCommit: commit, TargetCommit: head,
 			}
 		}
 		return "", err

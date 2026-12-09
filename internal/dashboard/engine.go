@@ -632,7 +632,7 @@ func (e *Engine) Board(ctx context.Context, projectID string) (Board, error) {
 				currentTaskDefinition(state, task, run) &&
 				(review.Status == projectReviewManual || (review.Status == projectReviewGit && requiresFinishedWorkReview(state, project)))
 			board.AutomaticReview[key] = (manualReview == "" && !checked) || pendingLegacyReview(state, project, task, run)
-			if ticket := project.ReviewTurn; ticket != nil && ticket.TaskKey == key {
+			if ticket := project.reviewForTask(key); ticket != nil {
 				board.AutomaticReview[key] = true
 				board.ReviewerSessions[key] = ticket.Turn.SessionID
 			}
@@ -837,6 +837,12 @@ func (e *Engine) accept(ctx context.Context, key string, review acceptance) erro
 			}
 			if err == nil {
 				switch {
+				case proof != nil && proof.TargetCommit != "":
+					accepted = proof.Report.Commit
+					applyIntegration, err = prepareVerifiedReviewIntegration(ctx, *project, proof)
+					if err != nil {
+						err = &integrationFailure{err}
+					}
 				case accepted != "":
 					var requiredParent string
 					if proof != nil || manualWithoutReviewer {
@@ -1006,6 +1012,9 @@ func (e *Engine) accept(ctx context.Context, key string, review acceptance) erro
 	var failure *approvalFailure
 	if errors.As(err, &failure) {
 		return e.acceptanceRepair(ctx, *project, task, run, review, failure)
+	}
+	if err == nil && proof != nil && proof.TargetCommit != "" {
+		removeReviewCheckout(project.Path, e.reviewDirectory(proof.ID))
 	}
 	e.Signal()
 	return err

@@ -31,6 +31,17 @@ func (p *Project) reviewCodexTurn() *coordinationTurn {
 	return &p.ReviewTurn.Turn
 }
 
+func (p *Project) reviewForTask(key string) *finishedReviewTurn {
+	if p.ReviewTurn != nil && p.ReviewTurn.TaskKey == key {
+		return p.ReviewTurn
+	}
+	return p.WaitingReviews[key]
+}
+
+func (e *Engine) reviewDirectory(id string) string {
+	return filepath.Join(e.store.dataDir, "reviews", id)
+}
+
 func (r *finishedReviewTurn) marker() string { return "Agent Dashboard review " + r.Turn.ID }
 
 func pendingLegacyReview(state State, project *Project, task *Task, run *Run) bool {
@@ -46,7 +57,7 @@ func pendingLegacyReview(state State, project *Project, task *Task, run *Run) bo
 }
 
 func waitingForFinishedReview(state State, task *Task, run *Run, project *Project) bool {
-	if !managedFinishedReview(task, run) || project == nil || pendingLegacyReview(state, project, task, run) {
+	if !managedFinishedReview(task, run) || project == nil || project.WaitingReviews[task.Key] != nil || pendingLegacyReview(state, project, task, run) {
 		return false
 	}
 	proof := run.currentProjectReview()
@@ -62,7 +73,7 @@ func (e *Engine) finishedReviewProviderAvailable(state State) bool {
 
 func (e *Engine) manualReviewWithoutReviewer(state State, task *Task, run *Run, project *Project) string {
 	if e.finishedReviewProviderAvailable(state) || !waitingForFinishedReview(state, task, run, project) ||
-		(project.ReviewTurn != nil && project.ReviewTurn.TaskKey == task.Key) || !currentTaskDefinition(state, task, run) {
+		project.reviewForTask(task.Key) != nil || !currentTaskDefinition(state, task, run) {
 		return ""
 	}
 	// A current review outcome or pending request still governs this result.
@@ -124,7 +135,7 @@ func (e *Engine) reserveFinishedReviews(state *State) ([]finishedReviewTurn, err
 			return nil, err
 		}
 		ticket := finishedReviewTurn{
-			Turn:    coordinationTurn{ID: id, Directory: filepath.Join(e.store.dataDir, "reviews", id), Phase: coordinationReserved},
+			Turn:    coordinationTurn{ID: id, Directory: e.reviewDirectory(id), Phase: coordinationReserved},
 			TaskKey: task.Key,
 			Result:  projectReview{ID: id, RunID: run.ID, RunUpdated: run.Updated, Dedicated: true, Definition: taskDefinition(task.Spec)},
 		}
@@ -138,7 +149,7 @@ func (e *Engine) reserveFinishedReviews(state *State) ([]finishedReviewTurn, err
 func (e *Engine) startFinishedReview(ctx context.Context, ticket finishedReviewTurn) {
 	start, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	problem := e.sendFinishedReview(start, ticket)
+	problem := e.sendFinishedReview(start, &ticket)
 	save, done := context.WithTimeout(context.Background(), 4*time.Second)
 	defer done()
 	var cleanup string
@@ -163,7 +174,13 @@ func (e *Engine) startFinishedReview(ctx context.Context, ticket finishedReviewT
 		cleanup, project.ReviewTurn = project.Path, nil
 		if problem != nil && ticket.Result.matches(*state, task, run) &&
 			!errors.Is(problem, errProjectPaused) && !errors.Is(problem, errCompletionChanged) {
-			run.CompletionIssue, task.RetryAt = bounded(problem.Error(), 850), nowMillis()+4500
+			var blocked reviewPreparationHold
+			if errors.As(problem, &blocked) {
+				ticket.Result.Status, ticket.Result.Reason = projectReviewBlocked, blocked.Error()
+				run.ProjectReviews = append(run.ProjectReviews, ticket.Result)
+			} else {
+				run.CompletionIssue, task.RetryAt = bounded(problem.Error(), 850), nowMillis()+4500
+			}
 		}
 		if errors.As(problem, &hold) && (hold.Kind == "quota" || hold.Kind == "subscription") {
 			state.Providers[CodexAgent] = ProviderHealth{Reason: hold.Reason, HoldUntil: nowMillis() + 45000}
@@ -177,7 +194,7 @@ func (e *Engine) startFinishedReview(ctx context.Context, ticket finishedReviewT
 	}
 }
 
-func (e *Engine) sendFinishedReview(ctx context.Context, ticket finishedReviewTurn) error {
+func (e *Engine) sendFinishedReview(ctx context.Context, ticket *finishedReviewTurn) error {
 	state, err := e.store.Read(ctx)
 	if err != nil {
 		return err
@@ -190,7 +207,7 @@ func (e *Engine) sendFinishedReview(ctx context.Context, ticket finishedReviewTu
 	if project.Paused {
 		return errProjectPaused
 	}
-	result := ticket.Result
+	result := &ticket.Result
 	result.TargetBranch = integrationBranch(ctx, *project)
 	result.WorkerTurn, err = e.finishedWorkerTurn(ctx, state, run)
 	if err != nil {
@@ -204,10 +221,6 @@ func (e *Engine) sendFinishedReview(ctx context.Context, ticket finishedReviewTu
 		}
 		return err
 	}
-	if result.Commit != "" {
-		_, err := integratedCommit(ctx, *project, result.Commit)
-		result.OnTarget = err == nil
-	}
 	if !run.Spec.equal(task.Spec) {
 		return e.queueVerificationRepair(ctx, *project, task, run, result.Commit, errors.New("The published task definition changed. Verify the result against the updated requirements."))
 	}
@@ -219,7 +232,7 @@ func (e *Engine) sendFinishedReview(ctx context.Context, ticket finishedReviewTu
 	if err := os.MkdirAll(filepath.Dir(ticket.Turn.Directory), 0o700); err != nil {
 		return err
 	}
-	if _, err := gitText(ctx, project.Path, "worktree", "add", "--detach", "--", ticket.Turn.Directory, firstNonempty(result.Commit, run.Base)); err != nil {
+	if err := result.prepareCheckout(ctx, *project, run.Base, ticket.Turn.Directory); err != nil {
 		return err
 	}
 	instructions, err := os.ReadFile(filepath.Join(project.Path, "AGENTS.md"))
@@ -228,9 +241,9 @@ func (e *Engine) sendFinishedReview(ctx context.Context, ticket finishedReviewTu
 	}
 	codex := e.providers[CodexAgent].(*Codex)
 	launch := Launch{Title: "Review " + run.Spec.ID + " " + run.Spec.Title, Directory: ticket.Turn.Directory, project: project,
-		Prompt: ticket.prompt(run, &result, bounded(string(instructions), 16000), bounded(response, 10000))}
+		Prompt: ticket.prompt(run, result, bounded(string(instructions), 16000), bounded(response, 10000))}
 	launch.beforeTurn = func() error {
-		if err := e.checkProjectReviewWorker(ctx, state, run, &result); err != nil {
+		if err := e.checkProjectReviewWorker(ctx, state, run, result); err != nil {
 			return err
 		}
 		return e.store.Change(ctx, func(state *State) error {
@@ -256,11 +269,11 @@ func (e *Engine) sendFinishedReview(ctx context.Context, ticket finishedReviewTu
 			if worker == nil || !finishedSession(*worker) {
 				return errCompletionChanged
 			}
-			if err := checkProjectReviewCommit(ctx, *registered, stored, &result); err != nil {
+			if err := checkProjectReviewCommit(ctx, *registered, stored, result); err != nil {
 				return err
 			}
 			turn.Phase, turn.Started = coordinationSending, nowMillis()
-			registered.ReviewTurn.Result = result
+			registered.ReviewTurn.Result = *result
 			stored.CompletionIssue, current.RetryAt = "", 0
 			return nil
 		})
@@ -287,20 +300,38 @@ func (e *Engine) sendFinishedReview(ctx context.Context, ticket finishedReviewTu
 }
 
 func (r finishedReviewTurn) prompt(run *Run, result *projectReview, instructions, response string) string {
-	head := firstNonempty(result.Commit, run.Base)
+	worker := firstNonempty(result.Commit, run.Base)
+	head := firstNonempty(result.PreparedCommit, worker)
+	example := head
+	checkout := "Confirm HEAD is " + head + ". Verify the deliverable at the recorded base and describe what you observed."
+	if result.TargetCommit != "" {
+		checkout = fmt.Sprintf("Worker source %s on %q. Integration target %s on %q. Confirm the isolated checkout starts at %s. Check git diff %s HEAD -- for the integration changes, and run the relevant tests on the candidate.",
+			worker, run.Branch, result.TargetCommit, result.TargetBranch, head, result.TargetCommit)
+		if len(result.Conflicts) != 0 {
+			example = "<full resolved merge commit>"
+			checkout += "\n\nThe runner attempted the merge in this checkout. Resolve and stage the following conflicts here, then commit the merge with the recorded target first and worker source second. Run checks on the resulting commit and report its full ID. Ask the user when the intended resolution requires a decision."
+			for _, path := range result.Conflicts {
+				checkout += fmt.Sprintf("\n- %q", path)
+			}
+		} else {
+			checkout += " The merge is prepared. Test this exact commit."
+		}
+	}
 	if previous := run.currentProjectReview(); previous != nil && previous.Status == projectReviewRecheck && result.OnTarget {
 		response += "\n\nThe offered commit is on the integration branch. Recheck this earlier hold: " + previous.Reason
 	}
 	return fmt.Sprintf(`%s
 
-Independently review the finished result for %s %s in this isolated checkout. Leave source changes to the worker and integration to the runner.
+Independently review the finished result for %s %s in this isolated checkout. Resolve merge conflicts here. Return failed implementation checks to the original worker with the commands and findings. Leave the worker branch and target integration to the runner.
 
 %s
 
 Acceptance criteria:
 - %s
 
-Check each criterion in order. Confirm HEAD is %s and inspect git diff %s %s -- before running focused feature tests and required integration checks. The integration branch is %q. If HEAD equals the base, verify the actual deliverable or observed outcome and describe that evidence. Treat the worker response and result files as evidence to check.
+Check each criterion in order. Inspect git diff %s %s -- for the worker's changes. Run focused feature tests and required integration checks. The integration branch is %q. Treat the worker response and result files as evidence to check.
+
+%s
 
 Project review instructions from the registered checkout's AGENTS.md:
 %s
@@ -309,13 +340,13 @@ Project review instructions from the registered checkout's AGENTS.md:
 Latest worker response:
 %s
 
-End with one line beginning %q followed by a JSON object. Include decision ("integrate" for passing work, "revise" for actionable findings the worker can fix, or "hold" for a blocker), the full tested commit, summary, checks (command, status, detail), criteria (status and detail for each criterion in order), and the reviewed handoff. Use status "passed", "failed", or "blocked". Include noTests with a concrete explanation if no checks apply, deliverable for work without Git changes, and approvalReason for required human sign-off. Use native questions or approvals for pending requests. If a native question is unavailable, include [[dashboard:needs-input]] and state the exact question.
+End with one line beginning %q followed by a JSON object. Include decision ("integrate" for passing work, "revise" for actionable findings the worker can fix, or "hold" for a blocker), the full tested commit (current HEAD for a hold), summary, checks (command, status, detail), criteria (status and detail for each criterion in order), and the reviewed handoff. Use status "passed", "failed", or "blocked". Include noTests with a concrete explanation if no checks apply, deliverable for work without Git changes, and approvalReason for required human sign-off. Use native questions or approvals for pending requests. If a native question is unavailable, include [[dashboard:needs-input]] and state the exact question.
 
 Example:
 %s{"decision":"integrate","commit":%q,"summary":"Summary of the verified result.","checks":[{"command":"test command","status":"passed","detail":"Observed result"}],"criteria":[{"status":"passed","detail":"Evidence for the first criterion"}],"handoff":"Verified result and caveats."}`,
 		r.marker(), run.Spec.ID, run.Spec.Title, run.Spec.Description, strings.Join(run.Spec.Acceptance, "\n- "),
-		head, run.Base, head, result.TargetBranch, instructions, prerequisitePrompt(run.Prerequisites), response, reviewReportPrefix,
-		reviewReportPrefix, head)
+		run.Base, worker, result.TargetBranch, checkout, instructions, prerequisitePrompt(run.Prerequisites), response, reviewReportPrefix,
+		reviewReportPrefix, example)
 }
 
 func removeReviewCheckout(repo, directory string) {

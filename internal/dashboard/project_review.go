@@ -49,12 +49,15 @@ type projectReview struct {
 	WorkerTurn     string `json:"workerTurn,omitempty"`
 	Commit         string `json:"commit,omitempty"`
 	TargetBranch   string `json:"targetBranch"`
+	TargetCommit   string `json:"targetCommit,omitempty"`
+	PreparedCommit string `json:"preparedCommit,omitempty"`
 	OnTarget       bool   `json:"onTarget,omitempty"`
 	SourceSnapshot string `json:"sourceSnapshot,omitempty"`
 	Status         string `json:"status,omitempty"`
 	Reason         string `json:"reason,omitempty"`
 
-	Report *projectReviewReport `json:"report,omitempty"`
+	Report    *projectReviewReport `json:"report,omitempty"`
+	Conflicts []string             `json:"conflicts,omitempty"`
 }
 
 func (run *Run) currentProjectReview() *projectReview {
@@ -210,7 +213,7 @@ func checkProjectReviewCommit(ctx context.Context, project Project, run *Run, re
 	commit, err := reviewedCommit(ctx, project, run)
 	var failure *approvalFailure
 	if errors.As(err, &failure) && review.SourceSnapshot == failure.snapshot && review.Commit == failure.SourceCommit {
-		return nil
+		return review.checkTarget(ctx, project)
 	}
 	if err != nil {
 		return changedProjectResult("The worker checkout changed during project-agent review. " + err.Error())
@@ -219,7 +222,7 @@ func checkProjectReviewCommit(ctx context.Context, project Project, run *Run, re
 		return changedProjectResult(fmt.Sprintf("The worker result changed from %s to %s during project-agent review",
 			firstNonempty(review.Commit, "an uncommitted result"), firstNonempty(commit, "an uncommitted result")))
 	}
-	return nil
+	return review.checkTarget(ctx, project)
 }
 
 func (e *Engine) checkProjectReviewWorker(ctx context.Context, state State, run *Run, review *projectReview) error {
@@ -247,18 +250,30 @@ func (e *Engine) checkProjectReviewPlanning(ctx context.Context, state State, re
 }
 
 func (e *Engine) updateProjectReview(ctx context.Context, runID, reviewID, status, reason string) error {
-	return e.store.Change(ctx, func(state *State) error {
+	var cleanup string
+	err := e.store.Change(ctx, func(state *State) error {
 		run := state.Runs[runID]
 		review := run.currentProjectReview()
 		if review != nil && review.ID == reviewID && (review.canApply() ||
 			(status == projectReviewStale && (review.Status == projectReviewBlocked || review.Status == projectReviewWorker))) {
 			review.Status, review.Reason = status, reason
-			if status == projectReviewStale && run.Updated == review.RunUpdated {
-				run.Updated = max(nowMillis(), run.Updated+1)
+			if status == projectReviewStale {
+				if run.Updated == review.RunUpdated {
+					run.Updated = max(nowMillis(), run.Updated+1)
+				}
+				if task := state.Tasks[run.TaskKey]; review.TargetCommit != "" && task != nil {
+					if project := state.Projects[task.ProjectID]; project != nil {
+						cleanup = project.Path
+					}
+				}
 			}
 		}
 		return nil
 	})
+	if err == nil && cleanup != "" {
+		removeReviewCheckout(cleanup, e.reviewDirectory(reviewID))
+	}
+	return err
 }
 
 func (review *projectReview) canApply() bool {
@@ -283,9 +298,11 @@ func (e *Engine) resolveProjectReviews(ctx context.Context) {
 					_ = e.updateProjectReview(ctx, run.ID, review.ID, projectReviewStale, "The task or its prerequisites changed during review.")
 					continue
 				}
-				if review.Dedicated && checkProjectReviewCommit(ctx, *project, run, review) != nil {
-					_ = e.updateProjectReview(ctx, run.ID, review.ID, projectReviewStale, "The worker checkout changed after review.")
-					continue
+				if review.Dedicated {
+					if err := checkProjectReviewCommit(ctx, *project, run, review); err != nil {
+						_ = e.updateProjectReview(ctx, run.ID, review.ID, projectReviewStale, err.Error())
+						continue
+					}
 				}
 			}
 			e.recheckIntegratedHold(ctx, state, project, task, run, review)
@@ -320,7 +337,7 @@ func (e *Engine) resolveProjectReviews(ctx context.Context) {
 func (e *Engine) recheckIntegratedHold(ctx context.Context, state State, project *Project, task *Task, run *Run, review *projectReview) {
 	// A review hold may describe a Git problem in prose. If the exact
 	// result reaches the target, ask for a fresh review of the hold before accepting.
-	if review.Status != projectReviewBlocked || review.Report == nil || review.Report.Decision != "hold" ||
+	if review.TargetCommit != "" || review.Status != projectReviewBlocked || review.Report == nil || review.Report.Decision != "hold" ||
 		review.Reason != review.Report.Summary || review.Report.ApprovalReason != "" || review.OnTarget || review.Commit == "" ||
 		(review.Report.Commit != "" && review.Report.Commit != review.Commit) ||
 		!review.matches(state, task, run) || !review.belongsTo(project) ||
@@ -377,10 +394,21 @@ func (e *Engine) applyProjectReview(ctx context.Context, state State, task *Task
 		for _, check := range review.Report.Checks {
 			evidence = append(evidence, fmt.Sprintf("%s (%s) %s", check.Command, check.Status, check.Detail))
 		}
-		return e.queueApprovalRepair(ctx, project, task, run, nil, &approvalFailure{
+		for i, criterion := range review.Report.Criteria {
+			if criterion.Status != "passed" {
+				evidence = append(evidence, fmt.Sprintf("Criterion %d (%s) %s", i+1, criterion.Status, criterion.Detail))
+			}
+		}
+		failure := &approvalFailure{
 			Operation: projectReviewOperation, Message: review.Report.Summary, Output: strings.Join(evidence, "\n"),
-			SourceCommit: review.Commit, ProjectReviewID: review.ID, snapshot: review.SourceSnapshot,
-		}, true)
+			SourceCommit: review.Commit, TargetBranch: review.TargetBranch, TargetCommit: review.TargetCommit,
+			ProjectReviewID: review.ID, snapshot: review.SourceSnapshot,
+		}
+		if review.Dedicated {
+			failure.CheckSignature = review.checkSignature(run, e.reviewDirectory(review.ID))
+			failure.Output = fmt.Sprintf("Checked candidate %s\n%s", review.Report.Commit, failure.Output)
+		}
+		return e.queueApprovalRepair(ctx, project, task, run, nil, failure, true)
 	}
 	if reason := review.Report.ApprovalReason; reason != "" {
 		return e.updateProjectReview(ctx, run.ID, review.ID, projectReviewManual, reason)
@@ -408,7 +436,7 @@ func (e *Engine) approvalProjectReview(ctx context.Context, state State, task *T
 		}
 		return nil, errors.New("wait for the pinned Planning Chat to finish its review and answer any pending requests")
 	}
-	if project.ReviewTurn != nil && project.ReviewTurn.TaskKey == task.Key {
+	if project.reviewForTask(task.Key) != nil {
 		return nil, errors.New("wait for the reviewer to finish and answer any pending requests")
 	}
 	if !approval.Approve {
@@ -469,7 +497,7 @@ func projectReviewHold(state State, task *Task, run *Run, project *Project) (rea
 	if !managedFinishedReview(task, run) || project == nil {
 		return "", false
 	}
-	if ticket := project.ReviewTurn; ticket != nil && ticket.TaskKey == task.Key {
+	if ticket := project.reviewForTask(task.Key); ticket != nil {
 		reviewer := state.Sessions[sessionKey(CodexAgent, ticket.Turn.SessionID)]
 		if reviewer != nil {
 			if reviewer.Input.pending() {
@@ -478,6 +506,9 @@ func projectReviewHold(state State, task *Task, run *Run, project *Project) (rea
 			if reviewer.Status == SessionWaiting {
 				return firstNonempty(reviewer.Reason, "The reviewer needs input"), false
 			}
+		}
+		if paths := ticket.Result.Conflicts; len(paths) != 0 {
+			return "The reviewer is resolving a merge conflict in " + bounded(strings.Join(paths, ", "), 300), false
 		}
 		return "The reviewer is checking the worker result", false
 	}

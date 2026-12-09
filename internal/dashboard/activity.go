@@ -84,6 +84,9 @@ func projectActivityFilter(ctx context.Context, state State, projectID string) f
 		if turn := project.reviewCodexTurn(); turn != nil && turn.SessionID != "" {
 			pinned[sessionKey(CodexAgent, turn.SessionID)] = project.ID
 		}
+		for _, waiting := range project.WaitingReviews {
+			pinned[sessionKey(CodexAgent, waiting.Turn.SessionID)] = project.ID
+		}
 	}
 	bySession := map[string]*Task{}
 	for _, task := range state.Tasks {
