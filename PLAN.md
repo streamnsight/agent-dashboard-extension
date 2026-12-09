@@ -1,8 +1,3 @@
-<!--
-Copyright (c) 2020-2022 Oracle and/or its affiliates. All rights reserved.
-Licensed under the Universal Permissive License v 1.0 as shown at http://oss.oracle.com/licenses/upl.
--->
-
 # Local coding agent dashboard
 
 **Approved implementation plan**
@@ -1166,3 +1161,56 @@ In 0.1.32 the runner sees this project's **Require Review of Finished Work** set
 - With review off, eligible finished work with current passing verification integrates through the existing guarded path. The card moves to Done, saves its handoff, and releases dependents without an Approve click. Cover results already in Review when the setting changes or the runner restarts.
 - Reconsider a held result when its underlying blocker is resolved. Check the exact result against the configured integration branch and keep explicit human requests, required sign-off, unresolved Git problems, and missing or stale evidence visible with the specific reason and available action. Return recoverable issues to the existing session. Keep manual approval for projects that require it.
 - Verify the off and on policies in two isolated projects. Include a previously held result, a discovered session without verified evidence, and a genuine human-input request. Use targeted runner and board tests and follow the Desktop 2 instructions for visible Mac tests.
+
+### ADE-54 Open a Global Board task in its project window
+
+- Depends on: ADE-40, ADE-52
+- Agent: codex
+
+Open or focus the task's project window when the owner selects a task card on the Global Board. Show the selected task on that window's Project Board.
+
+#### Acceptance criteria
+
+- Activating a registered project's task card title, **Details**, or **Review** on the Global Board opens or focuses that project's VS Code window, reveals its Project Board, and opens the selected task's Details or Review drawer. Match the project and task together so two projects can use the same task ID.
+- The route works when the project window is already open or must be created. Keep the board's native session and Planning Chat actions available, and keep ordinary Project Board task actions in their own window.
+- Verify mouse and keyboard navigation with the existing workbench fixtures, including a task in Review and two projects with matching task IDs. Follow the Desktop 2 instructions for visible Mac tests.
+
+### ADE-55 Close Plan Preview after publication
+
+- Depends on: ADE-37, ADE-43
+- Agent: codex
+
+Return the owner to the board after publishing from **Plan Preview**.
+
+#### Acceptance criteria
+
+- Both **Publish Plan** and **Publish and Start Working** close the submitting Plan Preview drawer after the runner confirms publication. The board shows the published revision's cards with the chosen Run state.
+- If publication fails or the saved revision changes before it can be published, keep the preview open with the actionable error and current draft. A delayed success closes only the preview that submitted it, even if the owner has since opened another card or preview.
+- Update the focused publication workbench tests for both publish actions, a stale revision, and a delayed response. Follow the Desktop 2 instructions for visible Mac tests.
+
+### ADE-56 Fix the Windows x64 build and VSIX packaging
+
+- Depends on: ADE-34, ADE-35, ADE-36, ADE-46
+- Agent: codex
+
+The owner reports a failure in the Windows x64 build and packaging. The Desktop VSIX workflow runs this target on Windows with UCRT64 MinGW-w64. A compile-only check of main at 0.1.34 produced an x64 Windows executable with CGO disabled. Identify the first failing step from the Windows job log or a native reproduction, then repair the build or packaging path it identifies.
+
+#### Acceptance criteria
+
+- Reproduce the failure with the Windows x64 workflow toolchain. Record the failing command and error so the fix can be checked against the original symptom.
+- The Windows job builds the runner with SQLite enabled and produces `dist/agent-dashboard-win32-x64.vsix`. The archive verifier confirms the target, runner version, runtime dependencies, and bundled license and notices.
+- Install the generated VSIX in an isolated native Windows x64 VS Code profile and run the existing packaged smoke test. Verify any shared packaging changes with the relevant checks for the other desktop targets.
+
+### ADE-57 Mark a project complete and restore it by re-adopting
+
+- Depends on: ADE-25, ADE-40, ADE-41
+- Agent: codex
+
+Add **Mark Project Complete** to the project's **More** menu on the Global Board. The owner can remove a finished project from the board and return to it through **Adopt Existing Project**.
+
+#### Acceptance criteria
+
+- **Mark Project Complete** opens a confirmation that names the project and explains that it will be hidden from the Global Board and its cards and history can be restored by re-adopting the folder. Cancelling returns to the board with the project still visible.
+- Confirming removes the project's lane and holds new work through the existing project pause behavior. The runner retains the project files, plan, cards, runs, accepted results, planning chat, and project settings. The completed state persists across board reloads and runner restarts, including when agent discovery runs again.
+- **Adopt Existing Project** for the same folder restores the original project and its history as one lane on the board. The project returns paused so the owner can choose when to run it.
+- Verify confirmation, cancellation, persistence, and re-adoption with isolated projects. Include a second running project and a completed project with saved cards and history. Follow Desktop 2 instructions for visible Mac tests.
