@@ -123,19 +123,22 @@ function renderBoard() {
   header.append(heading, actions);
 
   const capacity = node('section', 'capacity');
-  capacity.setAttribute('aria-label', 'Agent activity across projects');
+  capacity.setAttribute('aria-label', focused ? 'Agent activity for this project' : 'Agent activity across projects');
   capacity.append(stat('Agents active', state.running, 'active'), stat('Waiting for input', state.waiting, 'waiting'),
-    stat('Slots available', `${state.available} / ${state.settings.maxConcurrent}`, 'available'));
+    stat(focused ? 'Shared slots available' : 'Slots available', `${state.available} / ${state.settings.maxConcurrent}`, 'available'));
   if (Number.isInteger(state.ready)) capacity.append(stat('Ready to start', state.ready, ''));
   const limit = state.settings.tokenLimit;
   const used = state.budgetTokensUsed;
   const reached = limit > 0 && used >= limit;
-  if (limit > 0) capacity.append(stat('Budget tokens used', `${used.toLocaleString()} / ${limit.toLocaleString()}`, reached ? 'waiting' : ''));
+  if (limit > 0) capacity.append(stat(focused ? 'Shared budget tokens used' : 'Budget tokens used',
+    `${used.toLocaleString()} / ${limit.toLocaleString()}`, reached ? 'waiting' : ''));
   const dispatch = node('div', `dispatch ${state.settings.dispatchEnabled && !reached ? 'enabled' : ''}`);
   const dispatchStatus = [];
   if (!state.settings.dispatchEnabled) dispatchStatus.push(`New starts are paused. “${dispatchSetting}” is off in Settings.`);
-  if (reached) dispatchStatus.push('Token limit reached.');
-  if (state.settings.dispatchEnabled && !reached && state.ready === 0) dispatchStatus.push('Automatic dispatch on. No eligible TODOs.');
+  if (reached) dispatchStatus.push(focused ? 'Shared token limit reached.' : 'Token limit reached.');
+  if (state.settings.dispatchEnabled && !reached && state.ready === 0) {
+    dispatchStatus.push(focused ? 'Automatic dispatch on. No eligible TODOs in this project.' : 'Automatic dispatch on. No eligible TODOs.');
+  }
   dispatch.append(node('span', 'indicator'), node('span', '', dispatchStatus.join(' ') || 'Automatic dispatch on'));
   capacity.append(dispatch);
   const usage = drawer.querySelector('#recorded-budget-tokens');

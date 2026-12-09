@@ -19,18 +19,18 @@ const run = promisify(execFile);
 
 async function main() {
   const flags = ['launcher', 'chat-intake', 'package-smoke', 'review-policy', 'worker-input', 'project-run',
-    'project-agent-limit', 'planning-chat'];
+    'project-agent-limit', 'project-activity', 'planning-chat'];
   const { values, positionals } = parseArgs({
     options: Object.fromEntries(flags.map(flag => [flag, { type: 'boolean' }])),
     allowPositionals: true
   });
   const { launcher, 'chat-intake': chatIntake, 'package-smoke': smoke, 'review-policy': reviewPolicy,
     'worker-input': workerInput, 'project-run': projectRun, 'project-agent-limit': projectAgentLimit,
-    'planning-chat': planningChat } = values;
+    'project-activity': projectActivity, 'planning-chat': planningChat } = values;
   const selectedModes = Object.values(values).filter(Boolean).length;
   if (selectedModes > 1 ||
       positionals.length > (launcher || chatIntake || reviewPolicy ? 1 : 2) ||
-      (smoke && !positionals.length) || ((workerInput || projectRun || projectAgentLimit || planningChat) && positionals.length)) {
+      (smoke && !positionals.length) || ((workerInput || projectRun || projectAgentLimit || projectActivity || planningChat) && positionals.length)) {
     throw new Error(`Usage: test/run-vscode.js [--${flags.join(' | --')}] [initial.vsix] [update.vsix]`);
   }
   const useCodexFixture = launcher || workerInput || planningChat;
@@ -121,6 +121,7 @@ async function main() {
     const scopes = smoke ? [['packageSmoke', first]] : launcher ? [['launcher', master]] : planningChat ? [['planningChat', master]] :
       chatIntake ? [['chatIntake', master]] : workerInput ? [['workerInput', first]] :
       projectRun ? [['projectRun', first], ['projectRunReopen', first]] :
+      projectActivity ? [['projectActivity', first]] :
       projectAgentLimit ? [['projectAgentLimit', master]] :
       reviewPolicy ? [['reviewMaster', master], ['reviewWorktree', worktree]] :
       [['master', master], ['project', first], ['worktree', worktree], ['masterWithFolder', master]];
@@ -233,7 +234,7 @@ async function main() {
         env.AGENT_DASHBOARD_TEST_PACKAGE_UPGRADE = JSON.stringify(upgrade || null);
         env.AGENT_DASHBOARD_TEST_UPGRADE_STATE = updatePackage ? upgradeState : '';
       }
-      if (['launcher', 'chatIntake', 'workerInput', 'planningChat', 'projectRun', 'projectRunReopen', 'projectAgentLimit',
+      if (['launcher', 'chatIntake', 'workerInput', 'planningChat', 'projectRun', 'projectRunReopen', 'projectAgentLimit', 'projectActivity',
         'master', 'project', 'masterWithFolder', 'reviewMaster', 'reviewWorktree'].includes(scope)) {
         const port = await loopbackPort();
         launchArgs.push('--remote-debugging-address=127.0.0.1', `--remote-debugging-port=${port}`);

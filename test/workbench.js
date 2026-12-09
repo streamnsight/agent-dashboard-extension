@@ -8,7 +8,7 @@ const fs = require('node:fs/promises');
 const http = require('node:http');
 const path = require('node:path');
 const { execFile, execFileSync } = require('node:child_process');
-const { promisify } = require('node:util');
+const { isDeepStrictEqual, promisify } = require('node:util');
 const { chromium } = require('playwright-core');
 const vscode = require('vscode');
 
@@ -744,6 +744,98 @@ async function verifyProjectRunWorkbench(runner, first, second, reopened) {
     assert.equal(restored.settings.maxConcurrent, 1);
     await capture(global.page, 'project-paused-global.png');
     console.log('Run and Pause icons, tooltips, click and keyboard activation passed on both boards with a shared slot and runner restart');
+  } finally {
+    await browser.close();
+  }
+}
+
+async function verifyProjectActivityWorkbench(dashboard, runner, first, second) {
+  await vscode.commands.executeCommand('agentDashboard.startRunner');
+  const site = await runner.call('register', { path: first, agent: 'claude' });
+  const tool = await runner.call('register', { path: second, agent: 'claude' });
+  for (const project of [site, tool]) {
+    await fs.writeFile(path.join(project.path, 'PLAN.md'), draft);
+    const { revision } = await runner.call('preview', { projectId: project.id });
+    await runner.call('publish', { projectId: project.id, revision });
+  }
+  const planning = (await runner.call('planningChoices', { projectId: tool.id })).find(chat => chat.title === 'Tool planning chat');
+  assert.ok(planning, 'the second project has a Planning Chat fixture');
+  await runner.call('planning', { projectId: tool.id, agent: planning.agent, sessionId: planning.id });
+  const inventory = process.env.AGENT_DASHBOARD_TEST_CLAUDE_STATE;
+  const update = async changes => {
+    const sessions = JSON.parse(await fs.readFile(inventory, 'utf8'));
+    for (const [id, state] of Object.entries(changes)) {
+      const session = sessions.find(session => session.sessionId === id || session.id === id);
+      assert.ok(session, `fixture session ${id} exists`);
+      session.state = state;
+      session.updatedAt = Date.now();
+    }
+    await fs.writeFile(`${inventory}.update`, JSON.stringify(sessions));
+    await fs.rename(`${inventory}.update`, inventory);
+  };
+
+  const browser = await connectWorkbench();
+  try {
+    await vscode.commands.executeCommand('agentDashboard.openGlobalBoard');
+    const { page, frame: global } = await findBoard(browser, undefined, '');
+    const settings = { maxConcurrent: 2, dispatchEnabled: true };
+    await runner.call('settings', { settings });
+    await until(async () => (await runner.call('board')).sessions['claude:outside-fixture']?.status === 'active');
+    await lane(global, site.name).getByRole('button', { name: 'Run', exact: true }).click();
+    const siteKey = `${site.id}:TEST-01`;
+    const toolKey = `${tool.id}:TEST-01`;
+    const board = () => runner.call('board');
+    await until(async () => (await board()).tasks[siteKey].status === 'in_progress');
+    const current = await board();
+    const worker = current.runs[current.tasks[siteKey].runId];
+    assert.ok(worker.worktree.includes(`${path.sep}worktrees${path.sep}`));
+    await update({ [planning.id]: 'blocked' });
+    await lane(global, tool.name).getByRole('button', { name: 'Run', exact: true }).click();
+    await lane(global, tool.name).getByText('Ready · waiting for a slot', { exact: true }).waitFor();
+    assert.equal((await board()).tasks[toolKey].runId, undefined);
+
+    async function check(project, [active, waiting, ready], available, stage, budget) {
+      const scope = project?.id || '';
+      if (!project) await vscode.commands.executeCommand('agentDashboard.openGlobalBoard');
+      else if (project === site) await vscode.commands.executeCommand('agentDashboard.openBoard');
+      else await dashboard.open(project.id);
+      const { frame } = await findBoard(browser, page, scope);
+      const section = frame.getByRole('region', { name: project ? 'Agent activity for this project' : 'Agent activity across projects' });
+      const readStats = () => section.locator('.stat').evaluateAll(elements => Object.fromEntries(elements.map(element => [
+        element.querySelector('.stat-label').textContent, element.querySelector('.stat-value').textContent
+      ])));
+      const expected = { 'Agents active': String(active), 'Waiting for input': String(waiting), 'Ready to start': String(ready),
+        [project ? 'Shared slots available' : 'Slots available']: `${available} / 2` };
+      if (budget) expected[project ? 'Shared budget tokens used' : 'Budget tokens used'] = budget;
+      await until(async () => isDeepStrictEqual(await readStats(), expected),
+        `${stage} on the ${project?.name || 'global'} board did not reach ${JSON.stringify(expected)}`);
+      if (stage === 'mixed') await capture(page, `project-activity-${project?.name || 'global'}.png`);
+    }
+
+    await until(async () => (await board()).waiting === 1);
+    await check(site, [1, 0, 0], 0, 'mixed');
+    await check(tool, [0, 1, 1], 0, 'mixed');
+    await check(null, [2, 1, 1], 0, 'mixed');
+
+    settings.dispatchEnabled = false;
+    await runner.call('settings', { settings });
+    await update({ [worker.sessionId]: 'blocked', [planning.id]: 'working' });
+    await until(async () => (await board()).tasks[siteKey].reviewKind === 'input');
+    await check(site, [0, 1, 0], 0, 'worker waiting');
+    await check(tool, [1, 0, 1], 0, 'planning resumed');
+    await check(null, [2, 1, 1], 0, 'planning resumed');
+
+    await update({ [worker.sessionId]: 'working', [planning.id]: 'done', 'outside-fixture': 'done' });
+    await until(async () => (await board()).running === 1);
+    await check(site, [1, 0, 0], 1, 'worker resumed');
+    await check(tool, [0, 0, 1], 1, 'planning finished');
+    await check(null, [1, 0, 1], 1, 'unassigned session finished');
+
+    await runner.call('settings', { settings: { ...settings, tokenLimit: 100 } });
+    await update({ [worker.sessionId]: 'done' });
+    await until(async () => (await board()).running === 0);
+    for (const project of [site, tool, null]) await check(project, [0, 0, 0], 2, 'all finished', '0 / 100');
+    console.log('Project and Global Board headers passed start, input, resume and finish with shared slots and token budget');
   } finally {
     await browser.close();
   }
@@ -1626,6 +1718,6 @@ async function until(condition, message = 'the real VS Code webview did not load
 
 module.exports = {
   verifyBoardRouting, verifyChatIntakeWorkbench, verifyPackageSmoke, verifyWorkerInputWorkbench,
-  verifyProjectRunWorkbench, verifyProjectAgentLimit, verifyWorkbench, verifyPlanningReopen,
+  verifyProjectRunWorkbench, verifyProjectAgentLimit, verifyProjectActivityWorkbench, verifyWorkbench, verifyPlanningReopen,
   verifyPlanningChatFailure, verifyReviewPolicy, verifyReviewWorktree, until, importedFixtureId
 };
