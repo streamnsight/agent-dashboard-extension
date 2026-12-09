@@ -1,3 +1,6 @@
+// Copyright (c) 2020-2022 Oracle and/or its affiliates. All rights reserved.
+// Licensed under the Universal Permissive License v 1.0 as shown at http://oss.oracle.com/licenses/upl.
+
 package dashboard
 
 import (
@@ -33,7 +36,7 @@ func TestAcceptedHandoffsTrackTaskDefinitions(t *testing.T) {
 	write(t, plan, draft)
 	publishTestPlan(t, store, project)
 	engine, codex, _ := simulatedEngine(store)
-	must(t, engine.Settings(ctx, Settings{MaxConcurrent: 1, DispatchEnabled: true}))
+	must(t, engine.Settings(ctx, Settings{MaxConcurrent: 1}))
 	key := projectTaskKey(project.ID, "APP-01")
 	dependent := projectTaskKey(project.ID, "APP-02")
 	runCycle(t, engine)

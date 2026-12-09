@@ -1,3 +1,6 @@
+// Copyright (c) 2020-2022 Oracle and/or its affiliates. All rights reserved.
+// Licensed under the Universal Permissive License v 1.0 as shown at http://oss.oracle.com/licenses/upl.
+
 package dashboard
 
 import (
@@ -120,10 +123,16 @@ func (e *Engine) sendCoordination(ctx context.Context, dispatch coordinationDisp
 				return errProjectPaused
 			}
 			if turn == nil || turn.ID != dispatch.Turn.ID || turn.Phase != coordinationReserved ||
-				project.PlanningSession != session.ID || !state.Settings.DispatchEnabled ||
+				project.PlanningSession != session.ID ||
 				!state.Providers[CodexAgent].Ready || state.tokenBudgetHold(CodexAgent) != "" ||
 				occupied > state.Settings.MaxConcurrent || planningChatHold(state.Sessions[key]) != "" {
 				return errors.New("Waiting for the Planning Chat and an available runner slot")
+			}
+			if limit := projectAgentLimit(*state, project.ID); limit > 0 && turn.Limit > 0 {
+				slots := countProjectWorkers(*state)[project.ID]
+				if turn.Limit > limit-slots.inUse-slots.assigned {
+					return errors.New("Project agent capacity changed before assignment")
+				}
 			}
 			if !hasCoordinationEvent(*state, project, turn) {
 				return errors.New("The Planning Chat assignment changed before it could start")
@@ -267,6 +276,12 @@ func (e *Engine) confirmCoordinationTurn(ctx context.Context, c *Codex, project 
 		}
 		state.Sessions[key] = observed
 		finishProjectReviews(state, project, turn, native.ID, reviewBlocker)
+		if limit := projectAgentLimit(*state, project.ID); limit > 0 && turn.Limit > 0 {
+			slots := countProjectWorkers(*state)[project.ID]
+			if len(turn.Claims) >= turn.Limit || slots.inUse+slots.assigned >= limit {
+				forgetUnclaimedAssignments(current, turn)
+			}
+		}
 		current.Turn = nil
 		return nil
 	})

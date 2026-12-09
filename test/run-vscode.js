@@ -1,28 +1,39 @@
+// Copyright (c) 2020-2022 Oracle and/or its affiliates. All rights reserved.
+// Licensed under the Universal Permissive License v 1.0 as shown at http://oss.oracle.com/licenses/upl.
+
 'use strict';
 
+const assert = require('node:assert/strict');
 const fs = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
 const net = require('node:net');
-const { execFileSync, spawn } = require('node:child_process');
+const { execFile, execFileSync, spawn } = require('node:child_process');
 const { once } = require('node:events');
-const { parseArgs } = require('node:util');
+const { parseArgs, promisify } = require('node:util');
 const { downloadAndUnzipVSCode, runTests, resolveCliPathFromVSCodeExecutablePath } = require('@vscode/test-electron');
 const { Runner } = require('../extension/runner');
+const { legacySocketIdentity, processRunning } = require('../extension/runner-platform');
+
+const run = promisify(execFile);
 
 async function main() {
-  const flags = ['launcher', 'chat-intake', 'package-smoke', 'review-policy', 'worker-input', 'project-run'];
-  const { values: { launcher, 'chat-intake': chatIntake, 'package-smoke': smoke,
-    'review-policy': reviewPolicy, 'worker-input': workerInput, 'project-run': projectRun }, positionals } = parseArgs({
+  const flags = ['launcher', 'chat-intake', 'package-smoke', 'review-policy', 'worker-input', 'project-run',
+    'project-agent-limit', 'planning-chat'];
+  const { values, positionals } = parseArgs({
     options: Object.fromEntries(flags.map(flag => [flag, { type: 'boolean' }])),
     allowPositionals: true
   });
-  if ([launcher, chatIntake, smoke, reviewPolicy, workerInput, projectRun].filter(Boolean).length > 1 ||
-      positionals.length > (launcher || chatIntake ? 1 : 2) ||
-      (smoke && !positionals.length) || ((reviewPolicy || workerInput || projectRun) && positionals.length)) {
-    throw new Error('Usage: test/run-vscode.js [--launcher | --chat-intake | --package-smoke | --review-policy | --worker-input | --project-run] [initial.vsix] [update.vsix]');
+  const { launcher, 'chat-intake': chatIntake, 'package-smoke': smoke, 'review-policy': reviewPolicy,
+    'worker-input': workerInput, 'project-run': projectRun, 'project-agent-limit': projectAgentLimit,
+    'planning-chat': planningChat } = values;
+  const selectedModes = Object.values(values).filter(Boolean).length;
+  if (selectedModes > 1 ||
+      positionals.length > (launcher || chatIntake || reviewPolicy ? 1 : 2) ||
+      (smoke && !positionals.length) || ((workerInput || projectRun || projectAgentLimit || planningChat) && positionals.length)) {
+    throw new Error(`Usage: test/run-vscode.js [--${flags.join(' | --')}] [initial.vsix] [update.vsix]`);
   }
-  const useCodexFixture = launcher || workerInput;
+  const useCodexFixture = launcher || workerInput || planningChat;
   const [initialPackage, updatePackage] = positionals.map(filename => path.resolve(filename));
   const windows = process.platform === 'win32';
   const root = await fs.mkdtemp(path.join(windows ? os.tmpdir() : '/tmp', 'agent-dashboard-vscode-'));
@@ -46,7 +57,7 @@ async function main() {
   delete process.env.ELECTRON_RUN_AS_NODE;
   process.env.AGENT_DASHBOARD_DATA_DIR = dataDir;
   const codexExecutable = useCodexFixture ? codex : path.join(root, 'no-codex');
-  const runner = new Runner(sourcePath, () => ({ codex: codexExecutable, claude }));
+  let runner = new Runner(sourcePath, () => ({ codex: codexExecutable, claude }));
   let fixture, fixtureExited;
   try {
     const vscodeExecutablePath = process.env.VSCODE_EXECUTABLE_PATH || (smoke
@@ -63,6 +74,11 @@ async function main() {
       }));
       await fs.writeFile(path.join(extensionDevelopmentPath, 'index.js'), 'exports.activate = () => {};\n');
       install(initialPackage, smoke ? smokeProfile : undefined);
+      if (reviewPolicy) {
+        const installed = (await fs.readdir(extensions)).find(entry => entry.startsWith('local-agent-tools.agent-dashboard-'));
+        assert.ok(installed, 'the review policy test must use the installed Dashboard extension');
+        runner = new Runner(path.join(extensions, installed), () => ({ codex: codexExecutable, claude }));
+      }
     }
     if (launcher) {
       await fs.mkdir(first);
@@ -76,7 +92,7 @@ async function main() {
       await fs.writeFile(master, JSON.stringify({ folders: [{ path: first }] }));
       await fs.cp(path.join(__dirname, 'fixtures', 'codex-sidebar'), sidebarFixture, { recursive: true });
       await fs.copyFile(path.join(sourcePath, 'media', 'activity-bar.svg'), path.join(sidebarFixture, 'icon.svg'));
-    } else if (workerInput) {
+    } else if (workerInput || planningChat) {
       await fs.mkdir(first);
       git(first, ['init', '-b', 'main']);
       git(first, ['-c', 'user.name=Dashboard test', '-c', 'user.email=dashboard-test@example.invalid',
@@ -95,14 +111,17 @@ async function main() {
         fixtureExited.then(([code]) => { throw new Error(`The Codex fixture exited with ${code}`); })
       ]);
     }
-    if (reviewPolicy) {
+    if (reviewPolicy || projectAgentLimit) {
       await fs.writeFile(master, JSON.stringify({ folders: [{ path: first }, { path: second }] }));
+    }
+    if (reviewPolicy) {
       await fs.mkdir(path.join(worktree, '.vscode'));
       await fs.writeFile(path.join(worktree, '.vscode', 'settings.json'), '{"agentDashboard.requireReviewOfFinishedWork":true}');
     }
-    const scopes = smoke ? [['packageSmoke', first]] : launcher ? [['launcher', master]] :
+    const scopes = smoke ? [['packageSmoke', first]] : launcher ? [['launcher', master]] : planningChat ? [['planningChat', master]] :
       chatIntake ? [['chatIntake', master]] : workerInput ? [['workerInput', first]] :
       projectRun ? [['projectRun', first], ['projectRunReopen', first]] :
+      projectAgentLimit ? [['projectAgentLimit', master]] :
       reviewPolicy ? [['reviewMaster', master], ['reviewWorktree', worktree]] :
       [['master', master], ['project', first], ['worktree', worktree], ['masterWithFolder', master]];
     const common = { AGENT_DASHBOARD_DATA_DIR: dataDir, AGENT_DASHBOARD_TEST_FIRST: first, AGENT_DASHBOARD_TEST_SECOND: second,
@@ -110,7 +129,7 @@ async function main() {
       AGENT_DASHBOARD_TEST_RUNNER_RACE: root,
       AGENT_DASHBOARD_TEST_CLAUDE_STATE: claudeState, CLAUDE_CONFIG_DIR: claudeConfig,
       CODEX_HOME: path.join(root, 'codex-config') };
-    if (!launcher && !chatIntake && !workerInput && !projectRun && !initialPackage && !reviewPolicy) {
+    if (!selectedModes && !initialPackage) {
       const peers = await Promise.allSettled([runWindow('peer1', first), runWindow('peer2', second)]);
       for (const peer of peers) if (peer.status === 'rejected') throw peer.reason;
     }
@@ -128,50 +147,94 @@ async function main() {
       }
       await runWindow(scope, folder);
     }
+    if (projectAgentLimit) {
+      const limits = async () => {
+        const board = await runner.call('board');
+        const projects = Object.fromEntries(Object.values(board.projects).map(project => [project.name, project.agentLimit]));
+        return { user: board.projectAgentLimitDefault, site: projects.site, tool: projects.tool };
+      };
+      const retained = { user: 3, site: { folder: 1 }, tool: {} };
+      const previous = await runner.health();
+      assert.ok(previous, 'the runner remains available after VS Code closes');
+      assert.deepEqual(await limits(), retained);
+      await stopRunner();
+      const restarted = await runner.start();
+      assert.notEqual(restarted.pid, previous.pid);
+      assert.deepEqual(await limits(), retained, 'the runner preserved the project limits with VS Code closed');
+      console.log('Project limits persisted after the editor closed and the runner restarted');
+    }
     if (smoke && updatePackage) {
       const previous = await runner.health();
       if (!previous) throw new Error('The installed runner did not stay running after VS Code closed.');
-      await stopRunner();
+      const socket = previous.pid ? '' : await legacySocketIdentity(await runner.endpoint());
+      const staleExtensions = path.join(root, 'stale-extensions');
+      await fs.cp(extensions, staleExtensions, { recursive: true });
       install(updatePackage, smokeProfile);
-      await runWindow('packageSmoke', first, previous.version);
+      assert.deepEqual(await runner.health(), previous, 'the previous runner is still serving after the VSIX installation');
+
+      const profiles = ['profile-packageSmoke', 'profile-packagePeer'];
+      const observed = profile => path.join(root, `${profile}-runtime.json`);
+      const peers = await Promise.allSettled(profiles.map(profile => runWindow('packageSmoke', first, {
+        profile, upgrade: { previous, output: observed(profile) }
+      })));
+      for (const peer of peers) if (peer.status === 'rejected') throw peer.reason;
+      const [updated, peer] = await Promise.all(profiles.map(async profile => JSON.parse(await fs.readFile(observed(profile), 'utf8'))));
+      assert.deepEqual(updated, peer, 'two VS Code windows connected to the same replacement');
+      if (previous.pid) assert.equal(processRunning(previous.pid), false, 'the previous runner exited');
+      else assert.notEqual(await legacySocketIdentity(await runner.endpoint()), socket, 'the prior runner socket was replaced');
+      console.log(`Two upgraded windows shared runner ${updated.version} (PID ${updated.pid}), replacing ${previous.version}`);
+
+      await runWindow('packageSmoke', first, { upgrade: { previous, expected: updated } });
+      await runWindow('packageSmoke', first, { profile: 'profile-packageStale', extensionsDir: staleExtensions,
+        upgrade: { previous, expected: updated, stale: true } });
     }
 
-    async function runWindow(scope, folder, previousVersion = '') {
+    async function runWindow(scope, folder, { profile = `profile-${reviewPolicy ? 'review' : scope}`,
+      extensionsDir = extensions, upgrade } = {}) {
       console.log(`Testing VS Code ${scope} window`);
-      const userData = path.join(root, `profile-${reviewPolicy ? 'review' : scope}`);
+      const userData = path.join(root, profile);
       await fs.mkdir(path.join(userData, 'User'), { recursive: true });
-      if (!previousVersion && scope !== 'reviewWorktree') {
+      if (scope !== 'reviewWorktree' && (!upgrade || profile !== 'profile-packageSmoke')) {
         await fs.writeFile(path.join(userData, 'User', 'settings.json'), JSON.stringify({
           'agentDashboard.codexExecutable': codexExecutable,
           'agentDashboard.claudeExecutable': claude,
           'workbench.startupEditor': 'none', 'telemetry.telemetryLevel': 'off', 'window.restoreWindows': 'none', 'window.title': '${rootPath}',
           'files.simpleDialog.enable': true,
           'git.openRepositoryInParentFolders': 'never',
-          ...(launcher && { 'chat.disableAIFeatures': true, 'extensions.autoUpdate': false, 'extensions.autoCheckUpdates': false,
+          ...((launcher || reviewPolicy) && { 'chat.disableAIFeatures': true, 'extensions.autoUpdate': false, 'extensions.autoCheckUpdates': false }),
+          ...(launcher && {
+            'chatgpt.cliExecutable': path.join(await fs.realpath(dataDir), 'bin', 'codex-sidebar'),
             'extensions.confirmedUriHandlerExtensionIds': ['openai.chatgpt'] }),
-          ...(chatIntake && { 'extensions.confirmedUriHandlerExtensionIds': ['local-agent-tools.agent-dashboard'] })
+          ...(chatIntake && { 'extensions.confirmedUriHandlerExtensionIds': ['local-agent-tools.agent-dashboard'] }),
+          ...(planningChat && { 'window.dialogStyle': 'custom' })
         }));
       }
       let updatedVersion = '';
+      let previousPID = '';
       if (scope === 'masterWithFolder') {
         await fs.writeFile(master, JSON.stringify({ folders: [{ path: first }] }));
         if (updatePackage) {
-          await stopRunner();
+          const previous = await runner.health();
+          assert.ok(previous, 'the previous runner is available before installing the update');
+          previousPID = String(previous.pid || 0);
           install(updatePackage);
+          assert.deepEqual(await runner.health(), previous);
           updatedVersion = JSON.parse(execFileSync('unzip', ['-p', updatePackage, 'extension/package.json'], { encoding: 'utf8' })).version;
         }
       }
-      const launchArgs = [folder, '--user-data-dir', userData, '--extensions-dir', extensions, '--skip-welcome', '--disable-workspace-trust'];
+      const launchArgs = [folder, '--user-data-dir', userData, '--extensions-dir', extensionsDir, '--skip-welcome', '--disable-workspace-trust'];
       if (launcher) launchArgs.push('--disable-extension', 'GitHub.copilot-chat');
       const env = { ...common, AGENT_DASHBOARD_TEST_SCOPE: scope, AGENT_DASHBOARD_TEST_WINDOW: folder,
-        AGENT_DASHBOARD_TEST_UPDATED_VERSION: updatedVersion };
+        AGENT_DASHBOARD_TEST_UPDATED_VERSION: updatedVersion, AGENT_DASHBOARD_TEST_PREVIOUS_PID: previousPID };
       if (scope === 'chatIntake') env.AGENT_DASHBOARD_TEST_PROFILE = userData;
+      if (scope === 'planningChat') env.AGENT_DASHBOARD_TEST_PLANNING_RESUME = path.join(root, 'planning-resume.jsonl');
       if (scope === 'packageSmoke') {
-        env.AGENT_DASHBOARD_TEST_RUNTIME_PATH = runtimePath;
-        env.AGENT_DASHBOARD_TEST_PREVIOUS_VERSION = previousVersion;
+        env.PATH = runtimePath;
+        env.AGENT_DASHBOARD_TEST_PACKAGE_UPGRADE = JSON.stringify(upgrade || null);
         env.AGENT_DASHBOARD_TEST_UPGRADE_STATE = updatePackage ? upgradeState : '';
       }
-      if (['launcher', 'chatIntake', 'workerInput', 'projectRun', 'projectRunReopen', 'master', 'project', 'masterWithFolder', 'reviewMaster', 'reviewWorktree'].includes(scope)) {
+      if (['launcher', 'chatIntake', 'workerInput', 'planningChat', 'projectRun', 'projectRunReopen', 'projectAgentLimit',
+        'master', 'project', 'masterWithFolder', 'reviewMaster', 'reviewWorktree'].includes(scope)) {
         const port = await loopbackPort();
         launchArgs.push('--remote-debugging-address=127.0.0.1', `--remote-debugging-port=${port}`);
         env.AGENT_DASHBOARD_TEST_UI_PORT = String(port);
@@ -179,9 +242,12 @@ async function main() {
       const developmentPaths = launcher ? [extensionDevelopmentPath, sidebarFixture] : [extensionDevelopmentPath];
       if (windows) {
         // Pass paths directly to the executable so cmd.exe never interprets them.
-        execFileSync(vscodeExecutablePath, [...launchArgs, '--disable-updates', '--skip-release-notes',
+        const child = run(vscodeExecutablePath, [...launchArgs, '--disable-updates', '--skip-release-notes',
           ...developmentPaths.map(directory => `--extensionDevelopmentPath=${directory}`), '--extensionTestsPath', extensionTestsPath],
-        { stdio: 'inherit', env: { ...process.env, ...env }, timeout: 120000 });
+        { env: { ...process.env, ...env }, timeout: 120000 });
+        child.child.stdout.pipe(process.stdout, { end: false });
+        child.child.stderr.pipe(process.stderr, { end: false });
+        await child;
       } else {
         await runTests({ vscodeExecutablePath, extensionDevelopmentPath: developmentPaths, extensionTestsPath, launchArgs, extensionTestsEnv: env });
       }

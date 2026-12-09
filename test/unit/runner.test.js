@@ -1,3 +1,6 @@
+// Copyright (c) 2020-2022 Oracle and/or its affiliates. All rights reserved.
+// Licensed under the Universal Permissive License v 1.0 as shown at http://oss.oracle.com/licenses/upl.
+
 'use strict';
 
 const assert = require('node:assert/strict');
@@ -62,6 +65,9 @@ test('runner upgrades retain the prior binaries and concurrent installs share a 
   assert.notEqual(update, first);
   assert.equal(await fs.readFile(first, 'utf8'), 'first runner');
   assert.equal(await fs.readFile(update, 'utf8'), 'second runner');
+  await fs.writeFile(update, 'damaged cache');
+  assert.equal(await installRunner(root, data), update);
+  assert.equal(await fs.readFile(update, 'utf8'), 'second runner');
   assert.equal(await fs.readFile(legacy, 'utf8'), 'legacy runner');
   assert.equal((await fs.readdir(path.dirname(legacy))).length, 3);
 });
@@ -74,7 +80,7 @@ test('the matching folder claims each window request independently, once', async
   const requests = Object.entries({
     board: project,
     planning: { ...project, selection: { agent: 'codex', sessionId: 'chosen-chat' } },
-    'review-settings': project
+    'project-settings': { ...project, setting: 'agentDashboard.maximumConcurrentProjectAgents' }
   });
   for (const [kind, request] of requests) await runner.queueWindowOpen(kind, '/projects/one', request);
   for (const [kind, expected] of requests) {
@@ -82,7 +88,8 @@ test('the matching folder claims each window request independently, once', async
     const claim = () => runner.takeWindowOpen(kind, '/projects/one');
     const received = (await Promise.all([claim(), claim()])).filter(Boolean);
     assert.equal(received.length, 1);
-    assert.equal(received[0].projectId, expected.projectId);
-    assert.deepEqual(received[0].selection, expected.selection);
+    const { expires, ...request } = received[0];
+    assert.ok(expires > Date.now());
+    assert.deepEqual(request, expected);
   }
 });

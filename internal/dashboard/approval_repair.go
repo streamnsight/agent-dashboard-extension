@@ -1,3 +1,6 @@
+// Copyright (c) 2020-2022 Oracle and/or its affiliates. All rights reserved.
+// Licensed under the Universal Permissive License v 1.0 as shown at http://oss.oracle.com/licenses/upl.
+
 package dashboard
 
 import (
@@ -129,7 +132,7 @@ func (e *Engine) queueApprovalRepair(ctx context.Context, project Project, task 
 		}
 		stored.Phase, stored.Updated = phaseReview, max(nowMillis(), stored.Updated+1)
 		current.ReviewKind, current.Reason, current.RetryAt = "repair", failure.Message, 0
-		outcome = repair.outcome(*state, current, stored)
+		outcome = repair.outcome(*state, current, stored, countProjectWorkers(*state)[current.ProjectID])
 		return nil
 	})
 	if err != nil {
@@ -139,22 +142,23 @@ func (e *Engine) queueApprovalRepair(ctx context.Context, project Project, task 
 	return outcome
 }
 
-func repairHold(state State, task *Task, run *Run) string {
+func repairHold(state State, task *Task, run *Run, slots projectWorkerSlots) string {
 	session := state.Sessions[sessionKey(run.Agent, run.SessionID)]
 	budgetHold := state.tokenBudgetHold(run.Agent)
 	health := state.Providers[run.Agent]
 	_, _, occupied := activeCounts(state)
+	limitHold := projectStartHold(state, slots, task, run)
 	switch {
 	case state.Projects[task.ProjectID] != nil && state.Projects[task.ProjectID].Paused:
 		return projectPausedReason
-	case !state.Settings.DispatchEnabled:
-		return "Dispatch is paused"
 	case budgetHold != "":
 		return budgetHold
 	case !health.Ready:
 		return firstNonempty(health.Reason, "Checking "+agentLabel(run.Agent)+" availability")
 	case session == nil || session.Status == SessionActive || session.Status == SessionWaiting || session.Input.pending():
 		return "Waiting for the original session to be available"
+	case limitHold != "":
+		return limitHold
 	case occupied >= state.Settings.MaxConcurrent && run.Phase != phaseRepairStarting,
 		occupied > state.Settings.MaxConcurrent:
 		return "Waiting for an agent slot"
@@ -164,7 +168,7 @@ func repairHold(state State, task *Task, run *Run) string {
 	return ""
 }
 
-func (r *approvalRepair) outcome(state State, task *Task, run *Run) *approvalRepairRequested {
+func (r *approvalRepair) outcome(state State, task *Task, run *Run, slots projectWorkerSlots) *approvalRepairRequested {
 	var status string
 	switch r.State {
 	case repairQueued:
@@ -172,7 +176,7 @@ func (r *approvalRepair) outcome(state State, task *Task, run *Run) *approvalRep
 		if run.Phase == phaseRepairStarting {
 			status = "Preparing repair in the original session"
 		}
-		if wait := repairHold(state, task, run); wait != "" {
+		if wait := repairHold(state, task, run, slots); wait != "" {
 			status += " · " + wait
 		}
 	case repairSending:
@@ -180,7 +184,7 @@ func (r *approvalRepair) outcome(state State, task *Task, run *Run) *approvalRep
 	case repairSent:
 		status = "Repairing in the original session"
 	case repairManual:
-		status = firstNonempty(repairHold(state, task, run), r.Reason)
+		status = firstNonempty(repairHold(state, task, run, slots), r.Reason)
 	}
 	return &approvalRepairRequested{RepairID: r.ID, Reason: strings.Join(nonempty(status, r.Failure.Message), " · ")}
 }
@@ -235,11 +239,11 @@ Repair the result only in the task worktree, on its recorded branch. Check the w
 		run.Worktree, run.Branch, firstNonempty(failure.SourceCommit, run.Base), failure.TargetBranch, failure.TargetCommit, conflicts) + verificationInstructions(*run)
 }
 
-func queuedApprovalRepair(state State, task *Task) bool {
+func queuedApprovalRepair(state State, task *Task, slots projectWorkerSlots) bool {
 	run := state.Runs[task.RunID]
 	repair := run.currentRepair()
 	return repair != nil && repair.State == repairQueued && run.Phase == phaseReview &&
-		task.Status == Review && task.ReviewKind == "repair" && repairHold(state, task, run) == ""
+		task.Status == Review && task.ReviewKind == "repair" && repairHold(state, task, run, slots) == ""
 }
 
 var errRepairResultChanged = errors.New("The task worktree or integration target changed. Review the current result.")
@@ -255,7 +259,7 @@ func (e *Engine) resumeApprovalRepair(ctx context.Context, claim Run) error {
 	if task == nil || task.RunID != claim.ID || repair == nil || run.Phase != phaseRepairStarting {
 		return errRepairResultChanged
 	}
-	if reason := repairHold(state, task, run); reason != "" {
+	if reason := repairHold(state, task, run, countProjectWorkers(state)[task.ProjectID]); reason != "" {
 		return &HoldError{Kind: "deferred", Reason: reason}
 	}
 	project := state.Projects[task.ProjectID]
@@ -307,7 +311,7 @@ func (e *Engine) resumeApprovalRepair(ctx context.Context, claim Run) error {
 				registered == nil || registered.IntegrationBranch != project.IntegrationBranch {
 				return errRepairResultChanged
 			}
-			if reason := repairHold(*state, current, stored); reason != "" {
+			if reason := repairHold(*state, current, stored, countProjectWorkers(*state)[current.ProjectID]); reason != "" {
 				return &HoldError{Kind: "deferred", Reason: reason}
 			}
 			if registered.CodexApprovalReviewer != project.CodexApprovalReviewer ||
@@ -457,7 +461,7 @@ func (e *Engine) prepareApprovalRepair(ctx context.Context, key, repairID string
 	if repair == nil || repair.ID != repairID || repair.State != repairManual || task.ReviewKind != "repair" {
 		return resultPreparation{}, errors.New("open the current repair on the card")
 	}
-	if reason := repairHold(state, task, run); reason != "" {
+	if reason := repairHold(state, task, run, countProjectWorkers(state)[task.ProjectID]); reason != "" {
 		return resultPreparation{}, errors.New(reason)
 	}
 	session, err := sessionForRun(state, run)

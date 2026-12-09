@@ -1,3 +1,6 @@
+// Copyright (c) 2020-2022 Oracle and/or its affiliates. All rights reserved.
+// Licensed under the Universal Permissive License v 1.0 as shown at http://oss.oracle.com/licenses/upl.
+
 package dashboard
 
 import (
@@ -62,6 +65,50 @@ func restartCompletionRunner(t *testing.T, engine *Engine) *Engine {
 	restarted := &Engine{store: store, providers: engine.providers, notify: make(chan struct{}, 1)}
 	restarted.restoreApprovalRepairs(context.Background())
 	return restarted
+}
+
+func TestReviewPolicyChangeRechecksFinishedProject(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	engine, worker, project, run, dependent := completionFixture(t)
+	required, optional := true, false
+	update := reviewPolicyUpdate{
+		ReviewDefault: &optional, ReviewWorkspace: "file:///registered.code-workspace",
+		ReviewFolders: []projectPreferenceUpdate{{Path: project.Path, Workspace: &required}},
+	}
+	must(t, engine.syncReviewPolicy(ctx, update))
+	commit := completionCommit(t, run, "verified change\n")
+	worker.finish(run, passingEvidence(run, commit))
+	runCycle(t, engine)
+
+	// Neither a different workspace with no override nor the task's worktree
+	// should clear the registered workspace override.
+	must(t, engine.syncReviewPolicy(ctx, reviewPolicyUpdate{
+		ReviewDefault: &optional, ReviewWorkspace: "file:///other.code-workspace",
+		ReviewFolders: []projectPreferenceUpdate{{Path: project.Path}, {Path: run.Worktree, Folder: &optional}},
+	}))
+	board, err := engine.Board(ctx, project.ID)
+	must(t, err)
+	if board.Tasks[run.TaskKey].Status != Review || board.Blocked[run.TaskKey] != finishedWorkReviewHold ||
+		board.Tasks[dependent].RunID != "" || gitMust(t, project.Path, "rev-parse", "HEAD") != run.Base {
+		t.Fatalf("the workspace review requirement did not hold the result: %+v", board.Blocked)
+	}
+
+	// A native single-folder Workspace setting updates the same folder override.
+	engine.reviewPolicyChanged.Store(false)
+	must(t, engine.syncReviewPolicy(ctx, reviewPolicyUpdate{
+		ReviewDefault: &optional, ReviewFolders: []projectPreferenceUpdate{{Path: project.Path, Folder: &optional}},
+	}))
+	if !engine.reviewPolicyChanged.Swap(false) {
+		t.Fatal("the changed policy did not request finished-work review")
+	}
+	engine.reviewFinishedWork(ctx)
+	state := readState(t, engine.store)
+	accepted := state.Runs[run.ID]
+	if state.Tasks[run.TaskKey].Status != Done || accepted.Integration != commit ||
+		accepted.Handoff != "The worker verified the result." || len(prerequisites(state, state.Tasks[dependent])) != 0 {
+		t.Fatalf("the updated policy did not accept the verified result and release its successor: %+v", accepted)
+	}
 }
 
 func TestAutomaticApprovalIntegratesRepairsAndReleasesSuccessor(t *testing.T) {

@@ -61,6 +61,10 @@
           "type": "boolean", "default": true, "scope": "resource",
           "description": "Require an approval before accepting finished work. When disabled, the runner can accept verified results from managed task sessions. Outstanding requests and required human sign-off still appear in Review."
         },
+        "agentDashboard.maximumConcurrentProjectAgents": {
+          "type": "integer", "minimum": 0, "default": 0, "scope": "resource",
+          "description": "Maximum number of managed task agents per project. Use 0 to share the runner's capacity. Workspace and folder settings can override the User default."
+        },
         "agentDashboard.codexExecutable": {
           "type": "string", "default": "", "scope": "machine",
           "description": "Path to the installed Codex CLI. Restart the dashboard runner after changing this value."

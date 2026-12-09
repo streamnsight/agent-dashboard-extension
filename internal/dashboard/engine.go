@@ -1,3 +1,6 @@
+// Copyright (c) 2020-2022 Oracle and/or its affiliates. All rights reserved.
+// Licensed under the Universal Permissive License v 1.0 as shown at http://oss.oracle.com/licenses/upl.
+
 package dashboard
 
 import (
@@ -10,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -29,13 +33,14 @@ const (
 )
 
 type Engine struct {
-	store      *Store
-	providers  map[string]Provider
-	notify     chan struct{}
-	running    sync.WaitGroup
-	planningMu sync.Mutex
-	approvalMu sync.Mutex
-	executable string
+	store               *Store
+	providers           map[string]Provider
+	notify              chan struct{}
+	running             sync.WaitGroup
+	planningMu          sync.Mutex
+	approvalMu          sync.Mutex
+	executable          string
+	reviewPolicyChanged atomic.Bool
 }
 
 func NewEngine(store *Store, paths ProviderConfig) *Engine {
@@ -68,6 +73,9 @@ func (e *Engine) Loop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-e.notify:
+			if e.reviewPolicyChanged.Swap(false) {
+				e.reviewFinishedWork(ctx)
+			}
 			e.dispatch(ctx)
 		case <-ticker.C:
 			e.reconcile(ctx)
@@ -117,6 +125,10 @@ func (e *Engine) reconcile(ctx context.Context) {
 	}
 	e.confirmApprovalRepairs(ctx)
 	e.confirmCoordination(ctx)
+	e.reviewFinishedWork(ctx)
+}
+
+func (e *Engine) reviewFinishedWork(ctx context.Context) {
 	e.resolveProjectReviews(ctx)
 	e.acceptFinishedWork(ctx)
 }
@@ -131,20 +143,20 @@ func (e *Engine) dispatch(ctx context.Context) {
 		e.stopAtTokenLimit(ctx, state)
 		return
 	}
-	if !state.Settings.DispatchEnabled || remainingCapacity(state) == 0 {
+	if remainingCapacity(state) == 0 {
 		return
 	}
 	var claims []Run
 	var coordinators []coordinationDispatch
 	err = e.store.Change(ctx, func(state *State) error {
-		if !state.Settings.DispatchEnabled {
-			return nil
-		}
+		available := remainingCapacity(*state)
+		workers := countProjectWorkers(*state)
 		var ready []*Task
 		for _, task := range state.Tasks {
 			run := state.Runs[task.RunID]
-			if queuedApprovalRepair(*state, task) || (taskReady(*state, task) && !needsAssignment(*state, task)) ||
-				(run != nil && run.Phase == phasePaused && pausedWorkerHold(*state, task, run) == "") {
+			slots := workers[task.ProjectID]
+			if queuedApprovalRepair(*state, task, slots) || (taskReady(*state, task) && !needsAssignment(*state, task)) ||
+				(run != nil && run.Phase == phasePaused && pausedWorkerHold(*state, task, run, slots) == "") {
 				ready = append(ready, task)
 			}
 		}
@@ -157,25 +169,37 @@ func (e *Engine) dispatch(ctx context.Context) {
 			}
 			return strings.Compare(a.Key, b.Key)
 		})
-		for _, task := range ready[:min(len(ready), remainingCapacity(*state))] {
+		for _, task := range ready {
+			if available == 0 {
+				break
+			}
 			run := state.Runs[task.RunID]
-			if run != nil && run.Phase == phasePaused {
+			slots := workers[task.ProjectID]
+			if projectStartHold(*state, slots, task, run) != "" {
+				continue
+			}
+			if projectAgentLimit(*state, task.ProjectID) > 0 {
+				if assignedWorker(*state, task, run) {
+					slots.assigned--
+				}
+				slots.inUse++
+				workers[task.ProjectID] = slots
+			}
+			switch {
+			case run != nil && run.Phase == phasePaused:
 				run.Phase, run.Updated = phaseStarting, nowMillis()
-				claims = append(claims, *run)
-				continue
-			}
-			if task.ReviewKind == "repair" {
+			case task.ReviewKind == "repair":
 				run.Phase = phaseRepairStarting
-				claims = append(claims, *run)
-				continue
+			default:
+				run, err = e.prepareClaim(state, task)
+				if err != nil {
+					return err
+				}
+				run.Phase, run.Updated, run.StartRequested = phasePreparing, nowMillis(), false
+				task.RunID, task.Reason = run.ID, "Preparing the task worktree"
 			}
-			run, err = e.prepareClaim(state, task)
-			if err != nil {
-				return err
-			}
-			run.Phase, run.Updated, run.StartRequested = phasePreparing, nowMillis(), false
-			task.RunID, task.Reason = run.ID, "Preparing the task worktree"
 			claims = append(claims, *run)
+			available--
 		}
 		coordinators, err = e.reserveCoordination(state)
 		return err
@@ -270,8 +294,7 @@ func activeCounts(state State) (running, waiting, occupied int) {
 		session := state.Sessions[key]
 		confirmingPause := run.Phase == phaseActive && run.ProjectPauseTurn != "" &&
 			(session == nil || session.taskStatus() == SessionUnknown)
-		if !counted[key] && (run.Phase == phasePreparing || run.Phase == phaseStarting ||
-			run.Phase == phaseRepairStarting || confirmingPause) {
+		if !counted[key] && (workerStartReserved(run) || confirmingPause) {
 			running++
 		}
 	}
@@ -313,6 +336,10 @@ func (e *Engine) launch(ctx context.Context, run Run) {
 	project := *state.Projects[task.ProjectID]
 	if project.Paused {
 		e.launchIssue(run, &HoldError{Kind: "deferred", Reason: projectPausedReason})
+		return
+	}
+	if reason := projectStartHold(state, countProjectWorkers(state)[task.ProjectID], task, state.Runs[run.ID]); reason != "" {
+		e.launchIssue(run, &HoldError{Kind: "deferred", Reason: reason})
 		return
 	}
 	head, err := integrationHead(ctx, project)
@@ -441,11 +468,14 @@ func authorizeWorker(state State, run Run) error {
 	stored, task := state.Runs[run.ID], state.Tasks[run.TaskKey]
 	_, _, occupied := activeCounts(state)
 	if stored == nil || task == nil || task.RunID != run.ID || state.Projects[task.ProjectID] == nil ||
-		state.Projects[task.ProjectID].Paused || !state.Settings.DispatchEnabled || !state.Providers[run.Agent].Ready ||
+		state.Projects[task.ProjectID].Paused || !state.Providers[run.Agent].Ready ||
 		occupied > state.Settings.MaxConcurrent || stored.Phase != phaseStarting || stored.StartRequested ||
 		task.Status != TODO || !task.Published || !run.Spec.equal(task.Spec) || len(prerequisites(state, task)) != 0 ||
 		!slices.Equal(run.Prerequisites, prerequisiteResults(state, task)) || state.tokenBudgetHold(run.Agent) != "" {
 		return &HoldError{Kind: "deferred", Reason: "The task is no longer eligible for automatic dispatch"}
+	}
+	if reason := projectStartHold(state, countProjectWorkers(state)[task.ProjectID], task, stored); reason != "" {
+		return &HoldError{Kind: "deferred", Reason: reason}
 	}
 	return nil
 }
@@ -577,6 +607,7 @@ func (e *Engine) Board(ctx context.Context, projectID string) (Board, error) {
 	var occupied int
 	board.Running, board.Waiting, occupied = activeCounts(state)
 	board.Available = max(0, state.Settings.MaxConcurrent-occupied)
+	workers := countProjectWorkers(state)
 	for id, project := range state.Projects {
 		if project.Paused && project.coordinationTurn() != nil {
 			board.ProjectPausing[id] = "Waiting for the pinned Planning Chat to finish its managed turn"
@@ -589,14 +620,23 @@ func (e *Engine) Board(ctx context.Context, projectID string) (Board, error) {
 		}
 		run := state.Runs[task.RunID]
 		project := state.Projects[task.ProjectID]
+		slots := workers[task.ProjectID]
 		if reason, openPlanning := projectReviewHold(state, task, run, project); reason != "" {
 			board.Blocked[key], board.ReviewInPlanning[key] = reason, openPlanning
 		}
 		if repair := run.currentRepair(); repair != nil && repair.State != repairFinished &&
 			task.Status != Done && task.ReviewKind != "input" {
-			board.Blocked[key] = repair.outcome(state, task, run).Reason
-			if queuedApprovalRepair(state, task) {
+			board.Blocked[key] = repair.outcome(state, task, run, slots).Reason
+			if queuedApprovalRepair(state, task, slots) {
 				board.Ready++
+			}
+		}
+		if task.Status == Review && task.ReviewKind == "final" && run != nil && !run.Imported && board.Blocked[key] == "" {
+			switch {
+			case run.CompletionIssue != "":
+				board.Blocked[key] = run.CompletionIssue
+			case project != nil && !project.Paused && requiresFinishedWorkReview(state, project):
+				board.Blocked[key] = finishedWorkReviewHold
 			}
 		}
 		if project != nil && project.Paused && task.Status != Done && (run == nil || !run.Imported) {
@@ -608,12 +648,9 @@ func (e *Engine) Board(ctx context.Context, projectID string) (Board, error) {
 				board.Blocked[key] = projectPausedReason + " · " + activity
 			} else if task.ReviewKind != "input" && board.Blocked[key] == "" {
 				board.Blocked[key] = projectPausedReason
-				if task.ReviewKind == "final" && run != nil && run.CompletionIssue != "" {
-					board.Blocked[key] = run.CompletionIssue
-				}
 			}
 		} else if run != nil && run.Phase == phasePaused {
-			reason := pausedWorkerHold(state, task, run)
+			reason := pausedWorkerHold(state, task, run, slots)
 			if reason == "" && board.Available == 0 {
 				reason = "Ready · waiting for a slot"
 			}
@@ -622,7 +659,8 @@ func (e *Engine) Board(ctx context.Context, projectID string) (Board, error) {
 			board.Blocked[key] = projectPauseActivity(state, run)
 		}
 		if task.Status == TODO {
-			if taskReady(state, task) {
+			limitHold := projectStartHold(state, slots, task, run)
+			if taskReady(state, task) && limitHold == "" {
 				board.Ready++
 			}
 			agent := ""
@@ -636,12 +674,14 @@ func (e *Engine) Board(ctx context.Context, projectID string) (Board, error) {
 				board.Blocked[key] = task.Spec.Hold
 			case len(blockedBy) > 0:
 				board.Blocked[key] = "Waiting for " + strings.Join(blockedBy, ", ")
+			case project != nil && project.Paused:
+				board.Blocked[key] = projectPausedReason
 			case agent != "" && budgetHold != "":
 				board.Blocked[key] = budgetHold
+			case project != nil && limitHold != "":
+				board.Blocked[key] = limitHold
 			case task.Reason != "":
 				board.Blocked[key] = task.Reason
-			case !state.Settings.DispatchEnabled:
-				board.Blocked[key] = "Ready · dispatch paused"
 			case agent != "" && !state.Providers[agent].Ready:
 				board.Blocked[key] = firstNonempty(state.Providers[agent].Reason, "Checking agent sign-in")
 			case needsAssignment(state, task):
@@ -696,7 +736,7 @@ func (e *Engine) accept(ctx context.Context, key string, review acceptance) erro
 		if repair := run.currentRepair(); review.Approve && repair != nil && (review.RunID == "" || review.RunID == run.ID) {
 			if repair.State != repairFinished && (review.RunUpdated == nil ||
 				*review.RunUpdated == repair.ReviewUpdated || *review.RunUpdated == run.Updated) {
-				return repair.outcome(state, task, run)
+				return repair.outcome(state, task, run, countProjectWorkers(state)[task.ProjectID])
 			}
 			if review.RunUpdated == nil {
 				return errors.New("review the corrected run before approving")
@@ -722,8 +762,11 @@ func (e *Engine) accept(ctx context.Context, key string, review acceptance) erro
 		if !automaticReviewCandidate(state, task, run) {
 			return errCompletionChanged
 		}
+		if task.Spec.Hold != "" {
+			return errors.New(task.Spec.Hold)
+		}
 		if !currentPrerequisites(state, task, run) {
-			return errors.New("The task is held or its accepted prerequisites changed. Review this run against the current plan.")
+			return errors.New("The accepted prerequisites changed. Review this run against the current plan.")
 		}
 	}
 	proof, err := e.approvalProjectReview(ctx, state, task, run, project, review)
@@ -895,7 +938,7 @@ func (e *Engine) accept(ctx context.Context, key string, review acceptance) erro
 				if planning != nil && (planning.Input.pending() || planning.Status == SessionWaiting) {
 					return errors.New("answer the pending request in the pinned Planning Chat before approving")
 				}
-				if automatic && (requiresFinishedWorkReview(*state, currentProject) || !state.Settings.DispatchEnabled ||
+				if automatic && (requiresFinishedWorkReview(*state, currentProject) ||
 					currentProject.CodexApprovalReviewer != review.projectReviewer || !currentTaskDefinition(*state, current, stored) ||
 					planning == nil || !finishedSession(*planning)) {
 					return errCompletionChanged

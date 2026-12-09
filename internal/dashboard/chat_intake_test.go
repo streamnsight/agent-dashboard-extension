@@ -1,3 +1,6 @@
+// Copyright (c) 2020-2022 Oracle and/or its affiliates. All rights reserved.
+// Licensed under the Universal Permissive License v 1.0 as shown at http://oss.oracle.com/licenses/upl.
+
 package dashboard
 
 import (
@@ -31,7 +34,10 @@ func TestChatIntakeFromAnExistingChat(t *testing.T) {
 	must(t, os.Mkdir(subfolder, 0o700))
 	engine, codex, _ := simulatedEngine(store)
 	session := Session{Agent: CodexAgent, ID: intakeThread, CWD: subfolder, Status: SessionActive, Title: "Existing project conversation"}
-	must(t, store.Change(ctx, func(state *State) error { return recordObservation(state, session, project.ID) }))
+	must(t, store.Change(ctx, func(state *State) error {
+		state.Projects[project.ID].Paused = true
+		return recordObservation(state, session, project.ID)
+	}))
 	api := &localAPI{engine: engine}
 	request := apiRequest{Action: "chatIntake", Path: subfolder, SessionID: intakeThread}
 	raw, err := api.invoke(ctx, request)
@@ -72,7 +78,7 @@ func TestChatIntakeFromAnExistingChat(t *testing.T) {
 	runCycle(t, engine)
 	board, err := engine.Board(ctx, project.ID)
 	must(t, err)
-	if len(board.Tasks) != 4 || board.Blocked[hold.Key] != hold.Spec.Hold || board.Ready != 3 {
+	if len(board.Tasks) != 4 || !board.Projects[project.ID].Paused || board.Blocked[hold.Key] != hold.Spec.Hold || board.Ready != 0 {
 		t.Fatalf("incorrect board after capture: %+v", board)
 	}
 	for _, receipt := range []Task{first, bug, check, hold} {
@@ -112,7 +118,7 @@ func TestChatIntakeFromAnExistingChat(t *testing.T) {
 	if got := raw.(chatIntakeResult); len(got.Cards) != 4 || !reflect.DeepEqual(before, readState(t, store)) {
 		t.Fatalf("status changed the plan or queued another card: %+v", got)
 	}
-	must(t, engine.Settings(ctx, Settings{MaxConcurrent: 5, DispatchEnabled: true}))
+	must(t, engine.SetProjectPaused(ctx, project.ID, false))
 	runCycle(t, engine)
 	if codex.starts != 4 {
 		t.Fatalf("expected four scheduleable requests, got %d runs", codex.starts)
@@ -207,7 +213,7 @@ func TestChatIntakeAdoptionAndManagedWorktreeRouting(t *testing.T) {
 	plan := filepath.Join(project.Path, "PLAN.md")
 	write(t, plan, "## Tasks\n"+taskMarkdown("APP-01", "none", CodexAgent))
 	publishTestPlan(t, store, project)
-	must(t, engine.Settings(ctx, Settings{MaxConcurrent: 1, DispatchEnabled: true}))
+	must(t, engine.Settings(ctx, Settings{MaxConcurrent: 1}))
 	runCycle(t, engine)
 	state := readState(t, store)
 	run := state.Runs[state.Tasks[projectTaskKey(project.ID, "APP-01")].RunID]

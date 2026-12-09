@@ -1,3 +1,6 @@
+// Copyright (c) 2020-2022 Oracle and/or its affiliates. All rights reserved.
+// Licensed under the Universal Permissive License v 1.0 as shown at http://oss.oracle.com/licenses/upl.
+
 package dashboard
 
 import (
@@ -13,10 +16,12 @@ import (
 )
 
 type ServerOptions struct {
-	DataDir    string
-	Executable string
-	Codex      string
-	Claude     string
+	DataDir         string
+	Executable      string
+	Codex           string
+	Claude          string
+	ReplaceIdentity string
+	ReplaceVersion  string
 }
 
 type Runtime struct {
@@ -42,7 +47,7 @@ func Serve(ctx context.Context, options ServerOptions) error {
 	if err != nil {
 		return err
 	}
-	lock, err := runnerplatform.LockRunner(dataDir)
+	lock, err := lockRunnerForServe(ctx, dataDir, socketDir, options)
 	if err != nil {
 		return err
 	}
@@ -216,6 +221,8 @@ func (api *localAPI) invoke(ctx context.Context, in apiRequest) (any, error) {
 		return nil, e.resetTokenBudget(ctx)
 	case "planning":
 		return e.Planning(ctx, in.ProjectID, in.Agent, in.SessionID, in.Instructions, in.Replace)
+	case "codexPlanningSession":
+		return e.codexPlanningSession(ctx, in.ProjectID, in.SessionID)
 	case "planningChoices":
 		return e.SessionsForPlanning(ctx, in.ProjectID, in.Path)
 	case "details":

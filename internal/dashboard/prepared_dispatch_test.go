@@ -1,3 +1,6 @@
+// Copyright (c) 2020-2022 Oracle and/or its affiliates. All rights reserved.
+// Licensed under the Universal Permissive License v 1.0 as shown at http://oss.oracle.com/licenses/upl.
+
 package dashboard
 
 import (
@@ -13,14 +16,11 @@ func TestPreparedDispatchRechecksBoardBeforeStartingProvider(t *testing.T) {
 		afterAuthorization bool
 		modify             func(context.Context, *Engine, Project) error
 	}{
-		{"pause", false, func(ctx context.Context, e *Engine, _ Project) error {
-			return e.Settings(ctx, Settings{MaxConcurrent: 1, DispatchEnabled: false})
-		}},
 		{"project paused", false, func(ctx context.Context, e *Engine, project Project) error {
 			return e.SetProjectPaused(ctx, project.ID, true)
 		}},
-		{"pause after authorization", true, func(ctx context.Context, e *Engine, _ Project) error {
-			return e.Settings(ctx, Settings{MaxConcurrent: 1, DispatchEnabled: false})
+		{"pause after authorization", true, func(ctx context.Context, e *Engine, project Project) error {
+			return e.SetProjectPaused(ctx, project.ID, true)
 		}},
 		{"outside session fills last slot", false, func(ctx context.Context, e *Engine, project Project) error {
 			return e.applySnapshot(ctx, providerSnapshot{agent: ClaudeAgent, sessions: []Session{{
@@ -54,7 +54,7 @@ func TestPreparedDispatchRechecksBoardBeforeStartingProvider(t *testing.T) {
 			engine.providers[CodexAgent] = &firstBindChange{Provider: codex, after: scenario.afterAuthorization, change: func(ctx context.Context) error {
 				return scenario.modify(ctx, engine, project)
 			}}
-			must(t, engine.Settings(ctx, Settings{MaxConcurrent: 1, DispatchEnabled: true}))
+			must(t, engine.Settings(ctx, Settings{MaxConcurrent: 1}))
 			runCycle(t, engine)
 			state := readState(t, store)
 			task := state.Tasks[projectTaskKey(project.ID, "APP-01")]
@@ -70,7 +70,7 @@ func TestPreparedDispatchRechecksBoardBeforeStartingProvider(t *testing.T) {
 			}
 			engine.providers[CodexAgent] = codex
 			must(t, engine.SetProjectPaused(ctx, project.ID, false))
-			must(t, engine.Settings(ctx, Settings{MaxConcurrent: 2, DispatchEnabled: true}))
+			must(t, engine.Settings(ctx, Settings{MaxConcurrent: 2}))
 			must(t, engine.applySnapshot(ctx, providerSnapshot{agent: CodexAgent, health: ProviderHealth{Ready: true}}))
 			// Dispatch without updating inventory so the manually started session still occupies its slot.
 			engine.dispatch(ctx)
@@ -91,7 +91,7 @@ func TestPausedPreparedCodexRetryDoesNotSendAnotherTurn(t *testing.T) {
 	write(t, filepath.Join(project.Path, "PLAN.md"), "## Tasks\n"+taskMarkdown("APP-01", "none", "codex"))
 	publishTestPlan(t, store, project)
 	engine, codex, _ := simulatedEngine(store)
-	must(t, engine.Settings(ctx, Settings{MaxConcurrent: 1, DispatchEnabled: true}))
+	must(t, engine.Settings(ctx, Settings{MaxConcurrent: 1}))
 	runCycle(t, engine)
 	taskKey := projectTaskKey(project.ID, "APP-01")
 	var prepared Run
@@ -101,14 +101,14 @@ func TestPausedPreparedCodexRetryDoesNotSendAnotherTurn(t *testing.T) {
 		run.Phase = phasePreparing
 		task.Status = TODO
 		state.Sessions[sessionKey(run.Agent, run.SessionID)].Status = SessionIdle
-		state.Settings.DispatchEnabled = false
 		prepared = *run
 		return nil
 	}))
+	must(t, engine.SetProjectPaused(ctx, project.ID, true))
 	must(t, prepareWorktree(ctx, project, prepared))
 	engine.launch(ctx, prepared)
 	if codex.replied != "" || readState(t, store).Tasks[taskKey].Status != TODO {
-		t.Fatal("an existing session received another turn while dispatch was paused")
+		t.Fatal("an existing session received another turn while the project was paused")
 	}
 }
 

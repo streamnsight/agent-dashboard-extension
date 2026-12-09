@@ -1,3 +1,6 @@
+// Copyright (c) 2020-2022 Oracle and/or its affiliates. All rights reserved.
+// Licensed under the Universal Permissive License v 1.0 as shown at http://oss.oracle.com/licenses/upl.
+
 package dashboard
 
 import (
@@ -59,8 +62,12 @@ func OpenStore(dataDir string) (*Store, error) {
 		return nil, err
 	}
 	store := &Store{dataDir: dataDir, db: db}
-	state, err := store.Read(context.Background())
-	if err != nil {
+	var state State
+	// Persist any legacy dispatch hold before exposing the store to the runner.
+	if err := store.Change(context.Background(), func(loaded *State) error {
+		state = *loaded
+		return nil
+	}); err != nil {
 		_ = db.Close()
 		return nil, err
 	}
@@ -76,9 +83,29 @@ func (s *Store) Read(ctx context.Context) (State, error) {
 	if err != nil {
 		return State{}, err
 	}
+	return decodeStoredState(payload)
+}
+
+func decodeStoredState(payload []byte) (State, error) {
 	state := initialState()
-	err = json.Unmarshal(payload, &state)
-	return state, err
+	stored := struct {
+		*State
+		Settings struct {
+			*Settings
+			DispatchEnabled *bool `json:"dispatchEnabled"`
+		} `json:"settings"`
+	}{State: &state}
+	stored.Settings.Settings = &state.Settings
+	if err := json.Unmarshal(payload, &stored); err != nil {
+		return State{}, err
+	}
+	// The old field is absent after the first write with the new Settings type.
+	if stored.Settings.DispatchEnabled != nil && !*stored.Settings.DispatchEnabled {
+		for _, project := range state.Projects {
+			project.setPaused(true)
+		}
+	}
+	return state, nil
 }
 
 func (s *Store) Change(ctx context.Context, fn func(*State) error) error {
@@ -97,8 +124,8 @@ func (s *Store) change(ctx context.Context, fn func(*State, *sql.Tx) error) erro
 	if err := tx.QueryRowContext(ctx, "SELECT payload FROM dashboard_state WHERE id = 1").Scan(&before); err != nil {
 		return err
 	}
-	state := initialState()
-	if err := json.Unmarshal(before, &state); err != nil {
+	state, err := decodeStoredState(before)
+	if err != nil {
 		return err
 	}
 	if err := fn(&state, tx); err != nil {

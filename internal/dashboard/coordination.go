@@ -1,3 +1,6 @@
+// Copyright (c) 2020-2022 Oracle and/or its affiliates. All rights reserved.
+// Licensed under the Universal Permissive License v 1.0 as shown at http://oss.oracle.com/licenses/upl.
+
 package dashboard
 
 import (
@@ -128,6 +131,7 @@ func (e *Engine) reserveCoordination(state *State) ([]coordinationDispatch, erro
 		state.tokenBudgetHold(CodexAgent) != "" || remainingCapacity(*state) == 0 {
 		return nil, nil
 	}
+	workers := countProjectWorkers(*state)
 	work := map[string][]*Task{}
 	for _, task := range state.Tasks {
 		if project := state.Projects[task.ProjectID]; project.coordinates() && !project.Paused {
@@ -145,6 +149,10 @@ func (e *Engine) reserveCoordination(state *State) ([]coordinationDispatch, erro
 		if project.coordinationTurn() != nil || planningChatHold(session) != "" {
 			continue
 		}
+		if limit := projectAgentLimit(*state, id); limit > 0 {
+			slots := workers[id]
+			capacity = min(capacity, max(0, limit-slots.inUse-slots.assigned))
+		}
 		dispatch := coordinationDispatch{Project: *project, Session: *session}
 		events := map[string]string{}
 		hasNewEvent := false
@@ -156,6 +164,9 @@ func (e *Engine) reserveCoordination(state *State) ([]coordinationDispatch, erro
 			}
 			unseen := project.Coordination == nil || project.Coordination.Seen[key] != version
 			if key == queueEvent(task.Spec.ID) {
+				if capacity == 0 {
+					continue
+				}
 				dispatch.Cards = append(dispatch.Cards, task)
 			} else if unseen {
 				dispatch.Handoffs = append(dispatch.Handoffs, task)
@@ -215,10 +226,18 @@ func (e *Engine) claimAssignment(ctx context.Context, directory, sessionID, turn
 			if version == "" || task == nil {
 				return errors.New("choose a card offered in this Planning Chat turn")
 			}
+			if limit := projectAgentLimit(*state, project.ID); limit > 0 {
+				slots := countProjectWorkers(*state)[project.ID]
+				if reason := projectLimitHold(limit, slots.inUse+slots.assigned); reason != "" {
+					delete(project.Coordination.Seen, queueEvent(taskID))
+					receipt.Status = reason
+					return nil
+				}
+			}
 			if len(turn.Claims) >= turn.Limit {
 				return errors.New("this Planning Chat turn has assigned its available slots")
 			}
-			if !state.Settings.DispatchEnabled || state.tokenBudgetHold(CodexAgent) != "" || !taskReady(*state, task) ||
+			if state.tokenBudgetHold(CodexAgent) != "" || !taskReady(*state, task) ||
 				!needsAssignment(*state, task) || assignmentVersion(*state, task) != version {
 				delete(project.Coordination.Seen, queueEvent(taskID))
 				receipt.Status = "held · the card must become eligible again"
@@ -290,6 +309,15 @@ Use decision "integrate" if the result passes. Provide the full verified commit,
 }
 
 func (t coordinationTurn) marker() string { return "Agent Dashboard assignment " + t.ID }
+
+func forgetUnclaimedAssignments(current *projectCoordination, turn *coordinationTurn) {
+	for event, version := range turn.Events {
+		taskID, assignment := strings.CutPrefix(event, queueEvent(""))
+		if assignment && turn.Claims[taskID] == "" && current.Seen[event] == version {
+			delete(current.Seen, event)
+		}
+	}
+}
 
 func projectAgentCommand(executable, dataDir, action, turnID string) string {
 	quote := func(value string) string { return "'" + strings.ReplaceAll(value, "'", "'\"'\"'") + "'" }

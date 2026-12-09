@@ -1,3 +1,6 @@
+// Copyright (c) 2020-2022 Oracle and/or its affiliates. All rights reserved.
+// Licensed under the Universal Permissive License v 1.0 as shown at http://oss.oracle.com/licenses/upl.
+
 'use strict';
 
 const assert = require('node:assert/strict');
@@ -7,7 +10,8 @@ const vscode = require('vscode');
 const { Runner } = require('../extension/runner');
 const {
   verifyBoardRouting, verifyChatIntakeWorkbench, verifyPackageSmoke, verifyWorkerInputWorkbench,
-  verifyProjectRunWorkbench, verifyWorkbench, verifyPlanningReopen, verifyReviewPolicy, verifyReviewWorktree, until, importedFixtureId
+  verifyProjectRunWorkbench, verifyProjectAgentLimit, verifyWorkbench, verifyPlanningReopen,
+  verifyPlanningChatFailure, verifyReviewPolicy, verifyReviewWorktree, until, importedFixtureId
 } = require('./workbench');
 
 async function run() {
@@ -24,7 +28,10 @@ async function run() {
   const scope = process.env.AGENT_DASHBOARD_TEST_SCOPE;
   const first = process.env.AGENT_DASHBOARD_TEST_FIRST;
   const second = process.env.AGENT_DASHBOARD_TEST_SECOND;
-  const runner = dashboard?.runner || new Runner(extension.extensionPath, () => ({}));
+  const runner = dashboard?.runner || new Runner(extension.extensionPath, () => {
+    const config = vscode.workspace.getConfiguration('agentDashboard');
+    return { codex: config.get('codexExecutable'), claude: config.get('claudeExecutable') };
+  });
   if (scope === 'launcher') {
     await verifyBoardRouting(runner, first, second, process.env.AGENT_DASHBOARD_TEST_WORKTREE);
     console.log('Agent Dashboard board routing passed');
@@ -35,16 +42,15 @@ async function run() {
     await verifyWorkerInputWorkbench(runner, first, runtime.codexSocket);
     return;
   }
+  if (scope === 'planningChat') {
+    const runtime = await vscode.commands.executeCommand('agentDashboard.startRunner');
+    await verifyPlanningChatFailure(runner, first, runtime);
+    console.log('Both boards reopened the pinned Codex Planning Chat after a terminal launch failure');
+    return;
+  }
   if (scope === 'packageSmoke') {
-    const originalPath = process.env.PATH;
-    // The installed extension and its runner can find Git, but no build tools.
-    process.env.PATH = process.env.AGENT_DASHBOARD_TEST_RUNTIME_PATH;
-    try {
-      await verifyPackageSmoke(runner, first, extension.packageJSON.version, process.env.AGENT_DASHBOARD_TEST_PREVIOUS_VERSION,
-        process.env.AGENT_DASHBOARD_TEST_UPGRADE_STATE);
-    } finally {
-      process.env.PATH = originalPath;
-    }
+    await verifyPackageSmoke(runner, first, extension.packageJSON.version,
+      JSON.parse(process.env.AGENT_DASHBOARD_TEST_PACKAGE_UPGRADE), process.env.AGENT_DASHBOARD_TEST_UPGRADE_STATE);
     console.log('Installed VSIX opened the board with Git and the native agent fixture');
     return;
   }
@@ -61,6 +67,10 @@ async function run() {
     await until(() => fs.access(pid(peer)).then(() => true, () => false), 'the second VS Code window did not connect to the runner');
     assert.equal(Number(await fs.readFile(pid(peer), 'utf8')), runtime.pid);
     console.log(`Agent Dashboard ${scope} shared the runner`);
+    return;
+  }
+  if (scope === 'projectAgentLimit') {
+    await verifyProjectAgentLimit(runner, first, second);
     return;
   }
   if (scope === 'projectRun' || scope === 'projectRunReopen') {
@@ -86,8 +96,11 @@ async function run() {
     assert.match(await fs.readFile(path.join(runtime.dataDir, 'GLOBAL_PLAN.md'), 'utf8'), /Outside test session/);
   } else if (process.env.AGENT_DASHBOARD_TEST_UPDATED_VERSION) {
     assert.equal(extension.packageJSON.version, process.env.AGENT_DASHBOARD_TEST_UPDATED_VERSION);
-    const runtime = await vscode.commands.executeCommand('agentDashboard.startRunner');
-    assert.equal(runtime?.version, extension.packageJSON.version, 'the updated extension starts its bundled runner');
+    await until(async () => {
+      const runtime = await runner.health();
+      return runtime?.version === extension.packageJSON.version && runtime.pid > 0 &&
+        runtime.pid !== Number(process.env.AGENT_DASHBOARD_TEST_PREVIOUS_PID);
+    }, 'activation replaced the live runner with the exact VSIX version');
   } else {
     assert.ok(await runner.health(), 'the same runner remains connected after closing VS Code');
   }

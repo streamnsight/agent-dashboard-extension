@@ -1,3 +1,6 @@
+// Copyright (c) 2020-2022 Oracle and/or its affiliates. All rights reserved.
+// Licensed under the Universal Permissive License v 1.0 as shown at http://oss.oracle.com/licenses/upl.
+
 package dashboard
 
 import (
@@ -5,7 +8,6 @@ import (
 	"errors"
 	"log/slog"
 	"slices"
-	"strings"
 	"sync"
 	"time"
 )
@@ -20,25 +22,24 @@ func (e *Engine) SetProjectPaused(ctx context.Context, id string, paused bool) e
 		if project == nil {
 			return errors.New("project is unavailable")
 		}
-		project.Paused = paused
-		if turn := project.coordinationTurn(); paused && turn != nil {
-			if turn.Phase == coordinationReserved {
-				project.Coordination.Turn = nil
-				return nil
-			}
-			for event, version := range turn.Events {
-				taskID, assignment := strings.CutPrefix(event, queueEvent(""))
-				if assignment && turn.Claims[taskID] == "" && project.Coordination.Seen[event] == version {
-					delete(project.Coordination.Seen, event)
-				}
-			}
-		}
+		project.setPaused(paused)
 		return nil
 	})
 	if err == nil {
 		e.Signal()
 	}
 	return err
+}
+
+func (p *Project) setPaused(paused bool) {
+	p.Paused = paused
+	if turn := p.coordinationTurn(); paused && turn != nil {
+		if turn.Phase == coordinationReserved {
+			p.Coordination.Turn = nil
+		} else {
+			forgetUnclaimedAssignments(p.Coordination, turn)
+		}
+	}
 }
 
 func workerTurnMarker(run *Run) string { return "Agent Dashboard worker " + run.ID }
@@ -146,13 +147,11 @@ func (c *Codex) pauseWorker(ctx context.Context, run Run, session Session) error
 	return client.call(ctx, "turn/interrupt", map[string]string{"threadId": session.ID, "turnId": turn.ID}, nil)
 }
 
-func pausedWorkerHold(state State, task *Task, run *Run) string {
+func pausedWorkerHold(state State, task *Task, run *Run, slots projectWorkerSlots) string {
 	project := state.Projects[task.ProjectID]
 	switch {
 	case project == nil || project.Paused:
 		return projectPausedReason
-	case !state.Settings.DispatchEnabled:
-		return "Dispatch is paused"
 	case state.tokenBudgetHold(run.Agent) != "":
 		return state.tokenBudgetHold(run.Agent)
 	case !state.Providers[run.Agent].Ready:
@@ -170,7 +169,7 @@ func pausedWorkerHold(state State, task *Task, run *Run) string {
 	if session == nil || session.taskStatus() != SessionFailed || !session.TurnInterrupted || session.TurnID != run.ProjectPauseTurn {
 		return "Waiting for the original session"
 	}
-	return ""
+	return projectStartHold(state, slots, task, run)
 }
 
 func (e *Engine) resumePausedWorker(ctx context.Context, claim Run) {
@@ -187,10 +186,11 @@ func (e *Engine) sendPausedWorker(ctx context.Context, claim Run) error {
 		return err
 	}
 	task := state.Tasks[claim.TaskKey]
-	if task == nil || task.RunID != claim.ID || state.Runs[claim.ID].Phase != phaseStarting {
+	run := state.Runs[claim.ID]
+	if task == nil || task.RunID != claim.ID || run == nil || run.Phase != phaseStarting {
 		return &HoldError{Kind: "deferred", Reason: "The task's resume claim changed"}
 	}
-	if reason := pausedWorkerHold(state, task, &claim); reason != "" {
+	if reason := pausedWorkerHold(state, task, run, countProjectWorkers(state)[task.ProjectID]); reason != "" {
 		return &HoldError{Kind: "deferred", Reason: reason}
 	}
 	project := state.Projects[task.ProjectID]
@@ -222,7 +222,7 @@ func (e *Engine) sendPausedWorker(ctx context.Context, claim Run) error {
 				run.ProjectPauseTurn != claim.ProjectPauseTurn || run.SessionID != session.ID || occupied > state.Settings.MaxConcurrent {
 				return &HoldError{Kind: "deferred", Reason: "Waiting for the original session and a runner slot"}
 			}
-			if reason := pausedWorkerHold(*state, task, run); reason != "" {
+			if reason := pausedWorkerHold(*state, task, run, countProjectWorkers(*state)[task.ProjectID]); reason != "" {
 				return &HoldError{Kind: "deferred", Reason: reason}
 			}
 			run.StartRequested, run.Updated = true, nowMillis()

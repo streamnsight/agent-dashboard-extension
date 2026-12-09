@@ -1,3 +1,6 @@
+// Copyright (c) 2020-2022 Oracle and/or its affiliates. All rights reserved.
+// Licensed under the Universal Permissive License v 1.0 as shown at http://oss.oracle.com/licenses/upl.
+
 'use strict';
 
 const crypto = require('node:crypto');
@@ -44,6 +47,12 @@ async function runnerEndpoint(dataDir) {
   return socketPath(directory, info?.mode);
 }
 
+async function legacySocketIdentity(socket) {
+  const info = await fs.lstat(socket, { bigint: true });
+  if (!info.isSocket()) throw new Error('The previous runner socket is unavailable.');
+  return `socket:${info.dev}:${info.ino}:${info.mtimeNs}`;
+}
+
 async function installRunner(extensionPath, directory) {
   const binDir = path.join(directory, 'bin');
   await fs.mkdir(binDir, { recursive: true, mode: 0o700 });
@@ -53,13 +62,17 @@ async function installRunner(extensionPath, directory) {
   // Keep previous binaries available to running processes and saved hooks.
   const windows = process.platform === 'win32';
   const target = path.join(binDir, `agent-dashboard-runner-${hash}${windows ? '.exe' : ''}`);
-  if (await fs.access(target).then(() => true, () => false)) return target;
+  const matchesBundle = () => fs.readFile(target).then(installed => installed.equals(contents), error => {
+    if (error.code === 'ENOENT') return false;
+    throw error;
+  });
+  if (await matchesBundle()) return target;
   const temporary = `${target}.${crypto.randomUUID()}`;
   try {
     await fs.writeFile(temporary, contents, { flag: 'wx', mode: 0o600 });
     if (!windows) await fs.chmod(temporary, 0o700);
     await fs.rename(temporary, target).catch(async error => {
-      if (!windows || !await fs.access(target).then(() => true, () => false)) throw error;
+      if (!windows || !await matchesBundle()) throw error;
     });
   } finally {
     await fs.rm(temporary, { force: true });
@@ -84,5 +97,6 @@ function processRunning(pid) {
 }
 
 module.exports = {
-  codexBundle, dataDirectory, executableName, installRunner, processRunning, runnerEndpoint, socketPath, spawnRunner, supported, target
+  codexBundle, dataDirectory, executableName, installRunner, legacySocketIdentity, processRunning,
+  runnerEndpoint, socketPath, spawnRunner, supported, target
 };

@@ -1,3 +1,8 @@
+/*
+ * Copyright (c) 2020-2022 Oracle and/or its affiliates. All rights reserved.
+ * Licensed under the Universal Permissive License v 1.0 as shown at http://oss.oracle.com/licenses/upl.
+ */
+
 :root {
   color-scheme: light dark;
   --surface: var(--vscode-sideBar-background, #20232b);
@@ -38,12 +43,12 @@ textarea { min-height: 78px; resize: vertical; }
 .capacity { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-bottom: 20px; }
 .stat { display: flex; min-height: 50px; align-items: center; gap: 9px; background: var(--surface); border: 1px solid var(--line); border-radius: 7px; padding: 8px 12px; }
 .stat-value { font-size: 19px; line-height: 1; font-weight: 650; font-variant-numeric: tabular-nums; white-space: nowrap; }
-.stat-label, .dispatch { font-size: 11px; color: var(--muted); }
+.stat-label { font-size: 11px; color: var(--muted); }
 .stat.active .stat-value { color: var(--accent); }
 .stat.waiting .stat-value { color: var(--amber); }
-.dispatch { display: flex; gap: 7px; align-items: center; padding: 6px 3px 6px 8px; }
+.budget-hold { font-size: 11px; color: var(--amber); }
 .indicator { height: 7px; width: 7px; border-radius: 50%; flex: 0 0 7px; background: var(--muted); }
-.dispatch.enabled .indicator, .done .indicator { background: var(--green); }
+.done .indicator { background: var(--green); }
 .in_progress .indicator { background: var(--accent); }
 .review .indicator { background: var(--amber); }
 .providers { color: var(--muted); margin: -5px 0 17px; }
@@ -63,6 +68,12 @@ textarea { min-height: 78px; resize: vertical; }
 .planning-activity { font-size: 11px; color: var(--accent); padding-left: 3px; }
 .project-run-state { font-size: 11px; color: var(--green); }
 .project-run-state.held { color: var(--amber); }
+.project-run-control, .project-settings-control { display: grid; place-items: center; width: 28px; height: 28px; padding: 0; }
+.project-run-control { color: var(--green); }
+.project-run-control::before { content: ''; width: 11px; height: 12px; border-inline: 3px solid currentColor; }
+.project-run-control.held { color: var(--error); }
+.project-run-control.held::before { border: 0; background: currentColor; clip-path: polygon(0 0, 100% 50%, 0 100%); }
+.project-settings-control { font-size: 18px; line-height: 1; }
 .collapsed-counts { display: flex; flex-wrap: wrap; gap: 4px; margin-left: 3px; }
 .count { font-size: 11px; color: var(--muted); padding: 2px 5px; background: var(--inset); border-radius: 3px; }
 .count.in_progress { color: var(--accent); }
@@ -120,7 +131,7 @@ textarea { min-height: 78px; resize: vertical; }
 .ready { color: var(--green); margin-left: auto; }
 .settings-form, .reply { display: grid; gap: 8px; margin-top: 8px; }
 .settings-form label, .reply label { display: grid; gap: 4px; }
-.settings-form .check { display: flex; align-items: center; }
+.project-settings-actions { display: grid; justify-items: start; gap: 8px; }
 .settings-form button, .reply button { justify-self: start; }
 .request, .activity { border: 1px solid var(--line); border-radius: 6px; background: var(--panel); margin: 7px 0; padding: 7px; }
 .activity pre { margin: 4px 0 0; font: 11px/1.5 var(--vscode-editor-font-family, monospace); }
