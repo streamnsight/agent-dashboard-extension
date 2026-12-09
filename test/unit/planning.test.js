@@ -119,6 +119,54 @@ test('board navigation and Planning Chat route to the same registered project an
   assert.equal(requests.size, 0);
 });
 
+test('Global Board task details wait for the matching Project Board to load', async () => {
+  const { dashboard, project } = planningWindow();
+  const other = { id: 'other', path: path.join(project.path, 'other') };
+  const task = { key: `${project.id}:TEST-01`, projectId: project.id };
+  const otherTask = { key: `${other.id}:TEST-01`, projectId: other.id };
+  const projects = { [project.id]: project, [other.id]: other };
+  const state = { projects, tasks: { [task.key]: task }, runs: {} };
+  const source = { projectId: '', state: { projects, tasks: { ...state.tasks, [otherTask.key]: otherTask } } };
+  const target = { projectId: project.id, panel: { visible: true } };
+  const messages = [];
+  const requests = [];
+  dashboard.projectWindowRoot = async () => undefined;
+  dashboard.runner.queueWindowOpen = async (...args) => requests.push(args);
+  dashboard.openFolder = async directory => assert.equal(directory, project.path);
+  dashboard.open = async id => {
+    assert.equal(id, project.id);
+    return target;
+  };
+  dashboard.runner.call = async (method, params) => {
+    if (method === 'resolveProject') return Object.values(projects).find(candidate => candidate.path === params.path);
+    assert.equal(method, 'board');
+    assert.equal(params.projectId, project.id);
+    return state;
+  };
+  dashboard.post = async (connection, message) => {
+    assert.equal(connection, target);
+    messages.push(message);
+  };
+  dashboard.refreshAll = () => {};
+
+  await dashboard.onMessage(source, { type: 'details', taskKey: task.key });
+  assert.deepEqual(requests, [['board', project.path, { projectId: project.id, taskKey: task.key }]]);
+  dashboard.runner.takeWindowOpen = async () => requests.shift()[2];
+  await dashboard.resumeWindowOpen('board', project.path);
+  assert.equal(messages.some(message => message.type === 'details'), false);
+  await dashboard.onMessage(target, { type: 'ready' });
+  assert.deepEqual(messages.filter(message => message.open).map(message => message.key), [task.key]);
+
+  await dashboard.onMessage(target, { type: 'details', taskKey: task.key });
+  assert.deepEqual(messages.filter(message => message.open).map(message => message.key), [task.key, task.key]);
+  assert.deepEqual(requests, []);
+
+  dashboard.runner.takeWindowOpen = async () => ({ projectId: project.id, taskKey: otherTask.key });
+  await dashboard.resumeWindowOpen('board', project.path);
+  assert.equal(messages.at(-1).type, 'error');
+  assert.equal(messages.some(message => message.key === otherTask.key), false);
+});
+
 test('a selected window reload reopens the exact pin when the sidebar bridge is ready', async t => {
   for (const [name, workspaceFile] of [['bare folder', undefined], ['single-folder .code-workspace', 'Project.code-workspace']]) {
     await t.test(name, async () => {

@@ -4,6 +4,7 @@
 'use strict';
 
 const assert = require('node:assert/strict');
+const { existsSync, readFileSync } = require('node:fs');
 const fs = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
@@ -19,22 +20,22 @@ const run = promisify(execFile);
 
 async function main() {
   const flags = ['launcher', 'chat-intake', 'package-smoke', 'review-policy', 'worker-input', 'project-run',
-    'project-agent-limit', 'project-activity', 'planning-chat', 'plan-review'];
+    'project-complete', 'project-agent-limit', 'project-activity', 'planning-chat', 'plan-review'];
   const { values, positionals } = parseArgs({
     options: Object.fromEntries(flags.map(flag => [flag, { type: 'boolean' }])),
     allowPositionals: true
   });
   const { launcher, 'chat-intake': chatIntake, 'package-smoke': smoke, 'review-policy': reviewPolicy,
-    'worker-input': workerInput, 'project-run': projectRun, 'project-agent-limit': projectAgentLimit,
+    'worker-input': workerInput, 'project-run': projectRun, 'project-complete': projectComplete, 'project-agent-limit': projectAgentLimit,
     'project-activity': projectActivity, 'planning-chat': planningChat, 'plan-review': planReview } = values;
   const selectedModes = Object.values(values).filter(Boolean).length;
   if (selectedModes > 1 ||
       positionals.length > (launcher || chatIntake || reviewPolicy ? 1 : 2) ||
       (smoke && !positionals.length) || (planReview && positionals.length !== 1) ||
-      ((workerInput || projectRun || projectAgentLimit || projectActivity || planningChat) && positionals.length)) {
+      ((workerInput || projectRun || projectComplete || projectAgentLimit || projectActivity || planningChat) && positionals.length)) {
     throw new Error(`Usage: test/run-vscode.js [--${flags.join(' | --')}] [initial.vsix] [update.vsix]`);
   }
-  const useCodexFixture = launcher || workerInput || planningChat || reviewPolicy || !selectedModes;
+  const useCodexFixture = launcher || workerInput || planningChat || reviewPolicy || projectComplete || !selectedModes;
   const [initialPackage, updatePackage] = positionals.map(filename => path.resolve(filename));
   const windows = process.platform === 'win32';
   const root = await fs.mkdtemp(path.join(windows ? os.tmpdir() : '/tmp', 'agent-dashboard-vscode-'));
@@ -90,6 +91,12 @@ async function main() {
         '-c', 'commit.gpgsign=false', 'commit', '-m', 'Initialize project']);
       git(first, ['worktree', 'add', '-b', 'test/worktree', worktree]);
       await fs.mkdir(second, { recursive: true });
+      git(second, ['init', '-b', 'main']);
+      git(second, ['config', 'user.name', 'Dashboard test']);
+      git(second, ['config', 'user.email', 'dashboard-test@example.invalid']);
+      git(second, ['-c', 'commit.gpgsign=false', 'commit', '--allow-empty', '-m', 'Initialize project']);
+      await fs.copyFile(path.join(__dirname, 'fixtures', 'claude.js'), claude);
+      await fs.chmod(claude, 0o700);
       await fs.writeFile(master, JSON.stringify({ folders: [{ path: first }] }));
       await fs.cp(path.join(__dirname, 'fixtures', 'codex-sidebar'), sidebarFixture, { recursive: true });
       await fs.copyFile(path.join(sourcePath, 'media', 'activity-bar.svg'), path.join(sidebarFixture, 'icon.svg'));
@@ -122,6 +129,7 @@ async function main() {
     const scopes = smoke ? [['packageSmoke', first]] : launcher ? [['launcher', master]] : planningChat ? [['planningChat', master]] :
       chatIntake ? [['chatIntake', master]] : workerInput ? [['workerInput', first]] :
       projectRun ? [['projectRun', first], ['projectRunReopen', first]] :
+      projectComplete ? [['projectComplete', master]] :
       planReview ? [['planReview', master]] :
       projectActivity ? [['projectActivity', first]] :
       projectAgentLimit ? [['projectAgentLimit', master]] :
@@ -204,7 +212,7 @@ async function main() {
           'workbench.startupEditor': 'none', 'telemetry.telemetryLevel': 'off', 'window.restoreWindows': 'none', 'window.title': '${rootPath}',
           'files.simpleDialog.enable': true,
           'git.openRepositoryInParentFolders': 'never',
-          ...((launcher || reviewPolicy || planReview) && { 'chat.disableAIFeatures': true }),
+          ...((launcher || reviewPolicy || planReview || projectComplete) && { 'chat.disableAIFeatures': true }),
           ...((launcher || reviewPolicy) && { 'extensions.autoUpdate': false, 'extensions.autoCheckUpdates': false }),
           ...(launcher && {
             'chatgpt.cliExecutable': path.join(await fs.realpath(dataDir), 'bin', 'codex-sidebar'),
@@ -237,7 +245,7 @@ async function main() {
         env.AGENT_DASHBOARD_TEST_PACKAGE_UPGRADE = JSON.stringify(upgrade || null);
         env.AGENT_DASHBOARD_TEST_UPGRADE_STATE = updatePackage ? upgradeState : '';
       }
-      if (['launcher', 'chatIntake', 'workerInput', 'planningChat', 'projectRun', 'projectRunReopen', 'projectAgentLimit',
+      if (['launcher', 'chatIntake', 'workerInput', 'planningChat', 'projectRun', 'projectRunReopen', 'projectComplete', 'projectAgentLimit',
         'projectActivity', 'planReview', 'master', 'project', 'masterWithFolder', 'reviewMaster', 'reviewWorktree'].includes(scope)) {
         const port = await loopbackPort();
         launchArgs.push('--remote-debugging-address=127.0.0.1', `--remote-debugging-port=${port}`);
@@ -263,8 +271,17 @@ async function main() {
         execFileSync(resolveCliPathFromVSCodeExecutablePath(vscodeExecutablePath), args, { stdio: 'inherit' });
         return;
       }
+      const executableDir = path.dirname(vscodeExecutablePath);
       const resources = process.platform === 'darwin' ? '../Resources' : 'resources';
-      const cli = path.join(path.dirname(vscodeExecutablePath), resources, 'app', 'out', 'cli.js');
+      let cli = path.join(executableDir, resources, 'app', 'out', 'cli.js');
+      if (windows) {
+        const launcher = resolveCliPathFromVSCodeExecutablePath(vscodeExecutablePath);
+        if (existsSync(launcher)) {
+          // The Windows launcher identifies the active CLI in a versioned installation.
+          const entry = /"%~dp0\.\.\\([^"\r\n]*resources\\app\\out\\cli\.js)"/i.exec(readFileSync(launcher, 'utf8'));
+          if (entry) cli = path.join(executableDir, entry[1]);
+        }
+      }
       const env = { ...process.env, ELECTRON_RUN_AS_NODE: '1' };
       if (smoke) env.PATH = runtimePath;
       execFileSync(vscodeExecutablePath, [cli, ...args], { stdio: 'inherit', env });
