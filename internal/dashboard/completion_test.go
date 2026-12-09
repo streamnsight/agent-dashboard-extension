@@ -134,12 +134,25 @@ func TestAutomaticApprovalIntegratesRepairsAndReleasesSuccessor(t *testing.T) {
 	write(t, filepath.Join(project.Path, "user draft.txt"), "user draft\n")
 	worker.finish(run, passingEvidence(run, commit))
 	engine.reconcile(ctx)
-	if _, err := gitText(ctx, run.Worktree, "grep", "-q", "^task and parallel changes$"); err == nil {
-		t.Fatal("the original result should fail the reviewer check")
+	directory := filepath.Join(t.TempDir(), "candidate")
+	prepared := projectReview{Commit: commit, TargetBranch: project.IntegrationBranch}
+	must(t, prepared.prepareCheckout(ctx, project, run.Base, directory))
+	t.Cleanup(func() { removeReviewCheckout(project.Path, directory) })
+	if prepared.TargetCommit != target || len(prepared.Conflicts) != 1 || prepared.Conflicts[0] != "tracked.txt" {
+		t.Fatalf("expected a conflict against the recorded target: %+v", prepared)
 	}
-	failed := projectReviewReport{Decision: "revise", Commit: commit, Summary: "The worker result is missing required content.",
+	candidate := resolveCandidate(t, &finishedReviewTurn{Turn: coordinationTurn{Directory: directory}}, "task change\n")
+	if _, err := gitText(ctx, directory, "grep", "-q", "^task and parallel changes$", candidate); err == nil {
+		t.Fatal("the resolved candidate should fail the reviewer check")
+	}
+	failed := projectReviewReport{Decision: "revise", Commit: candidate, Summary: "The worker result is missing required content.",
 		Checks: []completionCheck{{Command: "git grep -q '^task and parallel changes$'", Status: "failed", Detail: "Expected content is missing."}}}
 	recordCheckedFixtureResult(t, engine, run, projectReviewPending, failed)
+	must(t, engine.store.Change(ctx, func(state *State) error {
+		saved := state.Runs[run.ID].currentProjectReview()
+		saved.Commit, saved.TargetCommit, saved.PreparedCommit, saved.Conflicts = commit, target, prepared.PreparedCommit, prepared.Conflicts
+		return nil
+	}))
 	engine = restartCompletionRunner(t, engine)
 	runCycle(t, engine)
 	state := readState(t, engine.store)
