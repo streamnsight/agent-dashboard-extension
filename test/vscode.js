@@ -11,7 +11,7 @@ const { Runner } = require('../extension/runner');
 const {
   verifyBoardRouting, verifyChatIntakeWorkbench, verifyPackageSmoke, verifyWorkerInputWorkbench,
   verifyProjectRunWorkbench, verifyProjectAgentLimit, verifyWorkbench, verifyPlanningReopen,
-  verifyReviewPolicy, verifyReviewWorktree, until, importedFixtureId
+  verifyPlanningChatFailure, verifyReviewPolicy, verifyReviewWorktree, until, importedFixtureId
 } = require('./workbench');
 
 async function run() {
@@ -40,6 +40,12 @@ async function run() {
   if (scope === 'workerInput') {
     const runtime = await vscode.commands.executeCommand('agentDashboard.startRunner');
     await verifyWorkerInputWorkbench(runner, first, runtime.codexSocket);
+    return;
+  }
+  if (scope === 'planningChat') {
+    const runtime = await vscode.commands.executeCommand('agentDashboard.startRunner');
+    await verifyPlanningChatFailure(runner, first, runtime);
+    console.log('Both boards reopened the pinned Codex Planning Chat after a terminal launch failure');
     return;
   }
   if (scope === 'packageSmoke') {

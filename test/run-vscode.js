@@ -15,19 +15,22 @@ const { downloadAndUnzipVSCode, runTests, resolveCliPathFromVSCodeExecutablePath
 const { Runner } = require('../extension/runner');
 
 async function main() {
-  const flags = ['launcher', 'chat-intake', 'package-smoke', 'review-policy', 'worker-input', 'project-run', 'project-agent-limit'];
-  const { values: { launcher, 'chat-intake': chatIntake, 'package-smoke': smoke,
-    'review-policy': reviewPolicy, 'worker-input': workerInput, 'project-run': projectRun,
-    'project-agent-limit': projectAgentLimit }, positionals } = parseArgs({
+  const flags = ['launcher', 'chat-intake', 'package-smoke', 'review-policy', 'worker-input', 'project-run',
+    'project-agent-limit', 'planning-chat'];
+  const { values, positionals } = parseArgs({
     options: Object.fromEntries(flags.map(flag => [flag, { type: 'boolean' }])),
     allowPositionals: true
   });
-  if ([launcher, chatIntake, smoke, reviewPolicy, workerInput, projectRun, projectAgentLimit].filter(Boolean).length > 1 ||
+  const { launcher, 'chat-intake': chatIntake, 'package-smoke': smoke, 'review-policy': reviewPolicy,
+    'worker-input': workerInput, 'project-run': projectRun, 'project-agent-limit': projectAgentLimit,
+    'planning-chat': planningChat } = values;
+  const selectedModes = Object.values(values).filter(Boolean).length;
+  if (selectedModes > 1 ||
       positionals.length > (launcher || chatIntake || reviewPolicy ? 1 : 2) ||
-      (smoke && !positionals.length) || ((workerInput || projectRun || projectAgentLimit) && positionals.length)) {
+      (smoke && !positionals.length) || ((workerInput || projectRun || projectAgentLimit || planningChat) && positionals.length)) {
     throw new Error(`Usage: test/run-vscode.js [--${flags.join(' | --')}] [initial.vsix] [update.vsix]`);
   }
-  const useCodexFixture = launcher || workerInput;
+  const useCodexFixture = launcher || workerInput || planningChat;
   const [initialPackage, updatePackage] = positionals.map(filename => path.resolve(filename));
   const windows = process.platform === 'win32';
   const root = await fs.mkdtemp(path.join(windows ? os.tmpdir() : '/tmp', 'agent-dashboard-vscode-'));
@@ -86,7 +89,7 @@ async function main() {
       await fs.writeFile(master, JSON.stringify({ folders: [{ path: first }] }));
       await fs.cp(path.join(__dirname, 'fixtures', 'codex-sidebar'), sidebarFixture, { recursive: true });
       await fs.copyFile(path.join(sourcePath, 'media', 'activity-bar.svg'), path.join(sidebarFixture, 'icon.svg'));
-    } else if (workerInput) {
+    } else if (workerInput || planningChat) {
       await fs.mkdir(first);
       git(first, ['init', '-b', 'main']);
       git(first, ['-c', 'user.name=Dashboard test', '-c', 'user.email=dashboard-test@example.invalid',
@@ -112,7 +115,7 @@ async function main() {
       await fs.mkdir(path.join(worktree, '.vscode'));
       await fs.writeFile(path.join(worktree, '.vscode', 'settings.json'), '{"agentDashboard.requireReviewOfFinishedWork":true}');
     }
-    const scopes = smoke ? [['packageSmoke', first]] : launcher ? [['launcher', master]] :
+    const scopes = smoke ? [['packageSmoke', first]] : launcher ? [['launcher', master]] : planningChat ? [['planningChat', master]] :
       chatIntake ? [['chatIntake', master]] : workerInput ? [['workerInput', first]] :
       projectRun ? [['projectRun', first], ['projectRunReopen', first]] :
       projectAgentLimit ? [['projectAgentLimit', master]] :
@@ -123,7 +126,7 @@ async function main() {
       AGENT_DASHBOARD_TEST_RUNNER_RACE: root,
       AGENT_DASHBOARD_TEST_CLAUDE_STATE: claudeState, CLAUDE_CONFIG_DIR: claudeConfig,
       CODEX_HOME: path.join(root, 'codex-config') };
-    if (!launcher && !chatIntake && !workerInput && !projectRun && !initialPackage && !reviewPolicy && !projectAgentLimit) {
+    if (!selectedModes && !initialPackage) {
       const peers = await Promise.allSettled([runWindow('peer1', first), runWindow('peer2', second)]);
       for (const peer of peers) if (peer.status === 'rejected') throw peer.reason;
     }
@@ -177,8 +180,11 @@ async function main() {
           'files.simpleDialog.enable': true,
           'git.openRepositoryInParentFolders': 'never',
           ...((launcher || reviewPolicy) && { 'chat.disableAIFeatures': true, 'extensions.autoUpdate': false, 'extensions.autoCheckUpdates': false }),
-          ...(launcher && { 'extensions.confirmedUriHandlerExtensionIds': ['openai.chatgpt'] }),
-          ...(chatIntake && { 'extensions.confirmedUriHandlerExtensionIds': ['local-agent-tools.agent-dashboard'] })
+          ...(launcher && {
+            'chatgpt.cliExecutable': path.join(await fs.realpath(dataDir), 'bin', 'codex-sidebar'),
+            'extensions.confirmedUriHandlerExtensionIds': ['openai.chatgpt'] }),
+          ...(chatIntake && { 'extensions.confirmedUriHandlerExtensionIds': ['local-agent-tools.agent-dashboard'] }),
+          ...(planningChat && { 'window.dialogStyle': 'custom' })
         }));
       }
       let updatedVersion = '';
@@ -195,12 +201,13 @@ async function main() {
       const env = { ...common, AGENT_DASHBOARD_TEST_SCOPE: scope, AGENT_DASHBOARD_TEST_WINDOW: folder,
         AGENT_DASHBOARD_TEST_UPDATED_VERSION: updatedVersion };
       if (scope === 'chatIntake') env.AGENT_DASHBOARD_TEST_PROFILE = userData;
+      if (scope === 'planningChat') env.AGENT_DASHBOARD_TEST_PLANNING_RESUME = path.join(root, 'planning-resume.jsonl');
       if (scope === 'packageSmoke') {
         env.AGENT_DASHBOARD_TEST_RUNTIME_PATH = runtimePath;
         env.AGENT_DASHBOARD_TEST_PREVIOUS_VERSION = previousVersion;
         env.AGENT_DASHBOARD_TEST_UPGRADE_STATE = updatePackage ? upgradeState : '';
       }
-      if (['launcher', 'chatIntake', 'workerInput', 'projectRun', 'projectRunReopen', 'projectAgentLimit',
+      if (['launcher', 'chatIntake', 'workerInput', 'planningChat', 'projectRun', 'projectRunReopen', 'projectAgentLimit',
         'master', 'project', 'masterWithFolder', 'reviewMaster', 'reviewWorktree'].includes(scope)) {
         const port = await loopbackPort();
         launchArgs.push('--remote-debugging-address=127.0.0.1', `--remote-debugging-port=${port}`);
