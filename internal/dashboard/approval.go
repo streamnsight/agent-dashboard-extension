@@ -116,14 +116,14 @@ func reviewedCommit(ctx context.Context, project Project, run *Run) (string, err
 }
 
 func integrateReview(ctx context.Context, project Project, commit, requiredParent string) error {
-	apply, err := prepareReviewIntegration(ctx, project, commit, requiredParent)
+	apply, err := prepareReviewIntegration(ctx, project, commit, requiredParent, false)
 	if err != nil {
 		return err
 	}
 	return apply()
 }
 
-func prepareReviewIntegration(ctx context.Context, project Project, commit, requiredParent string) (func() error, error) {
+func prepareReviewIntegration(ctx context.Context, project Project, commit, requiredParent string, requireExactCommit bool) (func() error, error) {
 	branch := integrationBranch(ctx, project)
 	target := project
 	target.IntegrationBranch = branch
@@ -132,7 +132,10 @@ func prepareReviewIntegration(ctx context.Context, project Project, commit, requ
 		return nil, err
 	}
 	changed := errors.New("the integration branch or checkout changed during approval. Review the result and try again")
-	if containsCommit(ctx, project.Path, head, commit) {
+	if requireExactCommit && head == commit {
+		return func() error { return advanceIntegration(ctx, project, branch, head, commit, "") }, nil
+	}
+	if !requireExactCommit && containsCommit(ctx, project.Path, head, commit) {
 		return func() error {
 			if integrationBranch(ctx, project) != branch {
 				return changed
@@ -161,6 +164,9 @@ func prepareReviewIntegration(ctx context.Context, project Project, commit, requ
 		if err != nil {
 			return nil, err
 		}
+	}
+	if requireExactCommit && result != commit {
+		return nil, errors.New("The target needs a fresh merge candidate. Open the original worker session to incorporate the current target and verify the resulting commit before approving.")
 	}
 	return func() error { return advanceIntegration(ctx, project, branch, head, result, checkout) }, nil
 }

@@ -220,6 +220,109 @@ func TestFinishedReviewYieldsForConflictDecisionAndRechecksConcurrentApproval(t 
 	}
 }
 
+func TestFinishedReviewRechecksPreUpgradeEvidenceForDivergedTarget(t *testing.T) {
+	ctx := context.Background()
+	for _, stage := range []string{"in-flight", "approval-pending"} {
+		t.Run(stage, func(t *testing.T) {
+			engine, fixture, project, _, run, source := reviewWorkerFixture(t, "auto_review", "pilot")
+			required := stage == "approval-pending"
+			must(t, engine.syncReviewPolicy(ctx, reviewPolicyUpdate{ReviewDefault: &required}))
+			runCycle(t, engine)
+			old := requireReviewTurn(t, engine, project, run)
+			const config = "target-only.txt"
+			if _, err := os.Stat(filepath.Join(old.Turn.Directory, config)); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("the worker-only check failed: %v", err)
+			}
+			report := verifiedReview(source, "Checked the worker commit before the target advanced.")
+			report.Checks[0] = completionCheck{Command: "test ! -e target-only.txt", Status: "passed", Detail: "Target-only file is absent."}
+			if required {
+				finishReview(t, fixture, old, report, 0)
+				engine.confirmFinishedReviews(ctx)
+				engine.resolveProjectReviews(ctx)
+			}
+			// Reopen the review as saved by a runner that checked the worker commit.
+			must(t, engine.store.Change(ctx, func(state *State) error {
+				var saved *projectReview
+				if required {
+					saved = state.Runs[run.ID].currentProjectReview()
+					if saved == nil || saved.Status != projectReviewManual {
+						t.Fatalf("expected a review awaiting approval: %+v", saved)
+					}
+				} else {
+					saved = &state.Projects[project.ID].ReviewTurn.Result
+				}
+				saved.TargetCommit, saved.PreparedCommit = "", ""
+				return nil
+			}))
+			if required {
+				removeReviewCheckout(project.Path, old.Turn.Directory)
+			}
+			write(t, filepath.Join(project.Path, config), "integration change\n")
+			gitMust(t, project.Path, "add", "--", config)
+			gitMust(t, project.Path, "commit", "-m", "Advance the target independently")
+			target := gitMust(t, project.Path, "rev-parse", "pilot")
+			engine = fixture.restart(t, engine)
+			if required {
+				stored := readState(t, engine.store).Runs[run.ID]
+				if err := engine.accept(ctx, run.TaskKey, acceptance{Approve: true, RunID: run.ID, RunUpdated: &stored.Updated}); err == nil ||
+					!strings.Contains(err.Error(), "fresh candidate") {
+					t.Fatalf("old approval must require a new candidate immediately: %v", err)
+				}
+			} else {
+				finishReview(t, fixture, old, report, 0)
+			}
+			runCycle(t, engine)
+			fresh := requireReviewTurn(t, engine, project, run)
+			state := readState(t, engine.store)
+			saved := state.Runs[run.ID].currentProjectReview()
+			if fresh.Turn.ID == old.Turn.ID || fresh.Result.TargetCommit != target || fresh.Result.Commit != source ||
+				fresh.Result.PreparedCommit == source || gitMust(t, project.Path, "rev-parse", "pilot") != target ||
+				state.Tasks[run.TaskKey].Status != Review || saved.Status != projectReviewStale || saved.Report.Checks[0] != report.Checks[0] {
+				t.Fatal("the worker-only check was applied to the new tree or its evidence was lost")
+			}
+			if _, err := os.Stat(filepath.Join(fresh.Turn.Directory, config)); err != nil {
+				t.Fatalf("the current candidate should fail the saved worker-only check: %v", err)
+			}
+		})
+	}
+}
+
+func TestFinishedReviewRefreshesWaitingConflictAfterWorkerCorrection(t *testing.T) {
+	ctx := context.Background()
+	engine, fixture, project, _, run, source := reviewWorkerFixture(t, "auto_review", "pilot")
+	const targetContent = "target change\n"
+	target := commitReviewFile(t, project.Path, targetContent)
+	runCycle(t, engine)
+	waiting := requireReviewTurn(t, engine, project, run)
+	assertConflictedCandidate(t, fixture, waiting, source, target)
+	const question = "Which value should tracked.txt keep for the original worker result?"
+	fixture.finish(t, waiting.Turn.SessionID, blockingInputMarker+"\n"+question, 0)
+	runCycle(t, engine)
+	assertProjectReviewHeld(t, engine, project, run, question, false)
+
+	fixed := commitReviewFile(t, run.Worktree, targetContent)
+	fixture.humanTurn(t, run.SessionID, 0)
+	fixture.finish(t, run.SessionID, "The corrected result agrees with the target.", 0)
+	runCycle(t, engine)
+	fresh := requireReviewTurn(t, engine, project, run)
+	state := readState(t, engine.store)
+	prior := state.Runs[run.ID].currentProjectReview()
+	if fresh.Turn.ID == waiting.Turn.ID || fresh.Result.TargetCommit != target || fresh.Result.Commit != fixed || len(fresh.Result.Conflicts) != 0 ||
+		state.Projects[project.ID].WaitingReviews[run.TaskKey] != nil || prior == nil || prior.Status != projectReviewStale || prior.Commit != source {
+		t.Fatal("the corrected result did not supersede the old conflict question")
+	}
+	candidate := fresh.Result.PreparedCommit
+	gitMust(t, fresh.Turn.Directory, "diff", "--check", target, candidate, "--")
+	gitMust(t, fresh.Turn.Directory, "merge-base", "--is-ancestor", fixed, candidate)
+	finishReview(t, fixture, fresh, verifiedReview(candidate, "Checked the corrected candidate."), 0)
+	runCycle(t, engine)
+	stored := readState(t, engine.store).Runs[run.ID]
+	must(t, engine.accept(ctx, run.TaskKey, acceptance{Approve: true, RunID: run.ID, RunUpdated: &stored.Updated}))
+	if gitMust(t, project.Path, "rev-parse", "pilot") != candidate || gitMust(t, run.Worktree, "rev-parse", "HEAD") != fixed {
+		t.Fatal("approval did not apply the checked candidate or changed the worker's branch")
+	}
+}
+
 func TestFinishedReviewRefreshesWaitingConflictAfterTargetAdvance(t *testing.T) {
 	ctx := context.Background()
 	for _, question := range []struct{ name, reason string }{

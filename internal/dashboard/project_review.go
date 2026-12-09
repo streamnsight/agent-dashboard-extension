@@ -213,7 +213,8 @@ func checkProjectReviewCommit(ctx context.Context, project Project, run *Run, re
 	commit, err := reviewedCommit(ctx, project, run)
 	var failure *approvalFailure
 	if errors.As(err, &failure) && review.SourceSnapshot == failure.snapshot && review.Commit == failure.SourceCommit {
-		return review.checkTarget(ctx, project)
+		_, err := review.checkedTarget(ctx, project, run.Base)
+		return err
 	}
 	if err != nil {
 		return changedProjectResult("The worker checkout changed during project-agent review. " + err.Error())
@@ -222,7 +223,8 @@ func checkProjectReviewCommit(ctx context.Context, project Project, run *Run, re
 		return changedProjectResult(fmt.Sprintf("The worker result changed from %s to %s during project-agent review",
 			firstNonempty(review.Commit, "an uncommitted result"), firstNonempty(commit, "an uncommitted result")))
 	}
-	return review.checkTarget(ctx, project)
+	_, err = review.checkedTarget(ctx, project, run.Base)
+	return err
 }
 
 func (e *Engine) checkProjectReviewWorker(ctx context.Context, state State, run *Run, review *projectReview) error {

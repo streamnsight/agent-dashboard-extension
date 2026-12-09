@@ -7,18 +7,21 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
 func TestApproveIntegratesParallelWorktrees(t *testing.T) {
 	ctx := context.Background()
-	store, root := testStore(t)
-	project := registerTestProject(t, store, filepath.Join(root, "app"), CodexAgent)
+	engine, fixture, project, _ := coordinationFixture(t, 3)
+	store := engine.store
+	must(t, store.Change(ctx, func(state *State) error {
+		state.Projects[project.ID].PlanningSession = ""
+		return nil
+	}))
 	write(t, filepath.Join(project.Path, "PLAN.md"), "## Tasks\n"+
 		taskMarkdown("APP-01", "none", "codex")+taskMarkdown("APP-02", "none", "codex"))
 	publishTestPlan(t, store, project)
-	engine, codex, _ := simulatedEngine(store)
-	must(t, engine.Settings(ctx, Settings{MaxConcurrent: 3}))
 	runCycle(t, engine)
 	state := readState(t, store)
 	key := func(id string) string { return projectTaskKey(project.ID, id) }
@@ -28,12 +31,19 @@ func TestApproveIntegratesParallelWorktrees(t *testing.T) {
 		write(t, filepath.Join(run.Worktree, filename), run.Spec.ID+" reviewed\n")
 		gitMust(t, run.Worktree, "add", "--", filename)
 		gitMust(t, run.Worktree, "commit", "-m", run.Spec.ID)
-		codex.status(run.SessionID, SessionDone)
 	}
-	runCycle(t, engine)
-	for _, run := range []*Run{first, second} {
-		recordCheckedFixtureResult(t, engine, run, projectReviewManual, verifiedReview(gitMust(t, run.Worktree, "rev-parse", "HEAD"), "Verified the changes."))
+	check := func(run *Run) string {
+		t.Helper()
+		fixture.finish(t, run.SessionID, "Ready for review.", 0)
+		runCycle(t, engine)
+		reviewer := requireReviewTurn(t, engine, project, run)
+		candidate := reviewer.Result.PreparedCommit
+		gitMust(t, reviewer.Turn.Directory, "diff", "--check", reviewer.Result.TargetCommit, candidate, "--")
+		finishReview(t, fixture, reviewer, verifiedReview(candidate, "Verified the candidate."), 0)
+		runCycle(t, engine)
+		return candidate
 	}
+	check(first)
 	gitMust(t, project.Path, "switch", "-c", "draft")
 	approve := acceptance{Approve: true, RunID: first.ID, Handoff: "Verified the first update."}
 	must(t, engine.accept(ctx, key("APP-01"), approve))
@@ -43,7 +53,11 @@ func TestApproveIntegratesParallelWorktrees(t *testing.T) {
 	gitMust(t, project.Path, "switch", project.IntegrationBranch)
 	draft := filepath.Join(project.Path, "notes.txt")
 	write(t, draft, "user's uncommitted draft\n")
+	candidate := check(second)
 	must(t, engine.accept(ctx, key("APP-02"), acceptance{Approve: true, RunID: second.ID}))
+	if gitMust(t, project.Path, "rev-parse", "HEAD") != candidate {
+		t.Fatal("approval did not apply the second worker's checked merge candidate")
+	}
 	for name, text := range map[string]string{"tracked.txt": "APP-01 reviewed\n", "new.txt": "APP-02 reviewed\n", "notes.txt": "user's uncommitted draft\n"} {
 		content, err := os.ReadFile(filepath.Join(project.Path, name))
 		must(t, err)
@@ -100,5 +114,38 @@ func TestIntegratedWorkStillRequiresManualApprovalByDefault(t *testing.T) {
 	if state.Tasks[key].Status != Done || state.Runs[run.ID].Integration != commit ||
 		next == nil || next.Base != commit || state.Tasks[dependent].Status != InProgress || codex.starts != 2 {
 		t.Fatalf("manual approval should release the successor once from the accepted commit: %+v", next)
+	}
+}
+
+func TestApproveWithoutReviewerRequiresAnExactCommit(t *testing.T) {
+	ctx := context.Background()
+	engine, worker, project, run, dependent := completionFixture(t)
+	required := true
+	must(t, engine.syncReviewPolicy(ctx, reviewPolicyUpdate{ReviewDefault: &required}))
+	source := completionCommit(t, run, "verified worker change\n")
+	worker.finish(run, passingEvidence(run, source))
+	runCycle(t, engine)
+	recordCheckedFixtureResult(t, engine, run, projectReviewManual, verifiedReview(source, "Checked the worker commit."))
+	gitMust(t, project.Path, "commit", "--allow-empty", "-m", "Advance target")
+	target := gitMust(t, project.Path, "rev-parse", "HEAD")
+	approve := acceptance{Approve: true, RunID: run.ID, Handoff: "Reviewed the current worker commit."}
+	if err := engine.accept(ctx, run.TaskKey, approve); err == nil || !strings.Contains(err.Error(), "fresh candidate") {
+		t.Fatalf("the old report should require a new check: %v", err)
+	}
+	if err := engine.accept(ctx, run.TaskKey, approve); err == nil || !strings.Contains(err.Error(), "original worker session") {
+		t.Fatalf("the manual path should explain how to verify a commit against the target: %v", err)
+	}
+	if gitMust(t, project.Path, "rev-parse", "HEAD") != target || readState(t, engine.store).Tasks[dependent].RunID != "" {
+		t.Fatal("approval advanced the target or released the dependent without a checked commit")
+	}
+
+	gitMust(t, run.Worktree, "merge", "--no-edit", target)
+	verified := gitMust(t, run.Worktree, "rev-parse", "HEAD")
+	gitMust(t, run.Worktree, "diff", "--check", target, verified, "--")
+	worker.finish(run, passingEvidence(run, verified))
+	runCycle(t, engine)
+	must(t, engine.accept(ctx, run.TaskKey, approve))
+	if gitMust(t, project.Path, "rev-parse", "HEAD") != verified || readState(t, engine.store).Tasks[run.TaskKey].Status != Done {
+		t.Fatal("manual approval did not accept the exact worker commit after it incorporated the target")
 	}
 }

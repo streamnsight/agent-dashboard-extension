@@ -127,19 +127,24 @@ func (e *Engine) confirmFinishedReview(ctx context.Context, codex *Codex, projec
 			return nil
 		}
 		state.Sessions[key] = observed
+		task, run := state.Tasks[ticket.TaskKey], state.Runs[result.RunID]
+		var staleReason string
+		if !result.matches(*state, task, run) || !currentTaskDefinition(*state, task, run) {
+			staleReason = "The task or worker result changed during review."
+		}
 		if result.Status == projectReviewBlocked && result.Reason == "" {
 			if observed.taskStatus() != SessionWaiting {
 				return nil
 			}
-			if err := result.checkTarget(ctx, *registered); err != nil {
-				if ctx.Err() != nil {
-					return ctx.Err()
+			if staleReason == "" {
+				if err := checkProjectReviewCommit(ctx, *registered, run, &result); err != nil {
+					if ctx.Err() != nil {
+						return ctx.Err()
+					}
+					staleReason = err.Error()
 				}
-				result.Status, result.Reason = projectReviewStale, err.Error()
-				if native.ID == last.ID && native.Status == "completed" && observed.Status == SessionDone {
-					observed.Input = observed.Input.resolve()
-				}
-			} else {
+			}
+			if staleReason == "" {
 				if registered.ReviewTurn == current {
 					// A current request keeps the original session and checkout available.
 					if registered.WaitingReviews == nil {
@@ -149,12 +154,14 @@ func (e *Engine) confirmFinishedReview(ctx context.Context, codex *Codex, projec
 				}
 				return nil
 			}
+			if native.ID == last.ID && native.Status == "completed" && observed.Status == SessionDone {
+				observed.Input = observed.Input.resolve()
+			}
 		}
-		task, run := state.Tasks[ticket.TaskKey], state.Runs[result.RunID]
 		if run != nil {
-			if !result.matches(*state, task, run) || !currentTaskDefinition(*state, task, run) {
-				result.Status, result.Reason = projectReviewStale, "The task or worker result changed during review."
-			} else if retry && result.Status != projectReviewStale {
+			if staleReason != "" {
+				result.Status, result.Reason = projectReviewStale, staleReason
+			} else if retry {
 				result.Status, task.RetryAt = projectReviewStale, nowMillis()+4500
 			}
 			run.ProjectReviews = append(run.ProjectReviews, result)

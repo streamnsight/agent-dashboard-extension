@@ -45,21 +45,33 @@ func (review *projectReview) prepareCheckout(ctx context.Context, project Projec
 	return err
 }
 
-func (review *projectReview) checkTarget(ctx context.Context, project Project) error {
-	if review.TargetCommit == "" {
-		return nil
+func (review *projectReview) checkedTarget(ctx context.Context, project Project, base string) (string, error) {
+	if review.TargetCommit == "" && (review.Commit == "" || review.Report == nil || review.Report.Decision != "integrate") {
+		return "", nil
 	}
 	if integrationBranch(ctx, project) != review.TargetBranch {
-		return changedProjectResult("The configured integration branch changed. A fresh candidate must be checked.")
+		return "", changedProjectResult("The configured integration branch changed. A fresh candidate must be checked.")
 	}
 	head, err := integrationHead(ctx, project)
 	if err != nil {
-		return changedProjectResult(err.Error())
+		return "", changedProjectResult(err.Error())
+	}
+	if review.TargetCommit == "" {
+		// Older reviews verified the worker commit itself. Only a fast-forward
+		// to that exact commit can use their evidence.
+		if review.Report.Commit == review.Commit && (head == review.Commit || containsCommit(ctx, project.Path, review.Commit, head)) {
+			if containsCommit(ctx, project.Path, head, base) {
+				return head, nil
+			}
+			return "", changedProjectResult("The task's starting commit is missing from the integration branch. A fresh review is required.")
+		}
+		return "", changedProjectResult(fmt.Sprintf("The saved review checked %s. Check a fresh candidate against %s at %s.",
+			review.Commit, review.TargetBranch, head))
 	}
 	if head == review.TargetCommit || (review.Report != nil && review.Report.Decision == "integrate" && head == review.Report.Commit) {
-		return nil
+		return review.TargetCommit, nil
 	}
-	return changedProjectResult(fmt.Sprintf("%s advanced from %s to %s. A fresh candidate must be checked.", review.TargetBranch, review.TargetCommit, head))
+	return "", changedProjectResult(fmt.Sprintf("%s advanced from %s to %s. A fresh candidate must be checked.", review.TargetBranch, review.TargetCommit, head))
 }
 
 func (review *projectReview) checkCandidate(ctx context.Context, repo, commit string) error {
@@ -77,19 +89,25 @@ func (review *projectReview) checkCandidate(ctx context.Context, repo, commit st
 	return nil
 }
 
-func prepareVerifiedReviewIntegration(ctx context.Context, project Project, review *projectReview) (func() error, error) {
-	if err := review.checkTarget(ctx, project); err != nil {
+func prepareVerifiedReviewIntegration(ctx context.Context, project Project, review *projectReview, base string) (func() error, error) {
+	if review.Report == nil || review.Report.Decision != "integrate" {
+		return nil, errors.New("Approval needs a passing review of the candidate.")
+	}
+	head, err := review.checkedTarget(ctx, project, base)
+	if err != nil {
 		return nil, err
 	}
 	candidate := review.Report.Commit
-	if err := review.checkCandidate(ctx, project.Path, candidate); err != nil {
-		return nil, changedProjectResult(err.Error())
+	if review.TargetCommit != "" {
+		if err := review.checkCandidate(ctx, project.Path, candidate); err != nil {
+			return nil, changedProjectResult(err.Error())
+		}
 	}
 	checkout, err := integrationCheckout(ctx, project.Path, "refs/heads/"+review.TargetBranch)
 	if err != nil {
 		return nil, err
 	}
 	return func() error {
-		return advanceIntegration(ctx, project, review.TargetBranch, review.TargetCommit, candidate, checkout)
+		return advanceIntegration(ctx, project, review.TargetBranch, head, candidate, checkout)
 	}, nil
 }

@@ -837,18 +837,18 @@ func (e *Engine) accept(ctx context.Context, key string, review acceptance) erro
 			}
 			if err == nil {
 				switch {
-				case proof != nil && proof.TargetCommit != "":
+				case proof != nil && accepted != "":
 					accepted = proof.Report.Commit
-					applyIntegration, err = prepareVerifiedReviewIntegration(ctx, *project, proof)
+					applyIntegration, err = prepareVerifiedReviewIntegration(ctx, *project, proof, run.Base)
 					if err != nil {
 						err = &integrationFailure{err}
 					}
 				case accepted != "":
 					var requiredParent string
-					if proof != nil || manualWithoutReviewer {
+					if manualWithoutReviewer {
 						requiredParent = run.Base
 					}
-					applyIntegration, err = prepareReviewIntegration(ctx, *project, accepted, requiredParent)
+					applyIntegration, err = prepareReviewIntegration(ctx, *project, accepted, requiredParent, true)
 					if err != nil {
 						err = &integrationFailure{err}
 					}
