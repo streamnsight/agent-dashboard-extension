@@ -1,3 +1,8 @@
+<!--
+Copyright (c) 2020-2022 Oracle and/or its affiliates. All rights reserved.
+Licensed under the Universal Permissive License v 1.0 as shown at http://oss.oracle.com/licenses/upl.
+-->
+
 # Local coding agent dashboard
 
 **Approved implementation plan**
@@ -1050,3 +1055,87 @@ After the integrated pilot has been merged into `main`, add the two lines in the
 - Use each file's comment syntax and preserve required first-line declarations, including script shebangs and skill front matter. Cover the first-party source, docs, and commentable config files. Leave formats without comment support valid and preserve upstream license texts and third-party notices.
 - Include the supplied `LICENSE.txt` verbatim, name the license in the README, and use the SPDX identifier `UPL-1.0` in the extension metadata. Include the full project license and third-party notices in every packaged VSIX and verify the archive contains them.
 - Validate the headers, build, and packaging with focused checks. Keep other work and local drafts intact while integrating the tested license branch into `main`.
+
+### ADE-47 Restart the local runner automatically after an extension upgrade
+
+- Depends on: ADE-34, ADE-36
+- Agent: codex
+
+When a newly upgraded Agent Dashboard extension activates and finds an older running version, switch to the bundled runner automatically. The 0.1.29 upgrade left the 0.1.28 process running until it was restarted by hand. The packaged upgrade test currently stops the runner before installing the update.
+
+- [ ] Compare the live version with the loaded extension's bundled version and prepare the replacement.
+- [ ] Coordinate a graceful shutdown and restart across extension windows and recover the existing sessions.
+- [ ] Verify the packaged upgrade with the old runner still alive.
+
+#### Acceptance criteria
+
+- A packaged extension activation detects an older local runner, stages and verifies the replacement, gracefully shuts down the old process at a safe checkpoint, and reconnects to the new version. Confirm the new process and exact version before reporting success. A normal reload with the same version reconnects, an older extension window continues using a newer runner, and a deliberately stopped runner stays stopped until explicitly started.
+- Multiple VS Code windows observing the upgrade share one replacement for the same data directory. Recheck the old process identity before shutdown. Keep the database, project settings, worktrees, active task and session IDs, and pending human requests available after reconnect. Use the existing graceful shutdown and recovery paths.
+- A missing or invalid replacement leaves the current runner available. If shutdown or startup fails, show the actual runner state and an actionable retry. Keep the previously installed binary available and preserve stored state.
+- Update the existing packaged upgrade fixture to install a newer VSIX with the previous runner still active and assert that activation alone loads the new version and preserves history and settings. Test two windows, a normal reload, a stale extension host, and recovery from a failed replacement with isolated fixtures. Use the dedicated Desktop 2 test app for visible checks after its Dock assignment and focus behavior are confirmed.
+
+### ADE-48 Make the finished-work review setting open and apply
+
+- Depends on: ADE-38, ADE-42
+- Agent: codex
+
+Fix the board shortcut to **Require Review of Finished Work** and verify that changing it reaches the runner. The 0.1.29 extension contains the setting, but the owner reported an empty Settings view and the runner still reported the default review requirement.
+
+- [ ] Reproduce the Settings shortcut in an installed VSIX and fix the native navigation.
+- [ ] Verify the effective policy from the intended scope and trace the verified-result merge path.
+- [ ] Test the full flow through the board in isolated projects.
+
+#### Acceptance criteria
+
+- The Global Board shortcut opens the actual checkbox in native User Settings. The project shortcut opens it at the correct Workspace or Folder scope, including a single-folder project window and a registered folder in a multi-root workspace. Use the same native setting for editing in each route.
+- Changing the checkbox updates the runner's effective policy for the selected scope, including on restart and when other editor windows are connected. Turning it off re-evaluates eligible finished cards and integrates current verified results, saves their handoffs, and releases dependents.
+- Cards with an outstanding request, stale verification, or another real blocker show the specific reason in their details. Preserve manual approval when required by the effective setting or repository rules.
+- Test the actual packaged shortcut and checkbox in both scopes, then verify automatic completion of a ready card and continued visibility of a genuine human-input card. Confirm the project's override and the User default each apply at their intended scope. Use the dedicated Desktop 2 test app for visible checks after its Dock assignment and focus behavior are confirmed.
+
+### ADE-49 Use one icon for a project's Run and Pause actions
+
+- Depends on: ADE-41
+- Agent: codex
+
+Replace the per-project text action with a compact icon control on the Global Board and Project Board. Use the existing project run state and actions.
+
+#### Acceptance criteria
+
+- A running project shows a green pause action. A paused project shows a red play action with the tooltip **Start running the plan for this project**. The running control's tooltip explains that it pauses the project. Give both states distinct shapes and accessible action names.
+- Clicking or keyboard-activating the icon invokes the same Run or Pause action as before. The control updates with the saved project state, and the board still shows when an active worker is finishing its current turn to pause.
+- Verify both states, tooltips, keyboard operation, and the state change on both boards with the existing project run fixture. Use the dedicated Desktop 2 test app for visible checks after its Dock assignment and focus behavior are confirmed.
+
+### ADE-50 Make Run and Pause control dispatch and group project settings under a gear
+
+- Depends on: ADE-41, ADE-42, ADE-48, ADE-49
+- Agent: codex
+
+Use each project's Run and Pause control to govern automatic work. Add a settings gear for each project on both boards so the owner can set its review policy and agent limit from the same entry point.
+
+- [ ] Remove the global dispatch toggle and migrate existing projects' dispatch state.
+- [ ] Add the project gear and route its settings to the correct project and VS Code scope.
+- [ ] Verify dispatch and review independently in two projects and check upgrade behavior.
+
+#### Acceptance criteria
+
+- **Run** enables automatic dispatch and **Pause** holds it for that project. Remove **Enable automatic dispatch** from the UI and remove its independent gate, including for managed planning assignments, worker starts and resumes, automatic review, and repairs. Continue to enforce the shared token budget, billing consent, capacity, dependencies, and provider limits. Preserve the dispatch hold for existing projects during an upgrade from a runner with the global switch off. After migration, **Run** can resume any of those projects independently. New projects start paused.
+- Each registered project has a keyboard-accessible **Project Settings** gear beside its run control on the Global Board and Project Board. The gear provides access to **Require Review of Finished Work**, **Maximum Concurrent Project Agents**, and the existing project settings. Open review and agent limits in native VS Code Workspace or Folder Settings for the selected project. Consolidate the old board shortcuts under the gear and keep each setting editable in one place. Existing User defaults supply values when a project has no override.
+- A change to **Require Review of Finished Work** applies to the selected project across board windows and runner restarts. A running project with review off automatically accepts eligible verified results and releases dependents. A project with review on retains **Approve**. Keep outstanding human requests and repository-required sign-off visible in Review.
+- Verify the gear and its scope from both boards, different review and run states in two projects, and an upgrade with legacy dispatch disabled. Use the dedicated Desktop 2 test app for visible checks after confirming its Dock assignment and focus behavior.
+
+### ADE-51 Show activity for the selected project on the Project Board
+
+- Depends on: ADE-40, ADE-41
+- Agent: codex
+
+The Project Board filters its cards by project and currently reads the same active and waiting totals as the Global Board. Show the selected project's activity in its header so the owner can see when that project is working or needs input.
+
+- [ ] Calculate project activity using the runner's existing session ownership and status rules.
+- [ ] Show the scoped counts and identify any shared capacity and budget indicators in the header.
+- [ ] Verify both boards with independent activity in two projects.
+
+#### Acceptance criteria
+
+- **Agents active**, **Waiting for input**, and **Ready to start** on the Project Board describe the selected project. Attribute managed workers, pinned Planning Chats, and discovered sessions using the runner's existing project ownership rules, including sessions in managed worktrees. Count each session once. A project with zero activity shows zero counts.
+- The Global Board counts activity across projects, including unassigned sessions. Label any shared slot or token-budget indicators shown on the Project Board as shared. Apply scheduler capacity and budget checks against the shared runner state.
+- Verify a project with an active agent, a second project with an agent waiting for input, and an unassigned active session. Check each Project Board and the Global Board as agents start, wait, and resume or finish. Use the dedicated Desktop 2 test app for visible checks after confirming its Dock assignment and focus behavior.
