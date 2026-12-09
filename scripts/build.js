@@ -1,3 +1,6 @@
+// Copyright (c) 2020-2022 Oracle and/or its affiliates. All rights reserved.
+// Licensed under the Universal Permissive License v 1.0 as shown at http://oss.oracle.com/licenses/upl.
+
 'use strict';
 
 const { cpSync, mkdirSync, mkdtempSync, renameSync, rmSync } = require('node:fs');
@@ -42,7 +45,8 @@ if (packaging) {
     const stagedRunner = path.join(stage, runner);
     mkdirSync(path.dirname(stagedRunner));
     buildRunner(stagedRunner);
-    const assets = ['package.json', 'extension', 'media', 'templates', 'README.md', 'THIRD_PARTY_NOTICES.txt', 'licenses'];
+    const assets = ['package.json', 'extension', 'media', 'templates', 'README.md',
+      'LICENSE.txt', 'THIRD_PARTY_NOTICES.txt', 'licenses'];
     for (const entry of assets) {
       cpSync(path.join(root, entry), path.join(stage, entry), { recursive: true });
     }

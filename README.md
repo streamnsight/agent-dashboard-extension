@@ -121,3 +121,7 @@ Run `npm run package` with Node.js and the toolchain for the target architecture
 Pass two VSIXs in release order to the installed desktop test. It installs the newer VSIX while the previous runner is active and checks that activation connects both windows to the same updated process with the saved project, task history, and runner settings. For the macOS pilot, `npm run test:vscode --` accepts the same paths and runs the full workflow. The launcher command also accepts one VSIX path.
 
 The VS Code tests use isolated profiles. The full workflow uses disposable repositories and a simulated worker. The installed desktop test downloads VS Code unless `VSCODE_EXECUTABLE_PATH` is set to a matching desktop installation. Use `xvfb-run -a` for Linux CI without a desktop session. The source repository's development plan tracks signed-in agent validation.
+
+## License
+
+Agent Dashboard is licensed under the Universal Permissive License (UPL), Version 1.0 (`UPL-1.0`). Each VSIX includes the full text in `LICENSE.txt`, along with `THIRD_PARTY_NOTICES.txt` and the third-party license texts in `licenses/`.

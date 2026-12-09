@@ -1,3 +1,8 @@
+<!--
+Copyright (c) 2020-2022 Oracle and/or its affiliates. All rights reserved.
+Licensed under the Universal Permissive License v 1.0 as shown at http://oss.oracle.com/licenses/upl.
+-->
+
 # ADE-30 existing-project verification
 
 The December 8, 2026 check started from ADE-29 integration commit `d64684c`. It used Agent Dashboard `0.1.28` installed from the arm64 VSIX, the official Codex VS Code extension `26.1201.41126`, and its native App Server with a loopback model. Two independent disposable Git repositories shared one runner.

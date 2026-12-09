@@ -3,6 +3,11 @@ name: agent-dashboard-intake
 description: Capture actionable feature requests, bug reports, and investigations from local Codex project chats in Agent Dashboard. Check project enrollment from the chat, look up cards and follow-ups, or start adoption when requested. Board-assigned workers continue their assigned card.
 ---
 
+<!--
+Copyright (c) 2020-2022 Oracle and/or its affiliates. All rights reserved.
+Licensed under the Universal Permissive License v 1.0 as shown at http://oss.oracle.com/licenses/upl.
+-->
+
 # Agent Dashboard chat intake
 
 Read `runner.json` beside this file for the installed `executable` and `dataDir`. Run that executable with `chat-intake --data-dir <dataDir> status` from the originating chat's working directory. Pass the paths as individual arguments, quoting them as needed for your shell. The command uses the native `CODEX_THREAD_ID` and resolves the registered project, including chats in a subfolder or linked Git worktree.
