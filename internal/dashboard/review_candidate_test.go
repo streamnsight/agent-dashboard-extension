@@ -72,7 +72,8 @@ func TestFinishedReviewRepairsChecksAndIntegratesResolvedCandidate(t *testing.T)
 	runCycle(t, engine)
 	next := requireReviewTurn(t, engine, project, run)
 	assertConflictedCandidate(t, fixture, next, fixed, target)
-	candidate := resolveCandidate(t, next, "target change\npassing worker\n")
+	const resolution = "target change\npassing worker\n"
+	candidate := resolveCandidate(t, next, resolution)
 	gitMust(t, next.Turn.Directory, "grep", "-q", "^target change$", candidate, "--", "tracked.txt")
 	gitMust(t, next.Turn.Directory, "grep", "-q", "^passing worker$", candidate, "--", "tracked.txt")
 	gitMust(t, next.Turn.Directory, "diff", "--check", target, candidate, "--")
@@ -80,7 +81,18 @@ func TestFinishedReviewRepairsChecksAndIntegratesResolvedCandidate(t *testing.T)
 	passed.Checks = append(passed.Checks, completionCheck{Command: "git grep -q '^passing worker$' " + candidate + " -- tracked.txt",
 		Status: "passed", Detail: "The merged file contains the corrected value."})
 	finishReview(t, fixture, next, passed, 0)
-	write(t, filepath.Join(project.Path, "tracked.txt"), "overlapping checkout edit\n")
+	write(t, filepath.Join(project.Path, "tracked.txt"), resolution)
+	gitMust(t, project.Path, "add", "--", "tracked.txt")
+	write(t, filepath.Join(project.Path, "tracked.txt"), resolution+"overlapping checkout edit\n")
+	overlapStage := gitMust(t, project.Path, "diff", "--cached", "--binary")
+	overlapDraft := gitMust(t, project.Path, "diff", "--binary")
+	runCycle(t, engine)
+	assertProjectReviewHeld(t, engine, project, run, `overlaps "tracked.txt"`, false)
+	if gitMust(t, project.Path, "rev-parse", "pilot") != target || gitMust(t, project.Path, "diff", "--cached", "--binary") != overlapStage ||
+		gitMust(t, project.Path, "diff", "--binary") != overlapDraft {
+		t.Fatal("approval changed an overlapping staged change or its unstaged draft")
+	}
+	gitMust(t, project.Path, "restore", "--staged", "--", "tracked.txt")
 	runCycle(t, engine)
 	board = assertProjectReviewHeld(t, engine, project, run, "local changes", false)
 	if board.Runs[run.ID].currentProjectReview().Status != projectReviewGit ||
@@ -386,9 +398,12 @@ func TestFinishedReviewLimitsRepeatedCheckRepairs(t *testing.T) {
 		engine.dispatch(ctx)
 		engine.running.Wait()
 		reviewer := requireReviewTurn(t, engine, project, run)
-		revision := commit
-		if attempt > 0 {
-			revision = gitMust(t, reviewer.Turn.Directory, "rev-parse", fmt.Sprintf("--short=%d", 4+attempt), commit)
+		var revision string
+		switch attempt {
+		case 0:
+			revision = gitMust(t, reviewer.Turn.Directory, "rev-parse", "--short", commit)
+		case 1:
+			revision = "HEAD"
 		}
 		failed := failingCandidateReview(t, reviewer, revision)
 		if attempt == maxReviewRepairs {
@@ -440,6 +455,34 @@ func TestFinishedReviewMatchesFailedChecksAcrossCommitAbbreviations(t *testing.T
 	}
 }
 
+func TestFinishedReviewMatchesGrepChecksAcrossCandidateForms(t *testing.T) {
+	candidate := strings.Repeat("abcd", 10)
+	source := strings.Repeat("e012", 10)
+	const grep = "git grep --quiet -e '^required value$'"
+	const paths = " -- tracked.txt"
+	review := projectReview{Commit: source, Report: &projectReviewReport{
+		Commit: candidate,
+		Checks: []completionCheck{
+			{Status: "failed", Command: grep + paths},
+			{Status: "failed", Command: grep + " " + candidate + paths},
+			{Status: "failed", Command: grep + " ABCDABCD" + paths},
+			{Status: "failed", Command: grep + ` "HEAD^{tree}"` + paths},
+			{Status: "failed", Command: grep + " " + source + paths},
+			{Status: "failed", Command: grep + " HEAD" + paths + " | grep '^HEAD:'"},
+			{Status: "failed", Command: "git grep -q -e HEAD" + paths},
+		},
+	}}
+	want := []string{
+		"command " + grep + paths,
+		"command " + grep + " <review input>" + paths,
+		"command " + grep + " HEAD" + paths + " | grep '^HEAD:'",
+		"command git grep -q -e HEAD" + paths,
+	}
+	if got := review.failedChecks(&Run{}, ""); !slices.Equal(got, want) {
+		t.Fatalf("failed check identities = %q, want %q", got, want)
+	}
+}
+
 func assertConflictedCandidate(t *testing.T, fixture *projectAgentFixture, reviewer *finishedReviewTurn, source, target string) {
 	t.Helper()
 	directory := reviewer.Turn.Directory
@@ -467,11 +510,18 @@ func resolveCandidate(t *testing.T, reviewer *finishedReviewTurn, contents strin
 
 func failingCandidateReview(t *testing.T, reviewer *finishedReviewTurn, revision string) projectReviewReport {
 	t.Helper()
-	if _, err := gitText(context.Background(), reviewer.Turn.Directory, "grep", "-q", "^passing worker$", revision, "--", "tracked.txt"); err == nil {
+	args := []string{"grep", "-q", "^passing worker$"}
+	command := "git grep -q '^passing worker$'"
+	if revision != "" {
+		args = append(args, revision)
+		command += " " + revision
+	}
+	args = append(args, "--", "tracked.txt")
+	if _, err := gitText(context.Background(), reviewer.Turn.Directory, args...); err == nil {
 		t.Fatal("the bad candidate unexpectedly passed the implementation check")
 	}
-	commit := gitMust(t, reviewer.Turn.Directory, "rev-parse", "--verify", revision)
+	commit := gitMust(t, reviewer.Turn.Directory, "rev-parse", "--verify", firstNonempty(revision, "HEAD"))
 	return projectReviewReport{Decision: "revise", Commit: commit, Summary: "The implementation check could not find the required worker value.",
-		Checks:   []completionCheck{{Command: "git grep -q '^passing worker$' " + revision + " -- tracked.txt", Status: "failed", Detail: "Required value is missing."}},
+		Checks:   []completionCheck{{Command: command + " -- tracked.txt", Status: "failed", Detail: "Required value is missing."}},
 		Criteria: []completionCheck{{Status: "failed", Detail: "The fixture file should contain the required worker value."}}}
 }

@@ -53,6 +53,31 @@ func (r *approvalRepairRequested) Error() string { return r.Reason }
 
 var reviewCheckObjectID = regexp.MustCompile(`\b[[:xdigit:]]{4,64}\b`)
 
+const reviewGrepSwitch = `(?:-[aEFGHIPchilLnopqsvwWxz]+|--(?:quiet|fixed-strings|extended-regexp|ignore-case|line-number|count|name-only|word-regexp|invert-match|text))`
+const reviewGrepPattern = `(?:'[^']*'|"[^"\\]*"|[^ '"\\;&|<>-][^ '"\\;&|<>]*)`
+
+var reviewGrepTree = regexp.MustCompile(`^(git grep(?: ` + reviewGrepSwitch + `)*(?: -[ef])? ` + reviewGrepPattern + `) (\S+)( --(?: .*)?)?$`)
+
+func normalizeReviewGrep(command, candidate string) string {
+	match := reviewGrepTree.FindStringSubmatch(command)
+	if match == nil || candidate == "" || strings.ContainsAny(match[3], "|;&<>") {
+		return command
+	}
+	revision := strings.Trim(match[2], `"'`)
+	for _, suffix := range []string{"^{commit}", "^{tree}", "^0"} {
+		if base, ok := strings.CutSuffix(revision, suffix); ok {
+			revision = base
+			break
+		}
+	}
+	// In the clean review checkout, git grep defaults to the tested tree.
+	if revision == "HEAD" || revision == "@" ||
+		(len(revision) >= 4 && len(revision) <= len(candidate) && strings.EqualFold(candidate[:len(revision)], revision)) {
+		return match[1] + match[3]
+	}
+	return command
+}
+
 func (review *projectReview) failedChecks(run *Run, directory string) []string {
 	var checks []string
 	commits := nonempty(review.Report.Commit, review.Commit, review.TargetCommit)
@@ -62,6 +87,7 @@ func (review *projectReview) failedChecks(run *Run, directory string) []string {
 		if check.Status == "passed" || command == "" {
 			continue
 		}
+		command = normalizeReviewGrep(command, review.Report.Commit)
 		for _, input := range inputs {
 			command = strings.ReplaceAll(command, input, "<review input>")
 		}
