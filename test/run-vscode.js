@@ -90,6 +90,12 @@ async function main() {
         '-c', 'commit.gpgsign=false', 'commit', '-m', 'Initialize project']);
       git(first, ['worktree', 'add', '-b', 'test/worktree', worktree]);
       await fs.mkdir(second, { recursive: true });
+      git(second, ['init', '-b', 'main']);
+      git(second, ['config', 'user.name', 'Dashboard test']);
+      git(second, ['config', 'user.email', 'dashboard-test@example.invalid']);
+      git(second, ['-c', 'commit.gpgsign=false', 'commit', '--allow-empty', '-m', 'Initialize project']);
+      await fs.copyFile(path.join(__dirname, 'fixtures', 'claude.js'), claude);
+      await fs.chmod(claude, 0o700);
       await fs.writeFile(master, JSON.stringify({ folders: [{ path: first }] }));
       await fs.cp(path.join(__dirname, 'fixtures', 'codex-sidebar'), sidebarFixture, { recursive: true });
       await fs.copyFile(path.join(sourcePath, 'media', 'activity-bar.svg'), path.join(sidebarFixture, 'icon.svg'));
