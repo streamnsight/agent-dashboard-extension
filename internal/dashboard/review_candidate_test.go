@@ -233,6 +233,55 @@ func TestFinishedReviewYieldsForConflictDecisionAndRechecksConcurrentApproval(t 
 	}
 }
 
+func TestFinishedReviewRefreshesLegacyFailureAfterTargetAdvances(t *testing.T) {
+	ctx := context.Background()
+	engine, fixture, project, _, run, source := reviewWorkerFixture(t, "auto_review", "pilot")
+	required := true
+	must(t, engine.syncReviewPolicy(ctx, reviewPolicyUpdate{ReviewDefault: &required}))
+	runCycle(t, engine)
+	old := requireReviewTurn(t, engine, project, run)
+	must(t, engine.store.Change(ctx, func(state *State) error {
+		saved := &state.Projects[project.ID].ReviewTurn.Result
+		saved.TargetCommit, saved.PreparedCommit = "", ""
+		return nil
+	}))
+	const command = "git grep -q '^required-setting$'"
+	if _, err := gitText(ctx, old.Turn.Directory, "grep", "-q", "^required-setting$", source); err == nil {
+		t.Fatal("the legacy check should fail on the worker-only result")
+	}
+	failed := projectReviewReport{Decision: "revise", Commit: source, Summary: "The required setting is missing.",
+		Checks: []completionCheck{{Command: command, Status: "failed", Detail: "The worker-only tree lacks the setting."}}}
+	write(t, filepath.Join(project.Path, "required.conf"), "required-setting\n")
+	gitMust(t, project.Path, "add", "--", "required.conf")
+	gitMust(t, project.Path, "commit", "-m", "Provide the setting on the target")
+	target := gitMust(t, project.Path, "rev-parse", "HEAD")
+
+	engine = fixture.restart(t, engine)
+	finishReview(t, fixture, old, failed, 0)
+	runCycle(t, engine)
+	state := readState(t, engine.store)
+	stored := state.Runs[run.ID]
+	if stored.currentRepair() != nil || len(fixture.prompts(run.SessionID)) != 1 ||
+		stored.currentProjectReview().Status != projectReviewStale {
+		t.Fatal("the legacy failure should become stale without sending a repair")
+	}
+	fresh := requireReviewTurn(t, engine, project, run)
+	candidate := fresh.Result.PreparedCommit
+	if fresh.Turn.ID == old.Turn.ID || fresh.Result.TargetCommit != target || candidate == source {
+		t.Fatal("the advanced target should have a fresh merge candidate")
+	}
+	gitMust(t, fresh.Turn.Directory, "grep", "-q", "^required-setting$", candidate)
+	passed := verifiedReview(candidate, "Checked the setting on the fresh candidate.")
+	passed.Checks[0] = completionCheck{Command: command, Status: "passed", Detail: "The fresh merge contains the required setting."}
+	finishReview(t, fixture, fresh, passed, 0)
+	runCycle(t, engine)
+	stored = readState(t, engine.store).Runs[run.ID]
+	must(t, engine.accept(ctx, run.TaskKey, acceptance{Approve: true, RunID: run.ID, RunUpdated: &stored.Updated}))
+	if gitMust(t, project.Path, "rev-parse", "pilot") != candidate || gitMust(t, run.Worktree, "rev-parse", "HEAD") != source {
+		t.Fatal("approval should apply only the newly verified candidate")
+	}
+}
+
 func TestFinishedReviewRechecksPreUpgradeEvidenceForDivergedTarget(t *testing.T) {
 	ctx := context.Background()
 	for _, stage := range []string{"in-flight", "approval-pending"} {

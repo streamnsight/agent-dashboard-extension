@@ -159,6 +159,7 @@ func fastForwardIntegrationCheckout(ctx context.Context, checkout, ref, head, ca
 	published := false
 	defer func() {
 		if !published {
+			_ = os.Remove(lock + ".lock")
 			_ = os.Remove(lock)
 		}
 	}()
@@ -181,8 +182,42 @@ func fastForwardIntegrationCheckout(ctx context.Context, checkout, ref, head, ca
 				return fmt.Errorf("Finish the Git operation in %q before approving (%s).", checkout, marker)
 			}
 		}
-		if err := checkIntegrationOverlap(ctx, checkout, head, candidate); err != nil {
+		paths, err := gitOutput(ctx, checkout, "diff", "--name-only", "--no-renames", "--ignore-submodules=none", "-z", head, candidate, "--")
+		if err != nil {
 			return err
+		}
+		var changedPaths []string
+		if len(paths) != 0 {
+			changedPaths = strings.Split(strings.TrimSuffix(string(paths), "\x00"), "\x00")
+		}
+		ignoreCase, _ := gitText(ctx, checkout, "config", "--bool", "--get", "core.ignorecase")
+		if err := checkIntegrationOverlap(ctx, checkout, head, changedPaths, ignoreCase == "true"); err != nil {
+			return err
+		}
+		if _, err := runGitWithIndex(ctx, checkout, lock, "read-tree", "--dry-run", "-m", "-u", head, candidate); err != nil {
+			return integrationCheckoutError(checkout, err)
+		}
+		if err := checkIntegrationFilters(ctx, checkout, filepath.Dir(index), candidate, changedPaths); err != nil {
+			return integrationCheckoutError(checkout, err)
+		}
+		backup, err := saveIntegrationFiles(checkout, filepath.Dir(index), changedPaths, ignoreCase == "true")
+		if err != nil {
+			return fmt.Errorf("Save checkout files before approval: %w", err)
+		}
+		keepBackup := false
+		defer func() {
+			if !keepBackup {
+				backup.remove()
+			}
+		}()
+		restore := func(cause error) error {
+			// A second Git checkout could fail in the same filter. Restore the
+			// original working file contents directly while the index is locked.
+			if err := backup.restore(); err != nil {
+				keepBackup = true
+				return errors.Join(cause, fmt.Errorf("Restore checkout files. Originals remain in %q: %w", backup.directory, err))
+			}
+			return cause
 		}
 		if err := ctx.Err(); err != nil {
 			return err
@@ -191,14 +226,12 @@ func fastForwardIntegrationCheckout(ctx context.Context, checkout, ref, head, ca
 		// Finish publishing or restoring the checkout together with the ref update.
 		applyCtx := context.WithoutCancel(ctx)
 		if _, err := runGitWithIndex(applyCtx, checkout, lock, "read-tree", "-m", "-u", head, candidate); err != nil {
-			if strings.Contains(err.Error(), "not uptodate. Cannot merge.") {
-				return fmt.Errorf("Your local changes would be overwritten by merge in %q. Set them aside and retry approval: %w", checkout, err)
+			problem := integrationCheckoutError(checkout, err)
+			if isCheckoutOverlap(err) {
+				// Git rejected a late edit before updating the working tree.
+				return problem
 			}
-			return fmt.Errorf("Fast-forward in %q: %w", checkout, err)
-		}
-		restore := func(cause error) error {
-			_, err := runGitWithIndex(applyCtx, checkout, lock, "read-tree", "-m", "-u", candidate, head)
-			return errors.Join(cause, err)
+			return restore(problem)
 		}
 		if err := commit(); err != nil {
 			if current, _ := gitText(applyCtx, checkout, "rev-parse", "--verify", ref); current != candidate {
@@ -207,13 +240,27 @@ func fastForwardIntegrationCheckout(ctx context.Context, checkout, ref, head, ca
 		}
 		if err := os.Rename(lock, index); err != nil {
 			if _, refErr := gitText(applyCtx, checkout, "update-ref", "-m", "Restore after failed index update", ref, head, candidate); refErr != nil {
-				return errors.Join(err, refErr)
+				keepBackup = true
+				return errors.Join(err, fmt.Errorf("Restore the integration ref. Original checkout files remain in %q: %w", backup.directory, refErr))
 			}
 			return restore(err)
 		}
 		published = true
 		return nil
 	})
+}
+
+func isCheckoutOverlap(err error) bool {
+	message := err.Error()
+	return strings.Contains(message, "not uptodate. Cannot merge.") || strings.Contains(message, "would be overwritten by merge.") ||
+		strings.Contains(message, "would be removed by merge.") || strings.Contains(message, "would lose untracked files")
+}
+
+func integrationCheckoutError(checkout string, err error) error {
+	if isCheckoutOverlap(err) {
+		return fmt.Errorf("Your local changes would be overwritten by merge in %q. Set them aside and retry approval: %w", checkout, err)
+	}
+	return fmt.Errorf("Fast-forward in %q: %w", checkout, err)
 }
 
 func integrationRefUpdate(ref, head, candidate string) string {
@@ -271,15 +318,13 @@ func withPreparedRefTransaction(ctx context.Context, checkout, updates string, a
 	})
 }
 
-func checkIntegrationOverlap(ctx context.Context, checkout, head, candidate string) error {
-	changed, err := gitOutput(ctx, checkout, "diff", "--name-only", "--no-renames", "--ignore-submodules=none", "-z", head, candidate, "--")
-	if err != nil || len(changed) == 0 {
-		return err
+func checkIntegrationOverlap(ctx context.Context, checkout, head string, changed []string, ignoreCase bool) error {
+	if len(changed) == 0 {
+		return nil
 	}
-	ignoreCase, _ := gitText(ctx, checkout, "config", "--bool", "--get", "core.ignorecase")
 	files, directories := map[string]bool{}, map[string]bool{}
-	for _, name := range strings.Split(strings.TrimSuffix(string(changed), "\x00"), "\x00") {
-		if ignoreCase == "true" {
+	for _, name := range changed {
+		if ignoreCase {
 			name = strings.ToLower(name)
 		}
 		files[name] = true
@@ -302,7 +347,7 @@ func checkIntegrationOverlap(ctx context.Context, checkout, head, candidate stri
 		}
 		for _, name := range strings.Split(strings.TrimSuffix(string(out), "\x00"), "\x00") {
 			key := name
-			if ignoreCase == "true" {
+			if ignoreCase {
 				key = strings.ToLower(name)
 			}
 			overlap := files[key] || directories[key]

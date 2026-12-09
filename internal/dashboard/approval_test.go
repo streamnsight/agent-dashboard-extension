@@ -16,6 +16,81 @@ import (
 	"time"
 )
 
+func TestApproveRestoresCheckoutAfterFilterFailure(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the checkout filter uses a POSIX shell")
+	}
+	ctx := context.Background()
+	store, root := testStore(t)
+	project := registerTestProject(t, store, filepath.Join(root, "app"), CodexAgent)
+	checkout := project.Path
+	write(t, filepath.Join(checkout, ".gitattributes"), "tracked.txt filter=approval\n")
+	write(t, filepath.Join(checkout, "a.txt"), "target content\n")
+	write(t, filepath.Join(checkout, "b"), "file at the target\n")
+	must(t, os.Mkdir(filepath.Join(checkout, "c"), 0o755))
+	write(t, filepath.Join(checkout, "c", "original"), "directory at the target\n")
+	gitMust(t, checkout, "add", "--", ".gitattributes", "a.txt", "b", "c")
+	gitMust(t, checkout, "commit", "-m", "Set up filtered checkout and file transitions")
+	target := gitMust(t, checkout, "rev-parse", "HEAD")
+	worker := filepath.Join(root, "worker")
+	gitMust(t, checkout, "worktree", "add", "-b", "worker", worker, target)
+	write(t, filepath.Join(worker, "a.txt"), "candidate content\n")
+	must(t, os.Remove(filepath.Join(worker, "b")))
+	must(t, os.Mkdir(filepath.Join(worker, "b"), 0o755))
+	write(t, filepath.Join(worker, "b", "new"), "path became a directory\n")
+	must(t, os.RemoveAll(filepath.Join(worker, "c")))
+	write(t, filepath.Join(worker, "c"), "path became a file\n")
+	must(t, os.MkdirAll(filepath.Join(worker, "d", "nested"), 0o755))
+	write(t, filepath.Join(worker, "d", "nested", "new"), "new directory\n")
+	gitMust(t, worker, "add", "--", "a.txt", "b", "c", "d")
+	candidate := commitReviewFile(t, worker, "reviewed content\n")
+	gitMust(t, worker, "diff", "--check", target, candidate, "--")
+
+	write(t, filepath.Join(checkout, "draft.txt"), "staged draft\n")
+	gitMust(t, checkout, "add", "--", "draft.txt")
+	write(t, filepath.Join(checkout, "draft.txt"), "unstaged draft\n")
+	before := checkoutSnapshot(t, checkout)
+	stage := gitMust(t, checkout, "diff", "--cached", "--binary")
+
+	filterDir := t.TempDir()
+	filter := filepath.Join(filterDir, "smudge")
+	runLog := filepath.Join(filterDir, "calls")
+	t.Setenv("APPROVAL_FILTER_CALLS", runLog)
+	must(t, os.WriteFile(filter, []byte(`#!/bin/sh
+if [ -e "$APPROVAL_FILTER_CALLS" ]; then
+    echo "checkout filter failed after preflight" >> "$APPROVAL_FILTER_CALLS"
+    exit 1
+fi
+echo "materialized candidate" > "$APPROVAL_FILTER_CALLS"
+cat
+`), 0o700))
+	gitMust(t, checkout, "config", "filter.approval.clean", "cat")
+	gitMust(t, checkout, "config", "filter.approval.smudge", "'"+filter+"'")
+	gitMust(t, checkout, "config", "filter.approval.required", "true")
+
+	if err := advanceIntegration(ctx, project, "main", target, candidate, checkout); err == nil || !strings.Contains(err.Error(), "smudge filter approval failed") {
+		t.Fatalf("expected the live Git checkout to fail after filter preflight: %v", err)
+	}
+	calls, err := os.ReadFile(runLog)
+	must(t, err)
+	if !strings.Contains(string(calls), "checkout filter failed after preflight") {
+		t.Fatal("the test did not reach a failure after the preflight")
+	}
+	if !reflect.DeepEqual(checkoutSnapshot(t, checkout), before) {
+		t.Fatal("the failed filter left a partial update or changed the drafts")
+	}
+	if _, err := os.Lstat(filepath.Join(checkout, "d")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("rollback left a new directory behind: %v", err)
+	}
+	gitMust(t, checkout, "config", "filter.approval.smudge", "cat")
+	must(t, advanceIntegration(ctx, project, "main", target, candidate, checkout))
+	if gitMust(t, checkout, "rev-parse", "HEAD") != candidate || gitMust(t, worker, "rev-parse", "HEAD") != candidate ||
+		gitMust(t, checkout, "diff", "--cached", "--binary") != stage ||
+		gitMust(t, checkout, "diff") != before["diff"] {
+		t.Fatal("retry could not apply the verified commit with the existing drafts")
+	}
+}
+
 func TestApproveHoldsForInFlightBranchSwitch(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("the Git checkout filter uses a POSIX shell")

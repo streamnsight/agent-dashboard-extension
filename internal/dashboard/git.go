@@ -4,6 +4,7 @@
 package dashboard
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -32,6 +33,10 @@ func runGit(ctx context.Context, root string, args ...string) ([]byte, error) {
 }
 
 func runGitWithIndex(ctx context.Context, root, index string, args ...string) ([]byte, error) {
+	return runGitWithIndexInput(ctx, root, index, nil, args...)
+}
+
+func runGitWithIndexInput(ctx context.Context, root, index string, input []byte, args ...string) ([]byte, error) {
 	if root == "" {
 		return nil, errors.New("Git working directory is unavailable")
 	}
@@ -40,6 +45,9 @@ func runGitWithIndex(ctx context.Context, root, index string, args ...string) ([
 	cmd := gitCommand(ctx, root, args...)
 	if index != "" {
 		cmd.Env = append(cmd.Env, "GIT_INDEX_FILE="+index)
+	}
+	if len(input) != 0 {
+		cmd.Stdin = bytes.NewReader(input)
 	}
 	output, err := cmd.Output()
 	if err != nil {

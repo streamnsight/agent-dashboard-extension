@@ -46,8 +46,11 @@ func (review *projectReview) prepareCheckout(ctx context.Context, project Projec
 }
 
 func (review *projectReview) checkedTarget(ctx context.Context, project Project, base string) (string, error) {
-	if review.TargetCommit == "" && (review.Commit == "" || review.Report == nil || review.Report.Decision != "integrate") {
-		return "", nil
+	if review.TargetCommit == "" {
+		if review.Commit == "" || review.Report == nil ||
+			(review.Report.Decision != "integrate" && (review.Report.Decision != "revise" || review.SourceSnapshot != "")) {
+			return "", nil
+		}
 	}
 	if integrationBranch(ctx, project) != review.TargetBranch {
 		return "", changedProjectResult("The configured integration branch changed. A fresh candidate must be checked.")
@@ -57,8 +60,8 @@ func (review *projectReview) checkedTarget(ctx context.Context, project Project,
 		return "", changedProjectResult(err.Error())
 	}
 	if review.TargetCommit == "" {
-		// Older reviews verified the worker commit itself. Only a fast-forward
-		// to that exact commit can use their evidence.
+		// Older reviews checked the worker commit itself. Its evidence applies
+		// only if that exact commit is still the integration candidate.
 		if review.Report.Commit == review.Commit && (head == review.Commit || containsCommit(ctx, project.Path, review.Commit, head)) {
 			if containsCommit(ctx, project.Path, head, base) {
 				return head, nil

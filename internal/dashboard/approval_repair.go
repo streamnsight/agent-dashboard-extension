@@ -152,6 +152,24 @@ func (e *Engine) checkReviewRepairLimit(run *Run, review *projectReview, failure
 	return nil
 }
 
+func checkReviewRepairTarget(ctx context.Context, project Project, run *Run, failure *approvalFailure) error {
+	review := run.currentProjectReview()
+	if review == nil || review.ID != failure.ProjectReviewID {
+		return changedProjectResult("The project-agent review changed before repair")
+	}
+	head, err := review.checkedTarget(ctx, project, run.Base)
+	if err != nil {
+		return err
+	}
+	if head == "" {
+		head, err = integrationHead(ctx, project)
+	}
+	if err != nil || head != failure.TargetCommit || integrationBranch(ctx, project) != failure.TargetBranch {
+		return changedProjectResult("The integration target changed before repair. A fresh candidate must be checked.")
+	}
+	return nil
+}
+
 func (e *Engine) queueApprovalRepair(ctx context.Context, project Project, task *Task, run *Run, draft *string, failure *approvalFailure, automatic bool) error {
 	if run.SessionID == "" {
 		return failure
@@ -221,11 +239,10 @@ func (e *Engine) queueApprovalRepair(ctx context.Context, project Project, task 
 			if pendingLegacyReview(*state, registered, current, stored) {
 				return errors.New("answer the pending request in the pinned Planning Chat before requesting repair")
 			}
+			if err := checkReviewRepairTarget(ctx, *registered, stored, failure); err != nil {
+				return err
+			}
 			if failure.CheckSignature != "" {
-				head, err := integrationHead(ctx, *registered)
-				if err != nil || head != failure.TargetCommit || integrationBranch(ctx, *registered) != failure.TargetBranch {
-					return changedProjectResult("The integration target changed before repair. A fresh candidate must be checked.")
-				}
 				if err := e.checkReviewRepairLimit(stored, proof, failure); err != nil {
 					return err
 				}
@@ -391,7 +408,7 @@ func (e *Engine) resumeApprovalRepair(ctx context.Context, claim Run) error {
 		return errRepairResultChanged
 	}
 	target, err := integrationHead(ctx, *project)
-	if err != nil || (repair.Failure.CheckSignature != "" && (target != repair.Failure.TargetCommit || !currentTaskDefinition(state, task, run))) ||
+	if err != nil || (repair.Failure.ProjectReviewID != "" && (target != repair.Failure.TargetCommit || !currentTaskDefinition(state, task, run))) ||
 		(repair.Failure.Kind != "verification" && repair.Failure.Operation != projectReviewOperation && repair.SourceSnapshot == "" &&
 			containsCommit(ctx, project.Path, target, repair.Failure.SourceCommit)) {
 		return errRepairResultChanged
@@ -441,10 +458,8 @@ func (e *Engine) resumeApprovalRepair(ctx context.Context, claim Run) error {
 				registered.PlanningSession != project.PlanningSession || registered.PlanningAgent != project.PlanningAgent {
 				return &HoldError{Kind: "deferred", Reason: "Using the updated project approval settings"}
 			}
-			if repair.Failure.CheckSignature != "" {
-				head, err := integrationHead(ctx, *registered)
-				if err != nil || head != repair.Failure.TargetCommit || integrationBranch(ctx, *registered) != repair.Failure.TargetBranch ||
-					!currentTaskDefinition(*state, current, stored) {
+			if repair.Failure.ProjectReviewID != "" {
+				if !currentTaskDefinition(*state, current, stored) || checkReviewRepairTarget(ctx, *registered, stored, &pending.Failure) != nil {
 					return errRepairResultChanged
 				}
 			}
@@ -533,7 +548,7 @@ func (e *Engine) recheckGitRepairs(ctx context.Context) {
 		repair := run.currentRepair()
 		if task.Status != Review || task.ReviewKind != "repair" || repair == nil || run.Phase != phaseReview ||
 			(repair.State != repairQueued && repair.State != repairManual) || repair.Failure.Kind != "" ||
-			(repair.Failure.Operation == projectReviewOperation && repair.Failure.CheckSignature == "") || project == nil || project.Paused {
+			project == nil || project.Paused {
 			continue
 		}
 		session := state.Sessions[sessionKey(run.Agent, run.SessionID)]
@@ -546,9 +561,10 @@ func (e *Engine) recheckGitRepairs(ctx context.Context) {
 			continue
 		}
 		commit, err := reviewedCommit(ctx, *project, run)
+		reviewCurrent := repair.Failure.ProjectReviewID == "" ||
+			(currentTaskDefinition(state, task, run) && checkReviewRepairTarget(ctx, *project, run, &repair.Failure) == nil)
 		if err != nil || (repair.SourceSnapshot == "" && commit == repair.Failure.SourceCommit &&
-			branch == repair.Failure.TargetBranch && target == repair.Failure.TargetCommit &&
-			(repair.Failure.CheckSignature == "" || currentTaskDefinition(state, task, run))) {
+			branch == repair.Failure.TargetBranch && target == repair.Failure.TargetCommit && reviewCurrent) {
 			continue
 		}
 		// The old diagnosis describes a different checkout or target. Re-evaluate
