@@ -17,6 +17,8 @@ const importedFixtureId = '2b31aad7-18c5-41aa-a7f8-6b64c8a61c24';
 const originatingCodexChat = 'ae6fd129-c8ca-418b-b1cd-32e0c9008792';
 const reviewSetting = 'agentDashboard.requireReviewOfFinishedWork';
 const reviewShortcut = 'Require Review of Finished Work';
+const planningStartupTimeout = 90_000;
+const pollInterval = 120;
 
 function reviewSettingControl(page) {
   return page.locator(`.settings-editor [data-key="${reviewSetting}"]`).getByRole('checkbox');
@@ -1197,6 +1199,21 @@ async function verifyDispatchWaiting(frame, board, projectId) {
   assert.match(displays[3].dispatch, /Automatic dispatch on\. No eligible TODOs/);
 }
 
+function titledQuickPick(page, title) {
+  return page.locator('.quick-input-widget').filter({
+    has: page.locator('.quick-input-title').getByText(title, { exact: true })
+  });
+}
+
+async function acceptQuickPick(picker, label) {
+  // Quick Input reuses its DOM between prompts. Confirm the focused choice before pressing Enter.
+  const field = picker.locator('input:visible');
+  await picker.getByText(label, { exact: true }).waitFor();
+  await field.fill(label);
+  await picker.locator('.monaco-list-row.focused').getByText(label, { exact: true }).waitFor();
+  await field.press('Enter');
+}
+
 async function verifyNewProjectPlanning(runner, browser, page, frame, folder) {
   await page.bringToFront();
   await frame.getByRole('button', { name: 'New Project Plan' }).click();
@@ -1206,25 +1223,17 @@ async function verifyNewProjectPlanning(runner, browser, page, frame, folder) {
   await input.fill(folder + path.sep);
   await input.press('Enter');
   await picker.getByText('Claude Code', { exact: true }).click();
-  const withTitle = title => picker.filter({ has: page.locator('.quick-input-title').getByText(title, { exact: true }) });
-  const accept = async (current, label) => {
-    const field = current.locator('input:visible');
-    await current.getByText(label, { exact: true }).waitFor();
-    await field.fill(label);
-    await current.locator('.monaco-list-row.focused').getByText(label, { exact: true }).waitFor();
-    await field.press('Enter');
-  };
-  // Quick Input reuses its DOM for the next picker. Bind each action to its own prompt.
-  await accept(withTitle('Project folder in the master workspace'), 'Show on Board');
-  const planningPicker = withTitle(`Pin a planning chat for ${path.basename(folder)}`);
+  await acceptQuickPick(titledQuickPick(page, 'Project folder in the master workspace'), 'Show on Board');
+  const planningPicker = titledQuickPick(page, `Pin a planning chat for ${path.basename(folder)}`);
   await planningPicker.getByText('Existing planning chat', { exact: true }).waitFor();
   assert.equal(await planningPicker.getByText('Tool planning chat', { exact: true }).count(), 0);
-  await accept(planningPicker, 'Start a new planning chat');
+  await acceptQuickPick(planningPicker, 'Start a new planning chat');
 
-  const projectPage = await projectWindow(browser, folder, page);
+  const projectPage = await projectWindow(browser, folder, page, planningStartupTimeout);
+  // The extension opens the plan and instructions before it launches the terminal.
+  const planning = await planningReceipt('started', projectPage);
   await projectPage.getByRole('tab', { name: /^PLAN\.md\b/ }).waitFor();
   await projectPage.getByRole('tab', { name: /^Planning Instructions\.md\b/ }).waitFor();
-  const planning = await planningReceipt('started');
   const site = await runner.call('resolveProject', { path: folder });
   assert.equal(planning.sessionId, site.planningSession);
   assert.equal(planning.cwd, await fs.realpath(folder));
@@ -1234,7 +1243,7 @@ async function verifyNewProjectPlanning(runner, browser, page, frame, folder) {
     assert.ok(guide.includes(text), `the planning guide includes ${text}`);
   }
   await page.bringToFront();
-  await verifyPlanningButton(frame, runner, site, folder, 'resumed');
+  await verifyPlanningButton(frame, runner, site, folder, 'resumed', projectPage);
   assert.equal(await projectWindow(browser, site.path), projectPage);
   const inventory = JSON.parse(await fs.readFile(process.env.AGENT_DASHBOARD_TEST_CLAUDE_STATE, 'utf8'));
   assert.equal(inventory.filter(session => session.cwd === site.path && session.name === 'Test planning chat').length, 1);
@@ -1310,17 +1319,17 @@ async function verifyAdoptionLink(browser, adoptionUrl, chat) {
 
 async function adoptFolder(browser, page, folder, chat, review = false) {
   await page.bringToFront();
-  await vscode.commands.executeCommand('agentDashboard.openGlobalBoard');
   const { frame } = await findBoard(browser, page, '');
   await frame.getByRole('button', { name: 'Adopt Existing Project', exact: true }).click();
   const picker = page.locator('.quick-input-widget');
   const input = picker.locator('input:visible');
   await input.fill(folder + path.sep);
   await input.press('Enter');
-  await picker.getByText(chat, { exact: true }).waitFor();
-  assert.equal(await picker.getByText('Existing planning chat', { exact: true }).count(), 0);
-  await picker.getByText(chat, { exact: true }).click();
-  await picker.getByText('Show on Board', { exact: true }).click();
+  const planningPicker = titledQuickPick(page, `Confirm a planning chat for ${path.basename(folder)}`);
+  await planningPicker.getByText(chat, { exact: true }).waitFor();
+  assert.equal(await planningPicker.getByText('Existing planning chat', { exact: true }).count(), 0);
+  await acceptQuickPick(planningPicker, chat);
+  await acceptQuickPick(titledQuickPick(page, 'Project folder in the master workspace'), 'Show on Board');
   if (review) return checkPlan(frame, path.basename(folder));
   const preview = frame.getByRole('dialog', { name: 'Plan Preview' });
   await preview.getByText(path.basename(folder), { exact: true }).waitFor();
@@ -1332,8 +1341,8 @@ async function draftInSelectedChat(browser, page, project, preview, action, work
   await fs.rm(planningReceiptFile('resumed'), { force: true });
   try {
     await preview.getByRole('button', { name: action, exact: true }).click();
-    await projectWindow(browser, project.path, page);
-    const opened = await planningReceipt('resumed');
+    const owner = await projectWindow(browser, project.path, page, planningStartupTimeout);
+    const opened = await planningReceipt('resumed', owner);
     assert.equal(opened.sessionId, project.planningSession);
     assert.equal(opened.cwd, workingDirectory);
     // Simulate submitting the copied request at the native agent prompt.
@@ -1458,7 +1467,7 @@ async function verifyPlanningChatFailure(runner, first, runtime) {
   }
 }
 
-async function projectWindow(browser, directory, source) {
+async function projectWindow(browser, directory, source, timeout) {
   let target;
   const root = await fs.realpath(directory);
   await until(async () => {
@@ -1470,8 +1479,8 @@ async function projectWindow(browser, directory, source) {
         return true;
       }
     }
-  }, `VS Code did not open a folder window rooted at ${root}`);
-  await target.locator('.explorer-folders-view').getByText('PLAN.md', { exact: true }).waitFor();
+  }, `VS Code did not open a folder window rooted at ${root}`, timeout && Math.ceil(timeout / pollInterval));
+  await target.locator('.explorer-folders-view').getByText('PLAN.md', { exact: true }).waitFor({ timeout });
   return target;
 }
 
@@ -1485,17 +1494,26 @@ function planningReceiptFile(action) {
   return `${process.env.AGENT_DASHBOARD_TEST_CLAUDE_STATE}.planning-${action}`;
 }
 
-async function planningReceipt(action) {
+async function planningReceipt(action, owner) {
   const receipt = planningReceiptFile(action);
-  // A project window can show its Explorer while the terminal host is still starting.
-  await until(() => fs.access(receipt).then(() => true, () => false), `the planning chat was not ${action}`, 250);
+  const launchError = owner?.locator('.monaco-dialog-box:visible, .notification-toast:visible').filter({
+    hasText: /Could not open Planning Chat\.|The terminal process[^\n]*(?:failed to launch|terminated with exit code)/i
+  });
+  // Explorer can be ready before either the project extension host or the terminal host.
+  const attempts = owner ? Math.ceil(planningStartupTimeout / pollInterval) : 250;
+  const windowName = owner ? ` in ${await owner.title()}` : '';
+  await until(async () => {
+    const errors = await launchError?.allTextContents();
+    if (errors?.length) assert.fail(`Planning Chat launch failed${windowName}\n${errors.join('\n')}`);
+    return fs.access(receipt).then(() => true, () => false);
+  }, `the planning chat was not ${action}${windowName}`, attempts);
   return JSON.parse(await fs.readFile(receipt, 'utf8'));
 }
 
-async function verifyPlanningButton(frame, runner, project, folder, action) {
+async function verifyPlanningButton(frame, runner, project, folder, action, owner) {
   await fs.rm(planningReceiptFile(action), { force: true });
   await lane(frame, project.name).getByRole('button', { name: 'Planning Chat', exact: true }).click();
-  const planning = await planningReceipt(action);
+  const planning = await planningReceipt(action, owner);
   const { projects } = await runner.call('board');
   assert.equal(planning.sessionId, projects[project.id].planningSession);
   assert.equal(planning.cwd, await fs.realpath(folder));
@@ -1638,7 +1656,7 @@ async function capture(page, filename) {
 async function until(condition, message = 'the real VS Code webview did not load the expected board state', attempts = 100) {
   for (let i = 0; i < attempts; i++) {
     if (await condition()) return;
-    await new Promise(resolve => setTimeout(resolve, 120));
+    await new Promise(resolve => setTimeout(resolve, pollInterval));
   }
   assert.fail(message);
 }

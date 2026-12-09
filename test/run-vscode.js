@@ -181,7 +181,7 @@ async function main() {
             'chatgpt.cliExecutable': path.join(await fs.realpath(dataDir), 'bin', 'codex-sidebar'),
             'extensions.confirmedUriHandlerExtensionIds': ['openai.chatgpt'] }),
           ...(chatIntake && { 'extensions.confirmedUriHandlerExtensionIds': ['local-agent-tools.agent-dashboard'] }),
-          ...(planningChat && { 'window.dialogStyle': 'custom' })
+          ...((planningChat || planReview) && { 'window.dialogStyle': 'custom' })
         }));
       }
       let updatedVersion = '';
