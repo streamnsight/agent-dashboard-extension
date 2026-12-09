@@ -110,10 +110,13 @@ async function verifyProjectCompletion(runner, first, second) {
     assert.equal(await siteLane().count(), 0);
     assert.equal(await frame.getByRole('button', { name: 'Session in completed folder', exact: true }).count(), 0);
 
+    await page.bringToFront();
     await frame.getByRole('button', { name: 'Adopt Existing Project', exact: true }).click();
-    const input = page.locator('.quick-input-widget input:visible');
-    await input.fill(site.path + path.sep);
-    await input.press('Enter');
+    const folderPicker = page.locator('.quick-input-widget');
+    await folderPicker.locator('input:visible').fill(site.path + path.sep);
+    await folderPicker.getByText('docs', { exact: true }).waitFor();
+    await folderPicker.getByRole('button', { name: 'Select Project Folder', exact: true }).click();
+    await folderPicker.waitFor({ state: 'hidden' });
     await siteLane().getByRole('button', { name: 'Run', exact: true }).waitFor();
     assert.equal(await siteLane().count(), 1);
     await toolCard().waitFor();
