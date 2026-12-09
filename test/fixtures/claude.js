@@ -12,6 +12,15 @@ const { randomUUID } = require('node:crypto');
 const stateFile = process.env.AGENT_DASHBOARD_TEST_CLAUDE_STATE;
 if (!stateFile) throw new Error('The Claude test fixture requires an isolated state file.');
 const args = process.argv[2] === '--setting-sources' ? process.argv.slice(4) : process.argv.slice(2);
+const planningAction = args[0] === '--session-id' ? 'started' : args[0] === '--resume' ? 'resumed' : '';
+const planningTerminal = planningAction && !args.includes('--print');
+if (planningTerminal) {
+  process.on('exit', code => {
+    if (code !== 0) {
+      fs.writeFileSync(`${stateFile}.planning-${planningAction}-error`, `The Planning Chat terminal exited (exit code ${code}).`);
+    }
+  });
+}
 if (args[0] === '--version') {
   console.log('2.1.337 (Claude Code fixture)');
 } else if (args[0] === 'auth' && args[1] === 'status') {
@@ -81,6 +90,7 @@ if (args[0] === '--version') {
   const instructions = append < 0 ? undefined : args[append + 1];
   fs.writeFileSync(stateFile + '.planning-started', JSON.stringify({ sessionId, cwd, instructions }));
 } else if (args[0] === '--resume') {
+  if (planningTerminal && fs.existsSync(stateFile + '.planning-fail-resume')) process.exit(23);
   const session = inventory().find(entry => entry.sessionId === args[1]);
   if (!session) throw new Error('The planning chat ID is missing.');
   fs.writeFileSync(stateFile + '.planning-resumed', JSON.stringify({ sessionId: args[1], cwd: fs.realpathSync(process.cwd()) }));

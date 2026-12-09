@@ -402,6 +402,7 @@ func TestCodexDispatchWithTokenBudget(t *testing.T) {
 	write(t, filepath.Join(project.Path, "PLAN.md"), "## Tasks\n"+taskMarkdown("APP-01", "none", "codex")+
 		taskMarkdown("APP-02", "none", "codex")+taskMarkdown("APP-03", "APP-01", "codex"))
 	publishTestPlan(t, store, project)
+	must(t, engine.SetProjectPaused(ctx, project.ID, true))
 	first := projectTaskKey(project.ID, "APP-01")
 	second := projectTaskKey(project.ID, "APP-02")
 	dependent := projectTaskKey(project.ID, "APP-03")

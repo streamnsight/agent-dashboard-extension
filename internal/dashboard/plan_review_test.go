@@ -1,0 +1,153 @@
+// Copyright (c) 2020-2022 Oracle and/or its affiliates. All rights reserved.
+// Licensed under the Universal Permissive License v 1.0 as shown at http://oss.oracle.com/licenses/upl.
+
+package dashboard
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+)
+
+func TestPlanReviewFollowsSavedDraft(t *testing.T) {
+	ctx := context.Background()
+	store, root := testStore(t)
+	project := registerTestProject(t, store, filepath.Join(root, "app"), ClaudeAgent)
+	engine, _, _ := simulatedEngine(store)
+	plan := filepath.Join(project.Path, "PLAN.md")
+	check := func(markdown string, changes, issues int, needsReview bool) string {
+		t.Helper()
+		for _, scope := range []string{"", project.ID} {
+			board, err := engine.Board(ctx, scope)
+			must(t, err)
+			summary := board.Plans[project.ID]
+			if summary.Revision != revisionOf([]byte(markdown)) || summary.NeedsReview != needsReview ||
+				summary.ChangeCount != changes || summary.IssueCount != issues {
+				t.Fatalf("unexpected saved draft on board %q: %+v", scope, summary)
+			}
+		}
+		return revisionOf([]byte(markdown))
+	}
+	check(DraftTemplate, 0, 0, false)
+	draft := "## Tasks\n" + taskMarkdown("APP-01", "none", ClaudeAgent)
+	write(t, plan, draft)
+	revision := check(draft, 1, 0, true)
+	if len(readState(t, store).Tasks) != 0 {
+		t.Fatal("an unpublished plan queued work")
+	}
+	invalid := strings.ReplaceAll(draft, "Depends on: none", "Depends on: APP-99")
+	write(t, plan, invalid)
+	invalidRevision := check(invalid, 1, 1, true)
+	if _, err := store.Publish(ctx, project.ID, revision, false); err == nil || !strings.Contains(err.Error(), "changed since preview") {
+		t.Fatalf("publishing the stale preview returned %v", err)
+	}
+	if _, err := store.Publish(ctx, project.ID, invalidRevision, false); err == nil || !strings.Contains(err.Error(), "APP-99") {
+		t.Fatalf("publishing the invalid draft returned %v", err)
+	}
+	state := readState(t, store)
+	current := state.Projects[project.ID]
+	if len(state.Tasks) != 0 || current.Paused != project.Paused ||
+		current.HoldNewStarts != project.HoldNewStarts || current.Revision != "" {
+		t.Fatal("a failed publication changed the board or the project's run state")
+	}
+
+	write(t, plan, draft)
+	_, err := store.Publish(ctx, project.ID, revision, false)
+	must(t, err)
+	check(draft, 0, 0, false)
+	// Removing all tasks is a reviewable change to a published plan.
+	write(t, plan, "## Tasks\n")
+	check("## Tasks\n", 1, 0, true)
+}
+
+func TestPublishRunChoiceSurvivesConcurrentSubmissions(t *testing.T) {
+	ctx := context.Background()
+	store, root := testStore(t)
+	project := registerTestProject(t, store, filepath.Join(root, "app"), ClaudeAgent)
+	engine, _, claude := simulatedEngine(store)
+	api := localAPI{engine: engine}
+	markdown := "## Tasks\n" + taskMarkdown("APP-01", "none", ClaudeAgent)
+	write(t, filepath.Join(project.Path, "PLAN.md"), markdown)
+	revision := revisionOf([]byte(markdown))
+	submit := func(start bool) {
+		result, err := api.invoke(ctx, apiRequest{Action: "publish", ProjectID: project.ID, Revision: revision, Start: start})
+		if err != nil || result != revision {
+			t.Errorf("publish with start=%t returned %v, %v", start, result, err)
+		}
+	}
+	var windows sync.WaitGroup
+	for _, start := range []bool{false, true} {
+		windows.Add(1)
+		go func() {
+			defer windows.Done()
+			submit(start)
+		}()
+	}
+	windows.Wait()
+	state := readState(t, store)
+	paused := state.Projects[project.ID].Paused
+	submit(paused) // Retry the opposite choice.
+	if current := readState(t, store); current.Projects[project.ID].Paused != paused || len(current.Tasks) != 1 {
+		t.Fatal("another submission overrode the first publication or duplicated its cards")
+	}
+	var stored []byte
+	must(t, store.db.QueryRow(`SELECT markdown FROM published_revisions WHERE project_id = ? AND revision = ?`, project.ID, revision).Scan(&stored))
+	if string(stored) != markdown {
+		t.Fatalf("publication stored different content: %q", stored)
+	}
+	must(t, engine.Settings(ctx, Settings{MaxConcurrent: 2}))
+	runCycle(t, engine)
+	if paused && claude.starts != 0 || !paused && claude.starts != 1 {
+		t.Fatalf("dispatch did not honor the first publication: paused=%t starts=%d", paused, claude.starts)
+	}
+	must(t, engine.SetProjectPaused(ctx, project.ID, false))
+	submit(false)
+	runCycle(t, engine)
+	if claude.starts != 1 || readState(t, store).Projects[project.ID].Paused {
+		t.Fatal("Run did not release the published task or a retry overrode it")
+	}
+}
+
+func TestPublishHoldLetsAnActiveCodexWorkerContinue(t *testing.T) {
+	ctx := context.Background()
+	engine, fixture, project, _ := coordinationFixture(t, 2)
+	must(t, engine.store.Change(ctx, func(state *State) error {
+		state.Projects[project.ID].PlanningSession = ""
+		return nil
+	}))
+	saveCoordinationPlan(t, engine.store, project, "APP-01")
+	runCycle(t, engine)
+	firstKey, nextKey := projectTaskKey(project.ID, "APP-01"), projectTaskKey(project.ID, "APP-02")
+	state := readState(t, engine.store)
+	active := *state.Runs[state.Tasks[firstKey].RunID]
+	work := filepath.Join(active.Worktree, "tracked.txt")
+	write(t, work, "in-flight changes\n")
+	markdown := "## Tasks\n" + strings.ReplaceAll(taskMarkdown("APP-01", "none", CodexAgent), "Implement", "Revise") +
+		taskMarkdown("APP-02", "none", CodexAgent)
+	write(t, filepath.Join(project.Path, "PLAN.md"), markdown)
+	_, err := engine.store.Publish(ctx, project.ID, revisionOf([]byte(markdown)), false)
+	must(t, err)
+	runCycle(t, engine)
+	board, err := engine.Board(ctx, project.ID)
+	must(t, err)
+	current := board.Runs[board.Tasks[firstKey].RunID]
+	content, err := os.ReadFile(work)
+	must(t, err)
+	if current.ID != active.ID || current.SessionID != active.SessionID || current.Phase != phaseActive ||
+		!current.Spec.equal(active.Spec) || board.Tasks[firstKey].Status != InProgress ||
+		string(content) != "in-flight changes\n" || fixture.interrupts() != 0 {
+		t.Fatalf("publication changed the in-flight attempt: %+v", current)
+	}
+	if board.Tasks[nextKey].Status != TODO || board.Tasks[nextKey].RunID != "" || board.Blocked[nextKey] != projectPausedReason ||
+		board.ProjectPausing[project.ID] != "" || board.Plans[project.ID].NeedsReview {
+		t.Fatalf("the published plan did not hold new starts: %+v", board)
+	}
+	must(t, engine.SetProjectPaused(ctx, project.ID, false))
+	runCycle(t, engine)
+	if readState(t, engine.store).Tasks[nextKey].Status != InProgress || fixture.interrupts() != 0 {
+		t.Fatal("Run did not dispatch the next task alongside the original session")
+	}
+}

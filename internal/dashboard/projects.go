@@ -23,6 +23,15 @@ type PlanPreview struct {
 	Draft
 	PublishedRevision string       `json:"publishedRevision"`
 	Changes           []PlanChange `json:"changes"`
+	NeedsReview       bool         `json:"needsReview"`
+}
+
+type planSummary struct {
+	Revision          string `json:"revision"`
+	PublishedRevision string `json:"publishedRevision"`
+	ChangeCount       int    `json:"changeCount"`
+	IssueCount        int    `json:"issueCount"`
+	NeedsReview       bool   `json:"needsReview"`
 }
 
 func (s *Store) Register(ctx context.Context, dir, agent string) (Project, error) {
@@ -126,11 +135,24 @@ func (s *Store) Preview(ctx context.Context, projectID string) (PlanPreview, err
 	if project == nil {
 		return PlanPreview{}, errors.New("project is unavailable")
 	}
-	markdown, err := os.ReadFile(filepath.Join(project.Path, "PLAN.md"))
+	draft, err := readDraft(project)
 	if err != nil {
 		return PlanPreview{}, err
 	}
-	preview := PlanPreview{Draft: ParsePlan(markdown), PublishedRevision: project.Revision, Changes: []PlanChange{}}
+	return previewPlan(state, project, draft), nil
+}
+
+func readDraft(project *Project) (Draft, error) {
+	markdown, err := os.ReadFile(filepath.Join(project.Path, "PLAN.md"))
+	if err != nil {
+		return Draft{}, err
+	}
+	return ParsePlan(markdown), nil
+}
+
+func previewPlan(state State, project *Project, draft Draft) PlanPreview {
+	projectID := project.ID
+	preview := PlanPreview{Draft: draft, PublishedRevision: project.Revision, Changes: []PlanChange{}}
 	byID := make(map[string]TaskSpec, len(preview.Tasks))
 	for _, spec := range preview.Tasks {
 		byID[spec.ID] = spec
@@ -167,10 +189,12 @@ func (s *Store) Preview(ctx context.Context, projectID string) (PlanPreview, err
 			preview.Changes = append(preview.Changes, PlanChange{Kind: "Remove", ID: task.Spec.ID, Title: task.Spec.Title})
 		}
 	}
-	return preview, nil
+	preview.NeedsReview = len(preview.Changes) != 0 || (draft.Revision != project.Revision &&
+		(len(draft.Tasks) != 0 || len(draft.Issues) != 0 || project.Revision != ""))
+	return preview
 }
 
-func (s *Store) Publish(ctx context.Context, projectID, expected string) (string, error) {
+func (s *Store) Publish(ctx context.Context, projectID, expected string, start bool) (string, error) {
 	var published string
 	err := s.change(ctx, func(state *State, tx *sql.Tx) error {
 		project := state.Projects[projectID]
@@ -183,13 +207,17 @@ func (s *Store) Publish(ctx context.Context, projectID, expected string) (string
 		}
 		draft := ParsePlan(markdown)
 		if draft.Revision != expected {
-			return errors.New("the saved plan changed since preview; check the plan again")
+			return errors.New("the saved plan changed since preview. Review the current draft before publishing")
 		}
 		if len(draft.Issues) != 0 {
 			return fmt.Errorf("line %d: %s", draft.Issues[0].Line, draft.Issues[0].Reason)
 		}
 		published = draft.Revision
-		// Individual queued cards may have changed the board since this revision was last published.
+		// A retry must not change the project's run state. An intake card can
+		// still leave changes to review even when PLAN.md matches the last publication.
+		if project.Revision == published && !previewPlan(*state, project, draft).NeedsReview {
+			return nil
+		}
 		project.Revision = published
 		if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO published_revisions
 			(project_id, revision, markdown, published_at) VALUES (?, ?, ?, ?)`, projectID, published, markdown, nowMillis()); err != nil {
@@ -213,6 +241,14 @@ func (s *Store) Publish(ctx context.Context, projectID, expected string) (string
 			if task.ProjectID == projectID && task.Source == "plan" && !seen[task.Key] {
 				task.Published = false
 			}
+		}
+		if start {
+			project.setPaused(false)
+		} else {
+			if !project.Paused {
+				project.HoldNewStarts = true
+			}
+			project.holdStarts()
 		}
 		return nil
 	})

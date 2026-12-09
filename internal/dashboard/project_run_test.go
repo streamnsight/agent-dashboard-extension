@@ -49,12 +49,12 @@ func TestLegacyDispatchMigratesBeforeScheduling(t *testing.T) {
 			first := registerTestProject(t, store, filepath.Join(root, "first"), CodexAgent)
 			second := registerTestProject(t, store, filepath.Join(root, "second"), CodexAgent)
 			engine, _, _ := simulatedEngine(store)
-			// With legacy dispatch on, preserve the second project's explicit pause.
-			must(t, engine.SetProjectPaused(ctx, second.ID, enabled))
 			for _, project := range []Project{first, second} {
 				write(t, filepath.Join(project.Path, "PLAN.md"), "## Tasks\n"+taskMarkdown("APP-01", "none", "codex"))
 				publishTestPlan(t, store, project)
 			}
+			// With legacy dispatch on, preserve the second project's explicit pause.
+			must(t, engine.SetProjectPaused(ctx, second.ID, enabled))
 			limit, consent := int64(100), false
 			must(t, engine.Settings(ctx, Settings{MaxConcurrent: 2, TokenLimit: &limit, AllowCodexWorkspaceCredits: &consent}))
 			var payload []byte

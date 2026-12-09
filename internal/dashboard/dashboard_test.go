@@ -107,12 +107,12 @@ func TestPublishRequiresExactValidRevision(t *testing.T) {
 		t.Fatalf("draft preview queued work or omitted eligibility: %+v", preview)
 	}
 	write(t, plan, "## Tasks\n"+taskMarkdown("APP-02", "APP-02", "codex"))
-	if _, err = store.Publish(ctx, project.ID, preview.Revision); err == nil || !strings.Contains(err.Error(), "changed") {
+	if _, err = store.Publish(ctx, project.ID, preview.Revision, false); err == nil || !strings.Contains(err.Error(), "changed") {
 		t.Fatalf("stale revision accepted: %v", err)
 	}
 	preview, err = store.Preview(ctx, project.ID)
 	must(t, err)
-	if _, err = store.Publish(ctx, project.ID, preview.Revision); err == nil {
+	if _, err = store.Publish(ctx, project.ID, preview.Revision, false); err == nil {
 		t.Fatal("invalid revision accepted")
 	}
 	write(t, plan, "## Tasks\n"+taskMarkdown("APP-01", "none", "codex"))
@@ -602,7 +602,7 @@ func publishTestPlan(t *testing.T, store *Store, project Project) {
 	if len(preview.Issues) != 0 {
 		t.Fatalf("unexpected issues: %+v", preview.Issues)
 	}
-	_, err = store.Publish(context.Background(), project.ID, preview.Revision)
+	_, err = store.Publish(context.Background(), project.ID, preview.Revision, true)
 	must(t, err)
 }
 

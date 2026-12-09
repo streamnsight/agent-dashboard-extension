@@ -137,6 +137,7 @@ function renderBoard() {
   const pageScroll = document.scrollingElement.scrollTop;
   const focusedHandle = document.activeElement?.dataset.laneResize;
   const focusedRunControl = document.activeElement?.dataset?.projectRun;
+  const focusedPlanReview = document.activeElement?.dataset?.planReview;
   const focusedGear = document.activeElement?.dataset?.projectSettings;
   for (const grid of root.querySelectorAll('.columns')) {
     laneScroll.set(grid.dataset.lane, {
@@ -180,6 +181,7 @@ function renderBoard() {
   document.scrollingElement.scrollTop = pageScroll;
   if (focusedHandle !== undefined) findResizeHandle(focusedHandle)?.focus({ preventScroll: true });
   else if (focusedRunControl) root.querySelector(`[data-project-run="${focusedRunControl}"]`)?.focus({ preventScroll: true });
+  else if (focusedPlanReview) root.querySelector(`[data-plan-review="${focusedPlanReview}"]`)?.focus({ preventScroll: true });
   else if (focusedGear) root.querySelector(`[data-project-settings="${focusedGear}"]`)?.focus({ preventScroll: true });
 }
 
@@ -188,6 +190,8 @@ function lane(project, tasks, collapsible) {
   const heading = node('header', 'lane-header');
   const label = node('div', 'lane-label');
   const closed = collapsible && collapsed.has(project.id);
+  const plan = state.plans?.[project.id];
+  const hasPlanReview = plan?.needsReview === true;
   if (collapsible) {
     const toggle = button(closed ? '›' : '⌄', () => {
       if (closed) collapsed.delete(project.id); else collapsed.add(project.id);
@@ -217,7 +221,10 @@ function lane(project, tasks, collapsible) {
   heading.append(label);
   if (closed) {
     const counts = node('div', 'collapsed-counts');
-    for (const [id, title] of columns) counts.append(node('span', `count ${id}`, `${title} ${tasks.filter(task => task.status === id).length}`));
+    for (const [id, title] of columns) {
+      const count = tasks.filter(task => task.status === id).length + Number(id === 'review' && hasPlanReview);
+      counts.append(node('span', `count ${id}`, `${title} ${count}`));
+    }
     heading.append(counts);
   }
   if (project.id) {
@@ -235,8 +242,7 @@ function lane(project, tasks, collapsible) {
     gear.setAttribute('aria-haspopup', 'dialog');
     gear.title = 'Project Settings';
     gear.dataset.projectSettings = project.id;
-    actions.append(gear, button('Planning Chat', () => send('planning', { projectId: project.id })),
-      button('Check Plan', () => send('preview', { projectId: project.id })));
+    actions.append(gear, button('Planning Chat', () => send('planning', { projectId: project.id })));
     const more = node('details', 'more');
     more.append(node('summary', '', 'More'));
     const options = node('div', 'more-options');
@@ -269,15 +275,27 @@ function lane(project, tasks, collapsible) {
   for (const [id, title] of columns) {
     const column = node('section', `column ${id}`);
     const list = tasks.filter(task => task.status === id).sort((a, b) => a.spec.id.localeCompare(b.spec.id));
+    const reviewPlan = id === 'review' && hasPlanReview;
     const header = node('div', 'column-header');
-    header.append(node('span', 'indicator'), node('h3', '', title), node('span', 'column-count', list.length));
+    header.append(node('span', 'indicator'), node('h3', '', title), node('span', 'column-count', list.length + Number(reviewPlan)));
     const cards = node('div', 'card-list');
+    if (reviewPlan) cards.append(planReviewCard(project, plan));
     for (const task of list) cards.append(card(task, project));
     column.append(header, cards);
     grid.append(column);
   }
   element.append(grid, resizeHandle(project, grid.id));
   return element;
+}
+
+function planReviewCard(project, plan) {
+  const result = node('article', 'card');
+  const open = button('Review Plan', () => send('preview', { projectId: project.id }), 'card-title');
+  open.dataset.planReview = project.id;
+  const summary = plan.issueCount ? `${plan.issueCount} validation ${plan.issueCount === 1 ? 'issue' : 'issues'}` :
+    plan.changeCount ? `${plan.changeCount} card ${plan.changeCount === 1 ? 'change' : 'changes'}` : 'Saved draft ready for approval';
+  result.append(open, node('p', 'card-note', summary));
+  return result;
 }
 
 function findResizeHandle(id) {
@@ -505,13 +523,18 @@ function renderPreview(project, plan, title) {
     actions.append(button(repair ? 'Repair with Planning Chat' : 'Import with Planning Chat',
       () => send('draftAdoption', { projectId: project, revision: plan.revision }), 'primary'));
   }
-  const publish = button('Publish Plan', () => {
-    publish.disabled = true;
-    publish.dataset.publish = 'pending';
-    send('publish', { projectId: project, revision: plan.revision });
-  }, repair || importTasks ? '' : 'primary');
-  publish.disabled = repair || (!plan.changes.length && plan.revision === plan.publishedRevision);
-  actions.append(publish, button('Open PLAN.md', () => send('plan', { projectId: project })),
+  const publishButtons = ['Publish Plan', 'Publish and Start Working'].map((title, index) => {
+    const publish = button(title, () => {
+      for (const action of publishButtons) {
+        action.disabled = true;
+        action.dataset.publish = 'pending';
+      }
+      send('publish', { projectId: project, revision: plan.revision, start: index === 1 });
+    }, index === 0 && !repair && !importTasks ? 'primary' : '');
+    publish.disabled = repair || !plan.needsReview;
+    return publish;
+  });
+  actions.append(...publishButtons, button('Open PLAN.md', () => send('plan', { projectId: project })),
     button('Refresh Preview', () => send('preview', { projectId: project })));
   body.append(actions);
 }
@@ -896,8 +919,10 @@ window.addEventListener('message', event => {
     case 'error':
       showNotice(msg.message, true);
       if (overlay === 'preview') {
-        const publish = drawer.querySelector('[data-publish="pending"]');
-        if (publish) publish.disabled = false;
+        for (const publish of drawer.querySelectorAll('[data-publish="pending"]')) {
+          publish.disabled = false;
+          delete publish.dataset.publish;
+        }
       }
       break;
   }
