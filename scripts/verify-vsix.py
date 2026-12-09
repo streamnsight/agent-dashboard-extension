@@ -1,3 +1,6 @@
+# Copyright (c) 2020-2022 Oracle and/or its affiliates. All rights reserved.
+# Licensed under the Universal Permissive License v 1.0 as shown at http://oss.oracle.com/licenses/upl.
+
 """Verify the VSIX produced on each desktop build host."""
 
 import json
@@ -40,19 +43,26 @@ def verify_runner(target, runner):
 
 def verify(target, filename):
     assert target in {"darwin-arm64", "darwin-x64", "win32-x64", "linux-x64"}, target
-    source = json.loads((Path(__file__).resolve().parents[1] / "package.json").read_text(encoding="utf-8"))
+    root = Path(__file__).resolve().parents[1]
+    source = json.loads((root / "package.json").read_text(encoding="utf-8"))
     executable = "agent-dashboard-runner.exe" if target == "win32-x64" else "agent-dashboard-runner"
     member = f"extension/dist/{executable}"
     with ZipFile(filename) as archive, TemporaryDirectory() as directory:
         manifest = json.loads(archive.read("extension/package.json"))
-        identity = ElementTree.fromstring(archive.read("extension.vsixmanifest")).find(".//{*}Identity")
+        vsix_manifest = ElementTree.fromstring(archive.read("extension.vsixmanifest"))
+        identity = vsix_manifest.find(".//{*}Identity")
         for key, attribute in (("name", "Id"), ("publisher", "Publisher"), ("version", "Version")):
             assert source[key] == manifest[key] == identity.attrib[attribute], key
         assert identity.attrib["TargetPlatform"] == target, identity.attrib
+        assert source["license"] == manifest["license"] == "UPL-1.0"
+        assert vsix_manifest.findtext(".//{*}License") == "extension/LICENSE.txt"
         assert [name for name in archive.namelist() if name.startswith("extension/dist/")
                 and not name.endswith("/")] == [member]
-        for file in (manifest["main"].removeprefix("./"), "media/board.js", "THIRD_PARTY_NOTICES.txt"):
+        for file in (manifest["main"].removeprefix("./"), "media/board.js"):
             assert f"extension/{file}" in archive.namelist(), file
+        for file in ("LICENSE.txt", "THIRD_PARTY_NOTICES.txt", "licenses/mingw-w64.txt", "licenses/musl.txt"):
+            assert archive.read(f"extension/{file}") == (root / file).read_bytes(), file
+        print("Verified the bundled project license and third-party notices")
         runner = Path(directory) / executable
         runner.write_bytes(archive.read(member))
         runner.chmod(0o700)
