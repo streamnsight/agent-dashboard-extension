@@ -46,19 +46,20 @@ func (c *Codex) recordTokenUsage(threadID, turnID string, totals codexTokenTotal
 	advanced := false
 	err := c.store.Change(ctx, func(state *State) error {
 		for _, project := range state.Projects {
-			turn := project.coordinationTurn()
-			if turn == nil || turn.SessionID != threadID || turn.Phase == coordinationReserved || turnID == "" {
-				continue
-			}
-			if turn.NativeID == turnID {
-				advanced = addCoordinationUsage(state, turn, total)
-			} else if turn.NativeID == "" {
-				if turn.EarlyUsage == nil {
-					turn.EarlyUsage = map[string]int64{}
+			for _, turn := range []*coordinationTurn{project.coordinationTurn(), project.reviewCodexTurn()} {
+				if turn == nil || turn.SessionID != threadID || turn.Phase == coordinationReserved || turnID == "" {
+					continue
 				}
-				turn.EarlyUsage[turnID] = max(turn.EarlyUsage[turnID], total)
+				if turn.NativeID == turnID {
+					advanced = addCoordinationUsage(state, turn, total)
+				} else if turn.NativeID == "" {
+					if turn.EarlyUsage == nil {
+						turn.EarlyUsage = map[string]int64{}
+					}
+					turn.EarlyUsage[turnID] = max(turn.EarlyUsage[turnID], total)
+				}
+				return nil
 			}
-			return nil
 		}
 		for _, run := range state.Runs {
 			if run.Agent != CodexAgent || run.Imported || run.SessionID != threadID {

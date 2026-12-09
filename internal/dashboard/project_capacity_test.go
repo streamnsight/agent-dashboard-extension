@@ -148,6 +148,11 @@ func TestProjectAgentLimitSerializesConcurrentClaims(t *testing.T) {
 	}
 	fixture.finish(t, state.Runs[assigned].SessionID, "Worker finished.", 0)
 	runCycle(t, engine)
+	worker := state.Runs[assigned]
+	review := verifiedReview(worker.Base, "Verified the checkout.")
+	review.Deliverable = "Verified the fixture at its starting commit."
+	finishReview(t, fixture, requireReviewTurn(t, engine, project, worker), review, 0)
+	runCycle(t, engine)
 	turn = readState(t, engine.store).Projects[project.ID].coordinationTurn()
 	if turn == nil || turn.Limit != 1 || len(fixture.prompts(planning.ID)) != 2 {
 		t.Fatal("the next assignments were not offered when the project slot opened")
@@ -180,6 +185,10 @@ func TestProjectAgentLimitHoldsResumeUntilOtherWorkerFinishes(t *testing.T) {
 		t.Fatalf("the resume should wait for a project slot while shared slots are open: %+v", board.Blocked)
 	}
 	fixture.finish(t, second.SessionID, "Worker finished after receiving input.", 0)
+	runCycle(t, engine)
+	review := verifiedReview(second.Base, "Verified the checkout.")
+	review.Deliverable = "Verified the fixture at its starting commit."
+	finishReview(t, fixture, requireReviewTurn(t, engine, project, second), review, 0)
 	runCycle(t, engine)
 	runCycle(t, engine)
 	board, err = engine.Board(ctx, project.ID)

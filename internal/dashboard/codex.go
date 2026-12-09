@@ -412,6 +412,8 @@ func (c *Codex) threadSession(thread codexThread, known Session) Session {
 		if result.Managed && result.Owned {
 			result.TurnID, result.TurnInterrupted = last.ID, last.Status == "interrupted"
 			result.Input = replayCodexInput(known.Input, last)
+		} else if known.Input.pending() && result.Owned {
+			result.Input = replayCodexInput(known.Input, last)
 		} else if result.Status == SessionDone {
 			for _, raw := range last.Items {
 				activity, _ := codexItem(raw)
@@ -471,7 +473,7 @@ func (c *Codex) Inventory(ctx context.Context, tracked []Session) ([]Session, er
 			reconnecting := !c.subscribed[session.ID]
 			c.connectMu.Unlock()
 			if err := c.restoreSubscription(ctx, client, session.ID); err == nil &&
-				session.Managed && (reconnecting || session.Status == SessionIdle) {
+				(session.Input.pending() || (session.Managed && (reconnecting || session.Status == SessionIdle))) {
 				if details, err := c.readThread(ctx, client, session, true); err == nil {
 					result[index] = details.Session
 				}
@@ -601,21 +603,14 @@ func (c *Codex) readPlanningSession(ctx context.Context, session Session) (*Sess
 	}
 	thread, err := readCodexThread(ctx, client, session.ID, false)
 	if err != nil {
-		var rpc *rpcError
-		if errors.As(err, &rpc) {
-			message := strings.ToLower(rpc.Message)
-			if strings.Contains(message, strings.ToLower(session.ID)) &&
-				(strings.Contains(message, "no rollout found for thread id ") ||
-					strings.HasPrefix(message, "thread not loaded: ") ||
-					strings.HasPrefix(message, "thread not found: ")) {
-				// A live native editor or desktop chat can be absent from saved
-				// history until its first turn. Keep its original client route.
-				if !session.Owned && session.FromHook && fresh(session.Updated) &&
-					(session.Launcher == "codex-vscode" || session.Launcher == "codex-desktop") {
-					return &session, nil
-				}
-				return nil, nil
+		if missingCodexThread(err, session.ID) {
+			// A live native editor or desktop chat can be absent from saved
+			// history until its first turn. Keep its original client route.
+			if !session.Owned && session.FromHook && fresh(session.Updated) &&
+				(session.Launcher == "codex-vscode" || session.Launcher == "codex-desktop") {
+				return &session, nil
 			}
+			return nil, nil
 		}
 		return nil, fmt.Errorf("read the pinned Codex chat: %w", err)
 	}
@@ -627,6 +622,18 @@ func (c *Codex) readPlanningSession(ctx context.Context, session Session) (*Sess
 	}
 	observed := c.threadSession(thread, session)
 	return &observed, nil
+}
+
+func missingCodexThread(err error, id string) bool {
+	var rpc *rpcError
+	if !errors.As(err, &rpc) {
+		return false
+	}
+	message := strings.ToLower(rpc.Message)
+	return strings.Contains(message, strings.ToLower(id)) &&
+		(strings.Contains(message, "no rollout found for thread id ") ||
+			strings.HasPrefix(message, "thread not loaded: ") ||
+			strings.HasPrefix(message, "thread not found: "))
 }
 
 func (c *Codex) readThread(ctx context.Context, client *rpcSocket, session Session, turns bool) (SessionDetails, error) {

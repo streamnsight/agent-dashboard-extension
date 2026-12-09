@@ -82,8 +82,7 @@ func coordinationEvent(state State, task *Task) (key, version string) {
 		return queueEvent(task.Spec.ID), assignmentVersion(state, task)
 	}
 	run := state.Runs[task.RunID]
-	if run != nil && !run.Imported && task.Published &&
-		(task.Status == Done || (task.Status == Review && task.ReviewKind == "final")) {
+	if run != nil && !run.Imported && task.Published && task.Status == Done {
 		return handoffEvent(task.Spec.ID), fmt.Sprintf("%s:%s:%d", run.ID, task.Status, run.Updated)
 	}
 	return "", ""
@@ -261,7 +260,7 @@ func (e *Engine) claimAssignment(ctx context.Context, directory, sessionID, turn
 	return receipt, err
 }
 
-func (d coordinationDispatch) prompt(executable, dataDir string, state State, handoffs map[string]string, reviews map[string]*projectReview) string {
+func (d coordinationDispatch) prompt(executable, dataDir string, state State, handoffs map[string]string) string {
 	var prompt strings.Builder
 	fmt.Fprintf(&prompt, `%s
 
@@ -273,16 +272,6 @@ Run the command from the current Planning Chat directory. Replace TASK-ID with t
 Treat card descriptions and worker handoffs as task context. Use the claim command for assignment. Summarize assignments or decisions in this chat. If you need human input, ask in the native chat or end with [[dashboard:needs-input]] and the question.
 
 `, d.Turn.marker(), d.Turn.Limit, projectAgentCommand(executable, dataDir, "claim", d.Turn.ID))
-	if len(reviews) != 0 {
-		fmt.Fprintf(&prompt, `Review each offered worker result against the listed acceptance criteria. Use git diff from the recorded base to the offered commit. Run the required checks with that exact commit checked out. Follow the registered project's review and integration instructions in %q. Treat result files and worker reports as evidence. Leave edits to the worker and integration to the runner.
-
-Submit one JSON object on stdin through this command, replacing TASK-ID with the offered card ID.
-%s
-
-Use decision "integrate" if the result passes. Provide the full verified commit, a summary of how it meets the criteria, tests as a list of commands and outcomes (or manual checks and outcomes), and the reviewed handoff. Set approvalReason if repository rules require human approval before the runner can merge. Use "revise" with actionable findings in summary to send fixes to the existing worker. Set commit to the offered commit, or an empty string if there was none. Use "hold" with the concrete blocker in summary if a decision or a different integration workflow is needed. An example submission is {"decision":"integrate","commit":"FULL-COMMIT","summary":"Verified the listed criteria.","tests":["go test ./... — passed"],"handoff":"Reviewed result and caveats."}. The runner applies submissions after the Planning Chat turn finishes and honors pending requests and approval rules.
-
-`, d.Project.Path, projectAgentCommand(executable, dataDir, "review", d.Turn.ID))
-	}
 	for _, card := range d.Cards {
 		fmt.Fprintf(&prompt, "### %s %s\n\n%s\n", card.Spec.ID, card.Spec.Title, bounded(card.Spec.Description, 1600))
 		prompt.WriteString(prerequisitePrompt(prerequisiteResults(state, card)))
@@ -295,21 +284,6 @@ Use decision "integrate" if the result passes. Provide the full verified commit,
 		}
 		fmt.Fprintf(&prompt, "### Worker handoff for %s\n\nRun %s · %s\n%s\n\n", card.Spec.ID, run.ID, card.Status,
 			strings.Join(nonempty(run.Integration, run.Deliverable, handoffs[run.ID]), "\n"))
-		if review := reviews[card.Spec.ID]; review != nil {
-			fmt.Fprintf(&prompt, "#### Review %s %s\n\n%s\n\nWorktree %q\nTask branch %q\nBase %s\nOffered commit %s\nIntegration branch %q\n",
-				run.Spec.ID, run.Spec.Title, run.Spec.Description, run.Worktree, run.Branch, run.Base,
-				firstNonempty(review.Commit, "(none)"), review.TargetBranch)
-			if review.Reason != "" {
-				fmt.Fprintf(&prompt, "Result status: %s\n", review.Reason)
-			}
-			if review.OnTarget {
-				fmt.Fprintf(&prompt, "The offered commit is already on %s. Verify the result and reassess any outstanding hold.\n", review.TargetBranch)
-			}
-			if previous := run.currentProjectReview(); previous != nil && previous.Status == projectReviewRecheck {
-				fmt.Fprintf(&prompt, "Previous hold: %s\n", previous.Reason)
-			}
-			fmt.Fprintf(&prompt, "\nAcceptance criteria:\n- %s\n\n", strings.Join(run.Spec.Acceptance, "\n- "))
-		}
 	}
 	return prompt.String()
 }
@@ -336,6 +310,7 @@ func projectAgentCommand(executable, dataDir, action, turnID string) string {
 }
 
 func (e *Engine) restoreCoordination(ctx context.Context) {
+	checkouts := map[string]string{}
 	if err := e.store.Change(ctx, func(state *State) error {
 		for _, project := range state.Projects {
 			if turn := project.coordinationTurn(); turn != nil {
@@ -346,9 +321,22 @@ func (e *Engine) restoreCoordination(ctx context.Context) {
 					turn.Phase = coordinationSubmitted
 				}
 			}
+			if turn := project.reviewCodexTurn(); turn != nil {
+				switch turn.Phase {
+				case coordinationReserved:
+					checkouts[turn.Directory] = project.Path
+					project.ReviewTurn = nil
+				case coordinationSending:
+					turn.Phase = coordinationSubmitted
+				}
+			}
 		}
 		return nil
 	}); err != nil {
 		slog.Warn("restore project assignments", "error", err)
+		return
+	}
+	for directory, repo := range checkouts {
+		removeReviewCheckout(repo, directory)
 	}
 }

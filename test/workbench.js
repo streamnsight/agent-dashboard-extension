@@ -271,11 +271,14 @@ async function verifyReviewCompletion(frame, runner, site, tool, setProjectRevie
     await fs.rename(temporary, inventoryFile);
   };
   const final = evidence => `## Handoff\nVerified the fixture file.\n\nDashboard verification: ${JSON.stringify(evidence)}`;
+  const workerFile = path.join(run.worktree, 'verified.txt');
+  await fs.writeFile(workerFile, 'Incorrect fixture content.\n');
+  git(run.worktree, 'commit', '-am', 'Submit incorrect fixture content');
   await updateWorker('done', evidence => [['user', 'Integrate the fixture file.'], ['assistant', final({ ...evidence, commit: autoBase })]]);
   await autoCard.getByRole('button', { name: 'Review', exact: true }).click();
   const repair = review.locator('.approval-repair');
-  await repair.getByText('Verification repair', { exact: true }).waitFor();
-  await repair.getByText(/but the task worktree is at/).waitFor();
+  await repair.getByText('Requested changes', { exact: true }).waitFor();
+  await repair.getByText(/does not contain the expected fixture result/).waitFor();
   assert.equal(gitHead(site.path), autoBase);
 
   const clipboard = await vscode.env.clipboard.readText();
@@ -285,7 +288,7 @@ async function verifyReviewCompletion(frame, runner, site, tool, setProjectRevie
     await until(async () => JSON.parse(await fs.readFile(`${inventoryFile}.attached`, 'utf8').catch(() => '{}')).id === run.sessionId.slice(0, 8),
       'the verification repair did not open the original worker');
     prompt = await vscode.env.clipboard.readText();
-    assert.match(prompt, /but the task worktree is at/);
+    assert.match(prompt, /does not contain the expected fixture result/);
   } finally {
     await vscode.env.clipboard.writeText(clipboard);
   }
@@ -295,7 +298,9 @@ async function verifyReviewCompletion(frame, runner, site, tool, setProjectRevie
   await runControl(site, 'Pause').click();
   await until(async () => (await runner.call('board')).projects[site.id].paused, 'the project did not pause');
   assert.equal((await runner.call('board')).projects[tool.id].paused, false);
-  await updateWorker('done', evidence => [['assistant', final(evidence)]]);
+  await fs.writeFile(workerFile, 'completed by the Claude fixture\n');
+  git(run.worktree, 'commit', '-am', 'Correct fixture content');
+  await updateWorker('done', evidence => [['assistant', final({ ...evidence, commit: gitHead(run.worktree) })]]);
   await autoCard.waitFor();
   assert.equal(gitHead(site.path), autoBase);
   assert.equal((await runner.call('board')).tasks[successor].runId, undefined);
@@ -335,14 +340,13 @@ async function verifyReviewCompletion(frame, runner, site, tool, setProjectRevie
   const next = board.runs[board.tasks[successor].runId];
   assert.equal(board.tasks[manual].status, 'done');
   assert.equal(accepted.integration, gitHead(site.path));
-  assert.equal(accepted.completion.commit, accepted.integration);
-  assert.equal(accepted.handoff, 'Verified the fixture file.');
+  assert.equal(accepted.projectReviews.at(-1).report.commit, accepted.integration);
+  assert.equal(accepted.handoff, 'Added verified.txt. The repository check passed.');
   assert.equal(next.prerequisites[0].handoff, accepted.handoff);
-  assert.equal(next.completion.deliverable, 'Verified the prerequisite file in the successor checkout.');
+  assert.equal(next.deliverable, 'Verified the prerequisite file in the successor checkout.');
   assert.equal(next.integration, undefined);
   await autoDone.getByRole('button', { name: 'Details', exact: true }).click();
-  await review.getByText('Accepted verification', { exact: true }).click();
-  await review.getByText(`Verified commit ${accepted.integration}`, { exact: true }).waitFor();
+  await review.getByText(`Reviewed commit ${accepted.integration}`, { exact: false }).waitFor();
   await review.getByRole('button', { name: 'Close details' }).click();
   await humanCard.getByRole('button', { name: 'Review', exact: true }).click();
   const humanReview = frame.getByRole('dialog', { name: 'Needs a decision' });
@@ -729,7 +733,7 @@ async function verifyWorkerInputWorkbench(runner, directory, socket) {
     await close(dialog);
     const projectView = await show('project');
     await lane(projectView.frame, project.name).locator('.column.review article.card')
-      .getByText('Ready for validation', { exact: true }).waitFor();
+      .getByText('Final review is required by the VS Code setting', { exact: true }).waitFor();
     console.log('Global and Project Boards passed native, fallback, active and canceled worker input');
   } finally {
     await browser.close();

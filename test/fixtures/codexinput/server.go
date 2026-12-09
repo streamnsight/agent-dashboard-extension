@@ -1,13 +1,17 @@
 // Copyright (c) 2020-2022 Oracle and/or its affiliates. All rights reserved.
 // Licensed under the Universal Permissive License v 1.0 as shown at http://oss.oracle.com/licenses/upl.
 
-// Package codexinput simulates the App Server sequence for Dashboard input tests.
+// Package codexinput simulates the App Server for Dashboard input and review tests.
 package codexinput
 
 import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 
@@ -33,6 +37,7 @@ type Server struct {
 	turns     []row
 	nativeID  string
 	requestNo int
+	reviews   map[string]row
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, req *http.Request) {
@@ -77,10 +82,20 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 			result = row{"account": row{"type": "chatgpt"}}
 		case "account/rateLimits/read":
 			result = row{"ordinaryUsageAllowed": true, "rateLimits": row{"primary": row{"usedPercent": 5}}}
+		case "config/read":
+			result = row{"config": row{"approvals_reviewer": "auto_review"}}
 		case "thread/start":
+			if filepath.Base(filepath.Dir(rpc.Params.CWD)) == "reviews" {
+				result = row{"thread": s.newReview(rpc.Params.CWD)}
+				break
+			}
 			s.cwd = rpc.Params.CWD
 			result = row{"thread": s.thread(false)}
 		case "thread/read", "thread/resume":
+			if review := s.reviews[rpc.Params.ThreadID]; review != nil {
+				result = row{"thread": review}
+				break
+			}
 			if rpc.Params.ThreadID != ThreadID {
 				failure = "wrong thread"
 			}
@@ -89,12 +104,24 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 				s.requestNative()
 			}
 		case "thread/list":
-			if s.cwd == "" {
-				result = row{"data": []row{}}
-			} else {
-				result = row{"data": []row{s.thread(false)}}
+			threads := make([]row, 0, len(s.reviews)+1)
+			if s.cwd != "" {
+				threads = append(threads, s.thread(false))
 			}
+			for _, review := range s.reviews {
+				threads = append(threads, review)
+			}
+			result = row{"data": threads}
 		case "turn/start":
+			if review := s.reviews[rpc.Params.ThreadID]; review != nil && len(rpc.Params.Input) == 1 {
+				turn, err := s.checkReview(review, rpc.Params.Input[0].Text)
+				if err != nil {
+					failure = err.Error()
+				} else {
+					result = row{"turn": turn}
+				}
+				break
+			}
 			switch {
 			case rpc.Params.ThreadID != ThreadID || len(rpc.Params.Input) != 1:
 				failure = "expected a turn in the original thread"
@@ -150,6 +177,63 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 			return
 		}
 	}
+}
+
+func (s *Server) newReview(cwd string) row {
+	if s.reviews == nil {
+		s.reviews = map[string]row{}
+	}
+	id := filepath.Base(cwd)
+	thread := row{"id": id, "cwd": cwd, "status": row{"type": "idle"},
+		"path": filepath.Join(filepath.Dir(cwd), "rollout-"+id+".jsonl")}
+	s.reviews[id] = thread
+	return thread
+}
+
+func (s *Server) checkReview(review row, prompt string) (row, error) {
+	cwd := review["cwd"].(string)
+	git := func(args ...string) (string, error) {
+		command := exec.Command("git", args...)
+		command.Dir = cwd
+		output, err := command.Output()
+		return strings.TrimSpace(string(output)), err
+	}
+	head, err := git("rev-parse", "HEAD")
+	if err != nil || !strings.HasPrefix(prompt, "Agent Dashboard review ") || !strings.Contains(prompt, "Confirm HEAD is "+head) {
+		return nil, fmt.Errorf("the fixture reviewer expected an isolated checkout at the offered commit")
+	}
+	if _, err := git("diff", "--exit-code", "HEAD", "--"); err != nil {
+		return nil, err
+	}
+	const handoff = "Added verified.txt. The repository check passed."
+	report := row{"decision": "integrate", "commit": head, "summary": "Checked the exact fixture result.", "handoff": handoff}
+	content, err := git("show", "HEAD:verified.txt")
+	if err == nil && slices.Contains([]string{"completed by the Claude fixture", "resolved and verified by the fixture"}, content) {
+		report["checks"] = []row{{"command": "git show HEAD:verified.txt", "status": "passed", "detail": "Read the expected fixture content."}}
+		report["criteria"] = []row{{"status": "passed", "detail": "The verified file contains the expected fixture content."}}
+		report["deliverable"] = "Verified the prerequisite file in the successor checkout."
+	} else if s.stage == "done" {
+		report["checks"] = []row{{"command": "Inspect fixture input events", "status": "passed", "detail": "The cancellation completed the original turn."}}
+		report["criteria"] = []row{{"status": "passed", "detail": "The original fixture turn handled each input."}}
+		report["deliverable"] = "Verified the fixture input sequence."
+	} else {
+		report["decision"], report["summary"] = "revise", "verified.txt does not contain the expected fixture result."
+		report["checks"] = []row{{"command": "git show HEAD:verified.txt", "status": "failed", "detail": "Unexpected fixture content."}}
+		report["criteria"] = []row{{"status": "failed", "detail": "Correct verified.txt in the worker checkout."}}
+	}
+	body, err := json.Marshal(report)
+	if err != nil {
+		return nil, err
+	}
+	if err := os.WriteFile(review["path"].(string), nil, 0o600); err != nil {
+		return nil, err
+	}
+	turn := row{"id": review["id"].(string) + "-turn", "status": "completed", "items": []row{
+		{"type": "userMessage", "id": "prompt", "content": []row{{"type": "text", "text": prompt}}},
+		{"type": "agentMessage", "id": "report", "text": "Dashboard review: " + string(body)},
+	}}
+	review["turns"] = []row{turn}
+	return turn, nil
 }
 
 func (s *Server) advance() bool {

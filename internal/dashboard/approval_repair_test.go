@@ -81,6 +81,7 @@ func conflictFixture(t *testing.T, agent *repairFixtureAgent, engine *Engine, pr
 	target = gitMust(t, project.Path, "rev-parse", "HEAD")
 	agent.status(run.SessionID, SessionDone)
 	runCycle(t, engine)
+	recordCheckedFixtureResult(t, engine, run, projectReviewManual, verifiedReview(source, "Verified the original result."))
 	current := readState(t, engine.store).Runs[run.ID]
 	return source, target, acceptance{Approve: true, RunID: run.ID, RunUpdated: &current.Updated, Handoff: "Review draft on the original result."}
 }
@@ -95,6 +96,14 @@ func requestRepair(t *testing.T, engine *Engine, run *Run, review acceptance) *a
 		t.Fatalf("approval should return a repair outcome, got %#v", result)
 	}
 	return outcome
+}
+
+func markInterruptedFixture(t *testing.T, engine *Engine, run *Run) {
+	t.Helper()
+	must(t, engine.store.Change(context.Background(), func(state *State) error {
+		state.Tasks[run.TaskKey].ReviewKind = "interrupted"
+		return nil
+	}))
 }
 
 func TestApprovalRepairConflict(t *testing.T) {
@@ -229,6 +238,7 @@ func TestApprovalRepairConflict(t *testing.T) {
 	gitMust(t, project.Path, "restore", "--staged", "draft.txt")
 	current := board.Runs[run.ID]
 	review.RunUpdated, review.Handoff = &current.Updated, "Verified the conflict resolution."
+	recordCheckedFixtureResult(t, engine, run, projectReviewManual, verifiedReview(corrected, review.Handoff))
 	must(t, engine.accept(ctx, run.TaskKey, review))
 	runCycle(t, engine)
 	state = readState(t, store)
@@ -250,6 +260,7 @@ func TestApprovalRepairIncompleteCommit(t *testing.T) {
 	gitMust(t, run.Worktree, "add", "tracked.txt")
 	agent.status(run.SessionID, SessionDone)
 	runCycle(t, engine)
+	markInterruptedFixture(t, engine, run)
 	current := readState(t, engine.store).Runs[run.ID]
 	review := acceptance{Approve: true, RunID: run.ID, RunUpdated: &current.Updated}
 	outcome := requestRepair(t, engine, run, review)
@@ -267,6 +278,8 @@ func TestApprovalRepairIncompleteCommit(t *testing.T) {
 	runCycle(t, engine)
 	current = readState(t, engine.store).Runs[run.ID]
 	review.RunUpdated = &current.Updated
+	recordCheckedFixtureResult(t, engine, run, projectReviewManual,
+		verifiedReview(gitMust(t, run.Worktree, "rev-parse", "HEAD"), "Verified the completed commit."))
 	must(t, engine.accept(ctx, run.TaskKey, review))
 }
 
@@ -274,6 +287,7 @@ func TestApprovalRepairRecognizesTaskRebase(t *testing.T) {
 	ctx := context.Background()
 	engine, agent, _, project, run, _ := approvalRepairFixture(t)
 	source, target, _ := conflictFixture(t, agent, engine, project, run)
+	markInterruptedFixture(t, engine, run)
 	gitMust(t, run.Worktree, "switch", "--detach", target)
 	current := readState(t, engine.store).Runs[run.ID]
 	review := acceptance{Approve: true, RunID: run.ID, RunUpdated: &current.Updated}
@@ -299,6 +313,8 @@ func TestApprovalRepairRecognizesTaskRebase(t *testing.T) {
 	runCycle(t, engine)
 	current = readState(t, engine.store).Runs[run.ID]
 	review.RunUpdated = &current.Updated
+	recordCheckedFixtureResult(t, engine, run, projectReviewManual,
+		verifiedReview(gitMust(t, run.Worktree, "rev-parse", "HEAD"), "Verified the rebase."))
 	must(t, engine.accept(ctx, run.TaskKey, review))
 }
 
@@ -368,6 +384,8 @@ func TestApprovalRepairDeduplicatesCompletedRepairForSameResultAndTarget(t *test
 	runCycle(t, engine)
 	current := readState(t, engine.store).Runs[run.ID]
 	review.RunUpdated = &current.Updated
+	recordCheckedFixtureResult(t, engine, run, projectReviewManual,
+		verifiedReview(gitMust(t, run.Worktree, "rev-parse", "HEAD"), "Rechecked the uncorrected result."))
 	if err := engine.accept(ctx, run.TaskKey, review); err == nil || !strings.Contains(err.Error(), "A repair already exists") {
 		t.Fatalf("the same uncorrected result should not get a second automatic turn: %v", err)
 	}
@@ -390,6 +408,8 @@ func TestApprovalRepairLeavesIntegrationBlockerForReviewer(t *testing.T) {
 	write(t, filepath.Join(project.Path, "tracked.txt"), "user draft\n")
 	agent.status(run.SessionID, SessionDone)
 	runCycle(t, engine)
+	recordCheckedFixtureResult(t, engine, run, projectReviewManual,
+		verifiedReview(gitMust(t, run.Worktree, "rev-parse", "HEAD"), "Verified the committed change."))
 	err := engine.accept(ctx, run.TaskKey, acceptance{Approve: true, RunID: run.ID})
 	state := readState(t, engine.store)
 	if err == nil || !strings.Contains(err.Error(), "local changes") ||

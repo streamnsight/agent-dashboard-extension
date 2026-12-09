@@ -31,6 +31,9 @@ func TestApproveIntegratesParallelWorktrees(t *testing.T) {
 		codex.status(run.SessionID, SessionDone)
 	}
 	runCycle(t, engine)
+	for _, run := range []*Run{first, second} {
+		recordCheckedFixtureResult(t, engine, run, projectReviewManual, verifiedReview(gitMust(t, run.Worktree, "rev-parse", "HEAD"), "Verified the changes."))
+	}
 	gitMust(t, project.Path, "switch", "-c", "draft")
 	approve := acceptance{Approve: true, RunID: first.ID, Handoff: "Verified the first update."}
 	must(t, engine.accept(ctx, key("APP-01"), approve))
@@ -89,6 +92,7 @@ func TestIntegratedWorkStillRequiresManualApprovalByDefault(t *testing.T) {
 	if state.Tasks[key].ReviewKind != "final" || state.Tasks[dependent].RunID != "" {
 		t.Fatal("an already integrated result still needs final review by default")
 	}
+	recordCheckedFixtureResult(t, engine, run, projectReviewManual, verifiedReview(commit, "Verified the integrated changes."))
 	must(t, engine.accept(ctx, key, acceptance{Approve: true, RunID: run.ID}))
 	runCycle(t, engine)
 	state = readState(t, store)

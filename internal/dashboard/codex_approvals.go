@@ -25,6 +25,7 @@ func (c *Codex) projectApprovals(ctx context.Context, client *rpcSocket, project
 	if project == nil {
 		return approvals
 	}
+	approvals.planningSettingsRead = !project.coordinates()
 	if project.PlanningAgent == CodexAgent && project.PlanningSession != "" {
 		var snapshot struct{ Thread codexThread }
 		id := project.PlanningSession

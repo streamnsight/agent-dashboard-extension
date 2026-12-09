@@ -171,6 +171,10 @@ func TestProjectPauseSharesCapacityAndResumesOriginalCodexSession(t *testing.T) 
 	}
 	fixture.finish(t, secondRun.SessionID, "Other project finished.", 0)
 	runCycle(t, engine)
+	review := verifiedReview(secondRun.Base, "Verified the checkout.")
+	review.Deliverable = "Verified the fixture at its starting commit."
+	finishReview(t, fixture, requireReviewTurn(t, engine, second, secondRun), review, 0)
+	runCycle(t, engine)
 	runCycle(t, engine)
 	board, err = engine.Board(ctx, "")
 	must(t, err)

@@ -84,7 +84,7 @@ func (e *Engine) queueApprovalRepair(ctx context.Context, project Project, task 
 		if automatic && registered.Paused {
 			return errProjectPaused
 		}
-		if automatic && failure.ProjectReviewID == "" && (!automaticReviewCandidate(*state, current, stored) ||
+		if automatic && failure.ProjectReviewID == "" && (!waitingForFinishedReview(*state, current, stored, registered) ||
 			!currentPrerequisites(*state, current, stored) || !current.Spec.equal(task.Spec)) {
 			return errCompletionChanged
 		}
@@ -99,12 +99,11 @@ func (e *Engine) queueApprovalRepair(ctx context.Context, project Project, task 
 		}
 		proof := stored.currentProjectReview()
 		if failure.ProjectReviewID != "" {
-			if !proof.canApply() || proof.ID != failure.ProjectReviewID || !proof.matches(current, stored) ||
-				registered.PlanningSession != proof.SessionID {
+			if !proof.canApply() || proof.ID != failure.ProjectReviewID || !proof.matches(*state, current, stored) ||
+				!proof.belongsTo(registered) {
 				return changedProjectResult("The project-agent review changed before repair")
 			}
-			if planning := state.Sessions[sessionKey(CodexAgent, proof.SessionID)]; planning != nil &&
-				(planning.Status == SessionWaiting || planning.Input.pending()) {
+			if pendingLegacyReview(*state, registered, current, stored) {
 				return errors.New("answer the pending request in the pinned Planning Chat before requesting repair")
 			}
 		}

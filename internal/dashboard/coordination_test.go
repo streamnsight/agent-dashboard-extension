@@ -132,22 +132,25 @@ func TestProjectAgentAssignsAndResumesWithHandoffs(t *testing.T) {
 		}
 	}
 	fixture.finish(t, planning.ID, "Assigned two tasks.", 0)
-	fixture.finish(t, firstRun.SessionID, "## Handoff\nThe worker ran its checks.", 0)
-	runCycle(t, engine)
-	prompts = fixture.prompts(planning.ID)
-	if len(prompts) != 2 || !strings.Contains(prompts[1], "The worker ran its checks.") || strings.Contains(prompts[1], "APP-03") {
-		t.Fatalf("worker completion did not deliver a handoff while keeping its dependent held: %v", prompts)
-	}
-	fixture.finish(t, planning.ID, "Received the handoff.", 0)
 	write(t, filepath.Join(firstRun.Worktree, "tracked.txt"), "accepted prerequisite\n")
 	gitMust(t, firstRun.Worktree, "commit", "-am", "Implement APP-01")
+	fixture.finish(t, firstRun.SessionID, "## Handoff\nThe worker ran its checks.", 0)
+	runCycle(t, engine)
+	reviewer := requireReviewTurn(t, engine, project, firstRun)
+	reviewPrompts := fixture.prompts(reviewer.Turn.SessionID)
+	prompts = fixture.prompts(planning.ID)
+	if len(prompts) != 1 || len(reviewPrompts) != 1 || !strings.Contains(reviewPrompts[0], "The worker ran its checks.") || strings.Contains(reviewPrompts[0], "APP-03") {
+		t.Fatalf("worker completion did not reach the reviewer while keeping its dependent held: %v", reviewPrompts)
+	}
+	finishReview(t, fixture, reviewer, verifiedReview(reviewer.Result.Commit, "Verified the accepted prerequisite."), 0)
+	runCycle(t, engine)
 	must(t, engine.accept(ctx, taskKey("APP-01"), acceptance{Approve: true, RunID: firstRun.ID, Handoff: "The accepted prerequisite is available."}))
 	runCycle(t, engine)
 	state = readState(t, engine.store)
 	prompts = fixture.prompts(planning.ID)
 	commit := state.Tasks[taskKey("APP-01")].Integration
-	if len(prompts) != 3 || commit == "" || !strings.Contains(prompts[2], commit) ||
-		!strings.Contains(prompts[2], "The accepted prerequisite is available.") || !strings.Contains(prompts[2], "APP-03") {
+	if len(prompts) != 2 || commit == "" || !strings.Contains(prompts[1], commit) ||
+		!strings.Contains(prompts[1], "The accepted prerequisite is available.") || !strings.Contains(prompts[1], "APP-03") {
 		t.Fatalf("the accepted result did not wake the agent with its successor: %v", prompts)
 	}
 	turn = state.Projects[project.ID].coordinationTurn()

@@ -91,14 +91,17 @@ func (e *Engine) stopAtTokenLimit(ctx context.Context, state State) {
 		}
 	}
 	for _, project := range state.Projects {
-		if turn := project.coordinationTurn(); turn != nil && turn.NativeID != "" {
+		for _, turn := range []*coordinationTurn{project.coordinationTurn(), project.reviewCodexTurn()} {
+			if turn == nil || turn.NativeID == "" {
+				continue
+			}
 			interrupts.Add(1)
 			go func() {
 				defer interrupts.Done()
 				stop, cancel := context.WithTimeout(ctx, 4*time.Second)
 				defer cancel()
 				if err := codex.interruptForBudget(stop, turn.SessionID, turn.NativeID); err != nil && ctx.Err() == nil {
-					slog.Warn("interrupt Planning Chat at token limit", "project", project.ID, "error", err)
+					slog.Warn("interrupt managed project turn at token limit", "project", project.ID, "error", err)
 				}
 			}()
 		}

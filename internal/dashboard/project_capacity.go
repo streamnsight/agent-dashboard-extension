@@ -47,6 +47,13 @@ func countProjectWorkers(state State) map[string]projectWorkerSlots {
 		}
 		counts[task.ProjectID] = slots
 	}
+	for id, project := range state.Projects {
+		if project.ReviewTurn != nil && projectAgentLimit(state, id) > 0 {
+			slots := counts[id]
+			slots.inUse++
+			counts[id] = slots
+		}
+	}
 	return counts
 }
 

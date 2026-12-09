@@ -16,6 +16,7 @@ test('review shows the current blocker and only offers approval for human review
     { key: 'discovered', projectId: 'site', title: 'Discovered session', reason: 'Check the latest result from the original session', action: 'Ask Original Session' },
     { key: 'input', projectId: 'site', title: 'Needs a decision', reason: 'Which branch should I use?', action: 'Send Answers' },
     { key: 'planning', projectId: 'site', title: 'Planning decision', reason: 'Can I integrate this result?', action: 'Open Planning Chat' },
+    { key: 'reviewer', projectId: 'tool', title: 'Reviewer decision', reason: 'Which fixture should I use?', action: 'Open Review Session' },
     { key: 'manual', projectId: 'tool', title: 'Manual review', reason: 'Final review is required by the VS Code setting', action: 'Approve' }
   ];
   const tasks = {}, runs = {}, blocked = {};
@@ -26,7 +27,11 @@ test('review shows the current blocker and only offers approval for human review
     blocked[key] = reason;
   }
   const blocker = 'The latest response identifies no verified result.';
-  const state = { projects, tasks, runs, blocked, automaticReview: { git: true }, reviewInPlanning: { planning: true },
+  runs.manual.projectReviews = [{ dedicated: true, status: 'manual', report: { commit: 'fixture-commit', summary: 'Independent review passed.',
+    checks: [{ command: 'go test ./...', status: 'passed', detail: 'All packages passed.' }],
+    criteria: [{ status: 'passed', detail: 'Verified the fixture requirement.' }] } }];
+  const state = { projects, tasks, runs, blocked, automaticReview: { git: true, reviewer: true }, reviewInPlanning: { planning: true },
+    reviewerSessions: { reviewer: 'dedicated-review-thread' },
     sessions: { 'codex:planning': { status: 'idle', input: { question: blocked.planning } } },
     running: 0, waiting: 1, available: 1, settings: { maxConcurrent: 1 }, details: {
       discovered: { importedReview: { blocker, canPrepare: true } },
@@ -46,6 +51,10 @@ test('review shows the current blocker and only offers approval for human review
         const dialog = page.getByRole('dialog', { name: title });
         await dialog.getByText(key === 'discovered' ? blocker : reason, { exact: true }).first().waitFor();
         await dialog.getByRole('button', { name: action, exact: true }).waitFor();
+        if (key === 'manual') {
+          await dialog.getByText('go test ./... · passed · All packages passed.').waitFor();
+          await dialog.getByText('passed · Verified the fixture requirement.').waitFor();
+        }
         assert.equal(await dialog.getByRole('button', { name: /^Approve/ }).count(), action === 'Approve' ? 1 : 0);
         await dialog.getByRole('button', { name: 'Close details' }).click();
       }
