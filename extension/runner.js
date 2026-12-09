@@ -1,17 +1,34 @@
+// Copyright (c) 2020-2022 Oracle and/or its affiliates. All rights reserved.
+// Licensed under the Universal Permissive License v 1.0 as shown at http://oss.oracle.com/licenses/upl.
+
 'use strict';
 
+const { execFile } = require('node:child_process');
 const crypto = require('node:crypto');
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const http = require('node:http');
+const { promisify } = require('node:util');
 const platform = require('./runner-platform');
 
 const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
+const run = promisify(execFile);
+
+function olderVersion(current, bundled) {
+  // Dashboard releases use major.minor.patch. Leave unknown builds running.
+  const parts = version => /^(\d+)\.(\d+)\.(\d+)$/.exec(version)?.slice(1).map(Number);
+  const previous = parts(current);
+  const next = parts(bundled);
+  if (!previous || !next) return false;
+  const changed = previous.findIndex((part, index) => part !== next[index]);
+  return changed !== -1 && previous[changed] < next[changed];
+}
 
 class Runner {
-  constructor(extensionPath, configuredAgents) {
+  constructor(extensionPath, configuredAgents, bundledVersion) {
     this.extensionPath = extensionPath;
     this.configuredAgents = configuredAgents;
+    this.bundledVersion = bundledVersion;
     this.dataDir = platform.dataDirectory();
   }
 
@@ -96,12 +113,21 @@ class Runner {
   }
 
   async start() {
+    return await this.reconnect() || this.connect(true);
+  }
+
+  reconnect() {
+    return this.connect(false);
+  }
+
+  async connect(startIfStopped) {
     if (this.startup) return this.startup;
-    this.startup = this.launch();
+    this.startup = this.launch(startIfStopped);
     try { return await this.startup; } finally { this.startup = null; }
   }
 
   async stop() {
+    await this.startup?.catch(() => {});
     if (!(await this.health())) return;
     const { pid } = await this.call('stop');
     for (let attempt = 0; attempt < 80; attempt++) {
@@ -111,36 +137,62 @@ class Runner {
     throw new Error('The Agent Dashboard runner is still shutting down.');
   }
 
-  async launch() {
+  async launch(startIfStopped) {
     const current = await this.health();
-    if (current) return current;
+    if (!current && !startIfStopped) return null;
+    if (current && !olderVersion(current.version, this.bundledVersion)) return current;
     if (!platform.supported) {
       throw new Error(`Agent Dashboard has no runner for ${platform.target}.`);
     }
+    let identity;
+    if (current?.pid) {
+      identity = `pid:${current.pid}`;
+    } else if (current) {
+      // Releases before 0.1.29 have no PID in health. Snapshot the socket around another health check.
+      const socket = await this.endpoint();
+      identity = await platform.legacySocketIdentity(socket);
+      const observed = await this.health();
+      if (observed?.version !== current.version || observed.pid || observed.dataDir !== current.dataDir ||
+          await platform.legacySocketIdentity(socket) !== identity) {
+        throw new Error('The previous runner changed before the upgrade could be prepared.');
+      }
+    }
     const directory = path.dirname(await this.workspaceFile());
     const target = await this.installBundledRunner(directory);
+    if (this.bundledVersion) {
+      const { stdout } = await run(target, ['--version'], { timeout: 5000, maxBuffer: 4096, windowsHide: true });
+      if (stdout.trim() !== this.bundledVersion) {
+        throw new Error(`The bundled runner reported version ${JSON.stringify(stdout.trim())}. Expected ${this.bundledVersion}.`);
+      }
+    }
     const logs = path.join(directory, 'logs');
     await fs.mkdir(logs, { recursive: true, mode: 0o700 });
 
     const args = ['serve', '--data-dir', directory];
-    for (const [agent, executable] of Object.entries(this.configuredAgents())) {
+    if (current) args.push('--replace-identity', identity, '--replace-version', current.version);
+    const agents = current ? { codex: current.codex, claude: current.claude } : this.configuredAgents();
+    for (const [agent, executable] of Object.entries(agents)) {
       if (executable) args.push(`--${agent}`, executable);
     }
     const log = await fs.open(path.join(logs, 'runner.log'), 'a', 0o600);
-    let error;
+    let child, error;
     try {
-      const child = platform.spawnRunner(target, args, log.fd);
+      child = platform.spawnRunner(target, args, log.fd);
       child.once('error', failure => { error = failure; });
     } finally {
       await log.close();
     }
-    for (let attempt = 0; attempt < 35; attempt++) {
-      if (error) throw error;
+    const deadline = Date.now() + (current ? 20000 : 5250);
+    do {
       const started = await this.health();
-      if (started) return started;
+      const updatedByPeer = started?.pid !== child.pid && olderVersion(this.bundledVersion, started?.version);
+      if (started?.pid > 0 && started.pid !== current?.pid && (!this.bundledVersion ||
+          started.version === this.bundledVersion || updatedByPeer)) return started;
+      if (error) throw error;
       await pause(150);
-    }
-    throw new Error(`The runner could not start. See ${path.join(logs, 'runner.log')}.`);
+    } while (Date.now() < deadline);
+    const problem = current ? `Could not switch the runner to ${this.bundledVersion}.` : 'The runner could not start.';
+    throw new Error(`${problem} See ${path.join(logs, 'runner.log')}.`);
   }
 
   installBundledRunner(directory) {

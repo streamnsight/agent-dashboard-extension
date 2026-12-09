@@ -1,3 +1,6 @@
+// Copyright (c) 2020-2022 Oracle and/or its affiliates. All rights reserved.
+// Licensed under the Universal Permissive License v 1.0 as shown at http://oss.oracle.com/licenses/upl.
+
 package dashboard
 
 import (
@@ -76,12 +79,21 @@ func callLocalRunner(dataDir string, request apiRequest, output io.Writer) error
 		return runnerplatform.DialRunner(ctx, directory)
 	}}
 	defer transport.CloseIdleConnections()
-	client := http.Client{Transport: transport, Timeout: 55 * time.Second}
+	client := &http.Client{Transport: transport, Timeout: 55 * time.Second}
+	return postLocalRunner(context.Background(), client, request, output)
+}
+
+func postLocalRunner(ctx context.Context, client *http.Client, request apiRequest, output io.Writer) error {
 	body, err := json.Marshal(request)
 	if err != nil {
 		return err
 	}
-	response, err := client.Post("http://localhost/rpc", "application/json", bytes.NewReader(body))
+	rpc, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://localhost/rpc", bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	rpc.Header.Set("Content-Type", "application/json")
+	response, err := client.Do(rpc)
 	if err != nil {
 		return fmt.Errorf("check that the Agent Dashboard runner is started, then retry the same request (%w)", err)
 	}
