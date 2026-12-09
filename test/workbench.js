@@ -1055,7 +1055,7 @@ async function verifyPlanReviewWorkbench(runner, first, second) {
     await fs.writeFile(sitePlan, problem);
     await stale.evaluate(button => button.click());
     await stale.dispose();
-    await projectBoard.locator('#notice').filter({ hasText: 'the saved plan changed since preview' }).waitFor();
+    await projectBoard.locator('#notice.error').filter({ hasText: 'Review the current draft before publishing' }).waitFor();
     for (const preview of [globalPreview, projectPreview]) {
       await preview.getByText(/Prerequisite TEST-99 is missing/).waitFor();
       for (const name of ['Publish Plan', 'Publish and Start Working']) {
@@ -1063,15 +1063,29 @@ async function verifyPlanReviewWorkbench(runner, first, second) {
       }
       await preview.getByRole('button', { name: 'Repair with Planning Chat' }).waitFor();
     }
+    assert.equal((await runner.call('board')).tasks[`${site.id}:TEST-01`], undefined);
     const reviewed = draft.replace('Sample task', 'Reviewed task');
     await fs.writeFile(sitePlan, reviewed);
     for (const preview of [globalPreview, projectPreview]) await preview.getByText('TEST-01 Reviewed task', { exact: true }).waitFor();
     await capture(projectPage, 'new-plan-preview.png');
-    await projectPreview.getByRole('button', { name: 'Publish Plan', exact: true }).click();
-    for (const [frame, preview] of [[global, globalPreview], [projectBoard, projectPreview]]) {
-      await preview.getByText('This saved revision is published.', { exact: true }).waitFor();
-      await close(preview);
+    const publish = projectPreview.getByRole('button', { name: 'Publish Plan', exact: true });
+    await fs.rename(sitePlan, `${sitePlan}.saved`);
+    try {
+      await publish.click();
+      await projectBoard.locator('#notice.error').filter({ hasText: /PLAN\.md.*no such file/i }).waitFor();
+      await projectPreview.getByText('TEST-01 Reviewed task', { exact: true }).waitFor();
+      assert.ok(await publish.isEnabled(), 'a failed publication allows a retry in the same preview');
+    } finally {
+      await fs.rename(`${sitePlan}.saved`, sitePlan);
+    }
+    await publish.click();
+    await projectPreview.waitFor({ state: 'hidden' });
+    await globalPreview.getByText('This saved revision is published.', { exact: true }).waitFor();
+    await close(globalPreview);
+    for (const frame of [global, projectBoard]) {
       await card(frame, site).waitFor({ state: 'detached' });
+      await control(frame, site, 'Run').waitFor();
+      await lane(frame, site.name).locator('.column.todo').getByRole('button', { name: 'Reviewed task', exact: true }).waitFor();
     }
     await capture(projectPage, 'published-plan-held.png');
     await requireHeld(site, 'TEST-01');
@@ -1096,11 +1110,51 @@ async function verifyPlanReviewWorkbench(runner, first, second) {
     await verifyCard(projectBoard, site, 2);
     const immediate = await checkPlan(global, site.name);
     await immediate.getByRole('button', { name: 'Publish and Start Working', exact: true }).click();
-    await immediate.getByText('This saved revision is published.', { exact: true }).waitFor();
-    await close(immediate);
-    await column(global, site).getByRole('button', { name: 'Start directly', exact: true }).waitFor();
-    await card(projectBoard, site).waitFor({ state: 'detached' });
-    console.log('New and adopted plan review, held starts, Run and immediate publication passed in the installed VSIX');
+    await immediate.waitFor({ state: 'hidden' });
+    for (const frame of [global, projectBoard]) {
+      await card(frame, site).waitFor({ state: 'detached' });
+      await control(frame, site, 'Pause').waitFor();
+      await column(frame, site).getByRole('button', { name: 'Start directly', exact: true }).waitFor();
+    }
+    console.log('Both publish actions closed the submitting preview and updated both boards. Stale and failed publications kept the preview open.');
+
+    const last = next.replace('TEST-02 Start directly', 'TEST-03 Delayed publication');
+    await fs.writeFile(sitePlan, `${reviewed}\n${next}\n${last}`);
+    const submitting = await checkPlan(global, site.name);
+    await submitting.getByText('TEST-03 Delayed publication', { exact: true }).waitFor();
+    const { panel: { webview } } = await vscode.commands.executeCommand('agentDashboard.openGlobalBoard');
+    const postMessage = webview.postMessage;
+    let delayed;
+    // Deliver the real success reply after the owner opens another drawer.
+    webview.postMessage = async message => {
+      if (message.type !== 'publication' || message.error) return postMessage.call(webview, message);
+      delayed = message;
+      return true;
+    };
+    try {
+      await submitting.getByRole('button', { name: 'Publish Plan', exact: true }).click();
+      await until(() => delayed, 'the extension did not send the publication reply');
+      assert.ok(await submitting.isVisible(), 'the preview waits for the publication reply');
+      await close(submitting);
+      const check = vscode.commands.executeCommand('agentDashboard.checkPlan');
+      await page.locator('.quick-input-widget').getByText(site.name, { exact: true }).click();
+      await check;
+      await submitting.getByText('This saved revision is published.', { exact: true }).waitFor();
+      const deliver = () => global.evaluate(message => window.dispatchEvent(new MessageEvent('message', { data: message })), delayed);
+      await deliver();
+      assert.ok(await submitting.isVisible(), 'a delayed success leaves the reopened preview visible');
+      await close(submitting);
+      const task = lane(global, site.name).locator('.column.todo article.card').filter({ hasText: 'TEST-03' });
+      await task.getByRole('button', { name: 'Details', exact: true }).click();
+      const details = global.getByRole('dialog', { name: 'Delayed publication', exact: true });
+      await details.waitFor();
+      await deliver();
+      assert.ok(await details.isVisible(), 'a delayed success leaves task details visible');
+      await close(details);
+      console.log('A delayed publication reply left a reopened preview and task details visible');
+    } finally {
+      webview.postMessage = postMessage;
+    }
 
     await fs.writeFile(path.join(second, 'PLAN.md'), '# Tool plan\n\n## Tasks\n');
     const importPreview = await checkPlan(global, tool.name);
@@ -1188,8 +1242,8 @@ async function verifyWorkbench(runner, first, second, currentVersion) {
     assert.ok(!(await runner.call('board')).tasks[`${site.id}:TEST-01`]);
     await preview.getByRole('button', { name: 'Close details' }).click();
 
-    await publishPlan(frame, site.name);
-    await publishPlan(frame, tool.name);
+    await publishPlan(frame, site.name, !currentVersion);
+    await publishPlan(frame, tool.name, !currentVersion);
     if (currentVersion) await verifyTaskIntake(frame, site.name, firstPlan);
     for (const project of [site, tool]) {
       if (project.paused) await runner.call('projectRunState', { projectId: project.id, paused: false });
@@ -1970,11 +2024,14 @@ async function checkPlan(frame, project) {
   return dialog;
 }
 
-async function publishPlan(frame, project) {
+async function publishPlan(frame, project, legacy = false) {
   const dialog = await checkPlan(frame, project);
-  await dialog.getByRole('button', { name: 'Publish Plan' }).click();
-  await dialog.getByText('This saved revision is published.', { exact: true }).waitFor();
-  await dialog.getByRole('button', { name: 'Close details' }).click();
+  await dialog.getByRole('button', { name: 'Publish Plan', exact: true }).click();
+  if (legacy) {
+    await dialog.getByText('This saved revision is published.', { exact: true }).waitFor();
+    await dialog.getByRole('button', { name: 'Close details' }).click();
+  }
+  await dialog.waitFor({ state: 'hidden' });
 }
 
 async function findBoard(browser, targetPage, scope) {
