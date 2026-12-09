@@ -1139,3 +1139,30 @@ The Project Board filters its cards by project and currently reads the same acti
 - **Agents active**, **Waiting for input**, and **Ready to start** on the Project Board describe the selected project. Attribute managed workers, pinned Planning Chats, and discovered sessions using the runner's existing project ownership rules, including sessions in managed worktrees. Count each session once. A project with zero activity shows zero counts.
 - The Global Board counts activity across projects, including unassigned sessions. Label any shared slot or token-budget indicators shown on the Project Board as shared. Apply scheduler capacity and budget checks against the shared runner state.
 - Verify a project with an active agent, a second project with an agent waiting for input, and an unassigned active session. Check each Project Board and the Global Board as agents start, wait, and resume or finish. Use the dedicated Desktop 2 test app for visible checks after confirming its Dock assignment and focus behavior.
+
+### ADE-52 Clarify board navigation and project controls
+
+- Depends on: ADE-40, ADE-45, ADE-49
+- Agent: codex
+
+Rename the global board navigation action, make the project controls explicit, and remove the separate Pin Planning Chat action.
+
+#### Acceptance criteria
+
+- **View All Projects** replaces **Open Global Board** in the Project Board and Command Palette. Both entry points open the existing Global Board.
+- On both boards, a paused project shows its play icon with **Run**, and a running project shows its pause icon with **Pause**. Both actions use black icons and labels on a readable button surface in light and dark themes. The existing tooltips, keyboard actions, and project state updates still work.
+- Remove **Pin Planning Chat** from the project menu and update the guidance that points to it. **Planning Chat** and clicking the project title still open the saved chat in the project's VS Code window. Project creation, adoption, and recovery when the saved chat is missing remain available.
+- Verify the affected controls and chat navigation on both boards with the existing workbench fixtures. Follow the Desktop 2 instructions for visible Mac tests.
+
+### ADE-53 Complete verified cards when finished-work review is off
+
+- Depends on: ADE-38, ADE-48, ADE-50
+- Agent: codex
+
+In 0.1.32 the runner sees this project's **Require Review of Finished Work** setting as off, yet finished cards remain in Review. ADE-43 carries an earlier integration hold after its release to main, which is separate from the project's configured integration branch. A discovered session also shows final review without a current verified result. Trace both cases and fix the acceptance path and board feedback.
+
+#### Acceptance criteria
+
+- With review off, eligible finished work with current passing verification integrates through the existing guarded path. The card moves to Done, saves its handoff, and releases dependents without an Approve click. Cover results already in Review when the setting changes or the runner restarts.
+- Reconsider a held result when its underlying blocker is resolved. Check the exact result against the configured integration branch and keep explicit human requests, required sign-off, unresolved Git problems, and missing or stale evidence visible with the specific reason and available action. Return recoverable issues to the existing session. Keep manual approval for projects that require it.
+- Verify the off and on policies in two isolated projects. Include a previously held result, a discovered session without verified evidence, and a genuine human-input request. Use targeted runner and board tests and follow the Desktop 2 instructions for visible Mac tests.
