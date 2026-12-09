@@ -413,17 +413,33 @@ async function verifyBoardRouting(runner, first, second, worktree) {
   }
 }
 
-async function verifyPackageSmoke(runner, directory, version, previousVersion, upgradeState) {
-  assert.equal(await runner.health(), null, 'there is no runner before opening the board');
+async function verifyPackageSmoke(runner, directory, version, upgrade, upgradeState) {
+  let runtime;
+  if (upgrade) {
+    const { previous, expected, stale, output } = upgrade;
+    if (stale) assert.equal(version, previous.version, 'the stale host loaded the previous VSIX');
+    else assert.notEqual(version, previous.version, 'the upgraded host loaded a different VSIX');
+    if (expected && !stale) assert.equal(version, expected.version, 'the reload used the updated VSIX');
+    await until(async () => {
+      runtime = await runner.health();
+      return runtime?.version === (expected?.version || version) && runtime.pid > 0 && runtime.pid !== previous.pid;
+    }, 'extension activation alone did not connect to the exact updated runner version');
+    if (expected) assert.equal(runtime.pid, expected.pid, 'the window reconnected without replacing the runner');
+    if (output) await fs.writeFile(output, JSON.stringify({ pid: runtime.pid, version: runtime.version }));
+  } else {
+    assert.equal(await runner.health(), null, 'there is no runner before opening the board');
+  }
   const board = await vscode.commands.executeCommand('agentDashboard.openGlobalBoard');
   assert.ok(board, 'the installed extension opened its webview');
   await until(() => board.panel.visible && vscode.window.tabGroups.activeTabGroup.activeTab?.label === 'Global Board',
     'the Global Board did not become visible');
-  const runtime = await vscode.commands.executeCommand('agentDashboard.startRunner');
-  assert.ok(runtime, 'the installed runner started');
-  assert.equal(runtime.version, version);
+  if (!upgrade) {
+    runtime = await vscode.commands.executeCommand('agentDashboard.startRunner');
+    assert.ok(runtime, 'the installed runner started');
+    assert.equal(runtime.version, version);
+  }
   assert.equal(runtime.claude, vscode.workspace.getConfiguration('agentDashboard').get('claudeExecutable'));
-  const project = previousVersion
+  const project = upgrade
     ? await runner.call('resolveProject', { path: directory })
     : await runner.call('register', { path: directory, agent: 'claude' });
   assert.ok(project, 'the board has the test project');
@@ -433,9 +449,7 @@ async function verifyPackageSmoke(runner, directory, version, previousVersion, u
   const retainedSettings = { maxConcurrent: 7, dispatchEnabled: false, tokenLimit: 12345, allowCodexWorkspaceCredits: false };
   const evidence = 'Verified the initial project commit.';
   const commit = upgradeState && execFileSync('git', ['rev-parse', 'HEAD'], { cwd: directory, encoding: 'utf8' }).trim();
-  if (previousVersion) {
-    assert.notEqual(runtime.version, previousVersion, 'the updated VSIX starts its own runner');
-  } else {
+  if (!upgrade) {
     const history = '\n### TEST-02 Earlier task\n\nRecorded before upgrading.\n\n#### Acceptance criteria\n- The initial project commit is on main.\n';
     await fs.writeFile(path.join(directory, 'PLAN.md'), upgradeState ? draft + history : draft);
     const { revision } = await runner.call('preview', { projectId: project.id });
@@ -461,9 +475,9 @@ async function verifyPackageSmoke(runner, directory, version, previousVersion, u
       if (registered[setting] && Object.keys(registered[setting]).length === 0) delete registered[setting];
     }
     const state = { database, project: registered, queued: tasks[key], completed: tasks[completedKey], settings, claude: runtime.claude };
-    if (previousVersion) {
+    if (upgrade) {
       assert.deepEqual(state, JSON.parse(await fs.readFile(upgradeState, 'utf8')), 'the upgrade preserved stored board data and settings');
-      console.log(`Installed VSIX upgrade ${previousVersion} to ${version} preserved the database, project path, task history and settings`);
+      console.log(`VSIX ${version} connected to runner ${runtime.version} (PID ${runtime.pid}) with the saved history and settings`);
     } else {
       await fs.writeFile(upgradeState, JSON.stringify(state));
     }

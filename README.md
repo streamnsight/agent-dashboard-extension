@@ -1,3 +1,6 @@
+<!-- Copyright (c) 2020-2022 Oracle and/or its affiliates. All rights reserved.
+Licensed under the Universal Permissive License v 1.0 as shown at http://oss.oracle.com/licenses/upl. -->
+
 # Agent Dashboard
 
 Agent Dashboard tracks local Codex and Claude Code work in VS Code. The Global Board shows every project and discovered work. The Project Board gives a single checkout its own planning, task, and review view. Both connect to one local runner.
@@ -15,7 +18,7 @@ Click a project name on the Global Board to open or focus its folder window. Its
 
 The runner starts as a separate local process and keeps dispatching while VS Code is closed and the computer is awake. All VS Code windows for the same user reconnect to the runner. Use **Agent Dashboard: Stop Runner** to stop the scheduler.
 
-After installing an updated VSIX, use **Stop Runner** and **Start Runner** when you're ready to switch to the bundled runner in that version. The runner uses the same local project and task history. Runner filenames include a hash of the executable. Existing copies stay available for saved hook commands.
+After installing an updated VSIX, the extension verifies its bundled runner and upgrades an older running version when it activates. The new runner reconnects to the same sessions and uses the same project and task history. If the runner was stopped, use **Start Runner** when you're ready. Existing binaries stay available for saved hook commands.
 
 ## Publish work and review it
 
@@ -112,6 +115,6 @@ Use `npm run test:runner -- -run 'TestPlanValidation|TestPublishRequiresExactVal
 
 Run `npm run package` with Node.js and the toolchain for the target architecture to write `dist/agent-dashboard-<platform>.vsix`. The **Desktop VSIX** GitHub Actions workflow builds and uploads one archive per target under the same extension ID and version. It checks the target metadata, executable architecture and version, and system library dependencies, then runs the installed desktop test. To run the archive check locally, use `python3 scripts/verify-vsix.py <platform> <vsix>` on the build host.
 
-Pass two VSIXs with distinct versions in release order to the installed desktop test. It starts the updated runner and checks that the same SQLite data directory retains the project path, queued task, completed task and its evidence, and runner settings. For the macOS pilot, `npm run test:vscode --` accepts the same paths and runs the full workflow. The launcher command also accepts one VSIX path.
+Pass two VSIXs in release order to the installed desktop test. It installs the newer VSIX while the previous runner is active and checks that activation connects both windows to the same updated process with the saved project, task history, and runner settings. For the macOS pilot, `npm run test:vscode --` accepts the same paths and runs the full workflow. The launcher command also accepts one VSIX path.
 
 The VS Code tests use isolated profiles. The full workflow uses disposable repositories and a simulated worker. The installed desktop test downloads VS Code unless `VSCODE_EXECUTABLE_PATH` is set to a matching desktop installation. Use `xvfb-run -a` for Linux CI without a desktop session. The source repository's development plan tracks signed-in agent validation.

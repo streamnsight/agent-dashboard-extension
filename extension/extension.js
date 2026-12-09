@@ -77,6 +77,7 @@ function activate(context) {
     if (state.focused) void controller.guard(() => controller.resumeWindowOpens());
   }));
   controller.watchProjectPreferences();
+  void controller.connectRunner();
   void controller.guard(() => controller.watchWindowOpens());
   if (controller.isMaster()) void controller.guard(async () => {
     await controller.open('');
@@ -93,7 +94,7 @@ class Dashboard {
     this.runner = new Runner(context.extensionPath, () => {
       const config = vscode.workspace.getConfiguration('agentDashboard');
       return { codex: config.get('codexExecutable'), claude: config.get('claudeExecutable') };
-    });
+    }, context.extension.packageJSON.version);
     this.chatIntake = new CodexChatIntake(context.extensionPath, this.runner.dataDir);
   }
 
@@ -208,10 +209,26 @@ class Dashboard {
   }
 
   async start() {
-    const runtime = await vscode.window.withProgress({ location: vscode.ProgressLocation.Window, title: 'Starting Agent Dashboard runner' }, () => this.runner.start());
-    await this.syncProjectPreferences();
-    this.refreshAll();
-    return runtime;
+    return this.connectRunner(true);
+  }
+
+  async connectRunner(start = false) {
+    try {
+      const runtime = start
+        ? await vscode.window.withProgress({ location: vscode.ProgressLocation.Window, title: 'Starting Agent Dashboard runner' }, () => this.runner.start())
+        : await this.runner.reconnect();
+      if (runtime) await this.syncProjectPreferences();
+      return runtime;
+    } catch (error) {
+      const active = await this.runner.health();
+      const pid = active?.pid ? ` (PID ${active.pid})` : '';
+      const state = active ? `Runner ${active.version}${pid} is responding.` : 'No runner is responding.';
+      void vscode.window.showErrorMessage(`Agent Dashboard: ${state} ${error.message}`, 'Retry').then(choice => {
+        if (choice) void this.start();
+      });
+    } finally {
+      this.refreshAll();
+    }
   }
 
   async stop() {

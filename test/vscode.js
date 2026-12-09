@@ -49,15 +49,8 @@ async function run() {
     return;
   }
   if (scope === 'packageSmoke') {
-    const originalPath = process.env.PATH;
-    // The installed extension and its runner can find Git, but no build tools.
-    process.env.PATH = process.env.AGENT_DASHBOARD_TEST_RUNTIME_PATH;
-    try {
-      await verifyPackageSmoke(runner, first, extension.packageJSON.version, process.env.AGENT_DASHBOARD_TEST_PREVIOUS_VERSION,
-        process.env.AGENT_DASHBOARD_TEST_UPGRADE_STATE);
-    } finally {
-      process.env.PATH = originalPath;
-    }
+    await verifyPackageSmoke(runner, first, extension.packageJSON.version,
+      JSON.parse(process.env.AGENT_DASHBOARD_TEST_PACKAGE_UPGRADE), process.env.AGENT_DASHBOARD_TEST_UPGRADE_STATE);
     console.log('Installed VSIX opened the board with Git and the native agent fixture');
     return;
   }
@@ -103,8 +96,11 @@ async function run() {
     assert.match(await fs.readFile(path.join(runtime.dataDir, 'GLOBAL_PLAN.md'), 'utf8'), /Outside test session/);
   } else if (process.env.AGENT_DASHBOARD_TEST_UPDATED_VERSION) {
     assert.equal(extension.packageJSON.version, process.env.AGENT_DASHBOARD_TEST_UPDATED_VERSION);
-    const runtime = await vscode.commands.executeCommand('agentDashboard.startRunner');
-    assert.equal(runtime?.version, extension.packageJSON.version, 'the updated extension starts its bundled runner');
+    await until(async () => {
+      const runtime = await runner.health();
+      return runtime?.version === extension.packageJSON.version && runtime.pid > 0 &&
+        runtime.pid !== Number(process.env.AGENT_DASHBOARD_TEST_PREVIOUS_PID);
+    }, 'activation replaced the live runner with the exact VSIX version');
   } else {
     assert.ok(await runner.health(), 'the same runner remains connected after closing VS Code');
   }

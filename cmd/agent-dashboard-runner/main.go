@@ -1,3 +1,6 @@
+// Copyright (c) 2020-2022 Oracle and/or its affiliates. All rights reserved.
+// Licensed under the Universal Permissive License v 1.0 as shown at http://oss.oracle.com/licenses/upl.
+
 package main
 
 import (
@@ -36,6 +39,8 @@ func run(args []string) error {
 	dataDir := flags.String("data-dir", "", "Agent Dashboard data directory")
 	codex := flags.String("codex", "", "Path to the Codex CLI")
 	claude := flags.String("claude", "", "Path to the Claude Code CLI")
+	replaceIdentity := flags.String("replace-identity", "", "Process or socket identity of the runner to replace")
+	replaceVersion := flags.String("replace-version", "", "Version of the running process to replace")
 	if err := flags.Parse(args[1:]); err != nil {
 		return err
 	}
@@ -47,13 +52,17 @@ func run(args []string) error {
 	}
 	switch args[0] {
 	case "serve":
+		if (*replaceIdentity == "") != (*replaceVersion == "") {
+			return errors.New("pass both --replace-identity and --replace-version to replace a running version")
+		}
 		executable, err := os.Executable()
 		if err != nil {
 			return err
 		}
 		ctx, cancel := runnerplatform.ShutdownContext()
 		defer cancel()
-		return dashboard.Serve(ctx, dashboard.ServerOptions{DataDir: *dataDir, Executable: executable, Codex: *codex, Claude: *claude})
+		return dashboard.Serve(ctx, dashboard.ServerOptions{DataDir: *dataDir, Executable: executable,
+			Codex: *codex, Claude: *claude, ReplaceIdentity: *replaceIdentity, ReplaceVersion: *replaceVersion})
 	case "hook":
 		input, err := io.ReadAll(io.LimitReader(os.Stdin, 2<<20))
 		if err != nil {

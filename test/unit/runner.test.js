@@ -1,3 +1,6 @@
+// Copyright (c) 2020-2022 Oracle and/or its affiliates. All rights reserved.
+// Licensed under the Universal Permissive License v 1.0 as shown at http://oss.oracle.com/licenses/upl.
+
 'use strict';
 
 const assert = require('node:assert/strict');
@@ -61,6 +64,9 @@ test('runner upgrades retain the prior binaries and concurrent installs share a 
   const update = await installRunner(root, data);
   assert.notEqual(update, first);
   assert.equal(await fs.readFile(first, 'utf8'), 'first runner');
+  assert.equal(await fs.readFile(update, 'utf8'), 'second runner');
+  await fs.writeFile(update, 'damaged cache');
+  assert.equal(await installRunner(root, data), update);
   assert.equal(await fs.readFile(update, 'utf8'), 'second runner');
   assert.equal(await fs.readFile(legacy, 'utf8'), 'legacy runner');
   assert.equal((await fs.readdir(path.dirname(legacy))).length, 3);

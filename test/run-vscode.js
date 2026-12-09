@@ -8,11 +8,14 @@ const fs = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
 const net = require('node:net');
-const { execFileSync, spawn } = require('node:child_process');
+const { execFile, execFileSync, spawn } = require('node:child_process');
 const { once } = require('node:events');
-const { parseArgs } = require('node:util');
+const { parseArgs, promisify } = require('node:util');
 const { downloadAndUnzipVSCode, runTests, resolveCliPathFromVSCodeExecutablePath } = require('@vscode/test-electron');
 const { Runner } = require('../extension/runner');
+const { legacySocketIdentity, processRunning } = require('../extension/runner-platform');
+
+const run = promisify(execFile);
 
 async function main() {
   const flags = ['launcher', 'chat-intake', 'package-smoke', 'review-policy', 'worker-input', 'project-run',
@@ -163,16 +166,35 @@ async function main() {
     if (smoke && updatePackage) {
       const previous = await runner.health();
       if (!previous) throw new Error('The installed runner did not stay running after VS Code closed.');
-      await stopRunner();
+      const socket = previous.pid ? '' : await legacySocketIdentity(await runner.endpoint());
+      const staleExtensions = path.join(root, 'stale-extensions');
+      await fs.cp(extensions, staleExtensions, { recursive: true });
       install(updatePackage, smokeProfile);
-      await runWindow('packageSmoke', first, previous.version);
+      assert.deepEqual(await runner.health(), previous, 'the previous runner is still serving after the VSIX installation');
+
+      const profiles = ['profile-packageSmoke', 'profile-packagePeer'];
+      const observed = profile => path.join(root, `${profile}-runtime.json`);
+      const peers = await Promise.allSettled(profiles.map(profile => runWindow('packageSmoke', first, {
+        profile, upgrade: { previous, output: observed(profile) }
+      })));
+      for (const peer of peers) if (peer.status === 'rejected') throw peer.reason;
+      const [updated, peer] = await Promise.all(profiles.map(async profile => JSON.parse(await fs.readFile(observed(profile), 'utf8'))));
+      assert.deepEqual(updated, peer, 'two VS Code windows connected to the same replacement');
+      if (previous.pid) assert.equal(processRunning(previous.pid), false, 'the previous runner exited');
+      else assert.notEqual(await legacySocketIdentity(await runner.endpoint()), socket, 'the prior runner socket was replaced');
+      console.log(`Two upgraded windows shared runner ${updated.version} (PID ${updated.pid}), replacing ${previous.version}`);
+
+      await runWindow('packageSmoke', first, { upgrade: { previous, expected: updated } });
+      await runWindow('packageSmoke', first, { profile: 'profile-packageStale', extensionsDir: staleExtensions,
+        upgrade: { previous, expected: updated, stale: true } });
     }
 
-    async function runWindow(scope, folder, previousVersion = '') {
+    async function runWindow(scope, folder, { profile = `profile-${reviewPolicy ? 'review' : scope}`,
+      extensionsDir = extensions, upgrade } = {}) {
       console.log(`Testing VS Code ${scope} window`);
-      const userData = path.join(root, `profile-${reviewPolicy ? 'review' : scope}`);
+      const userData = path.join(root, profile);
       await fs.mkdir(path.join(userData, 'User'), { recursive: true });
-      if (!previousVersion && scope !== 'reviewWorktree') {
+      if (scope !== 'reviewWorktree' && (!upgrade || profile !== 'profile-packageSmoke')) {
         await fs.writeFile(path.join(userData, 'User', 'settings.json'), JSON.stringify({
           'agentDashboard.codexExecutable': codexExecutable,
           'agentDashboard.claudeExecutable': claude,
@@ -188,23 +210,27 @@ async function main() {
         }));
       }
       let updatedVersion = '';
+      let previousPID = '';
       if (scope === 'masterWithFolder') {
         await fs.writeFile(master, JSON.stringify({ folders: [{ path: first }] }));
         if (updatePackage) {
-          await stopRunner();
+          const previous = await runner.health();
+          assert.ok(previous, 'the previous runner is available before installing the update');
+          previousPID = String(previous.pid || 0);
           install(updatePackage);
+          assert.deepEqual(await runner.health(), previous);
           updatedVersion = JSON.parse(execFileSync('unzip', ['-p', updatePackage, 'extension/package.json'], { encoding: 'utf8' })).version;
         }
       }
-      const launchArgs = [folder, '--user-data-dir', userData, '--extensions-dir', extensions, '--skip-welcome', '--disable-workspace-trust'];
+      const launchArgs = [folder, '--user-data-dir', userData, '--extensions-dir', extensionsDir, '--skip-welcome', '--disable-workspace-trust'];
       if (launcher) launchArgs.push('--disable-extension', 'GitHub.copilot-chat');
       const env = { ...common, AGENT_DASHBOARD_TEST_SCOPE: scope, AGENT_DASHBOARD_TEST_WINDOW: folder,
-        AGENT_DASHBOARD_TEST_UPDATED_VERSION: updatedVersion };
+        AGENT_DASHBOARD_TEST_UPDATED_VERSION: updatedVersion, AGENT_DASHBOARD_TEST_PREVIOUS_PID: previousPID };
       if (scope === 'chatIntake') env.AGENT_DASHBOARD_TEST_PROFILE = userData;
       if (scope === 'planningChat') env.AGENT_DASHBOARD_TEST_PLANNING_RESUME = path.join(root, 'planning-resume.jsonl');
       if (scope === 'packageSmoke') {
-        env.AGENT_DASHBOARD_TEST_RUNTIME_PATH = runtimePath;
-        env.AGENT_DASHBOARD_TEST_PREVIOUS_VERSION = previousVersion;
+        env.PATH = runtimePath;
+        env.AGENT_DASHBOARD_TEST_PACKAGE_UPGRADE = JSON.stringify(upgrade || null);
         env.AGENT_DASHBOARD_TEST_UPGRADE_STATE = updatePackage ? upgradeState : '';
       }
       if (['launcher', 'chatIntake', 'workerInput', 'planningChat', 'projectRun', 'projectRunReopen', 'projectAgentLimit',
@@ -216,9 +242,12 @@ async function main() {
       const developmentPaths = launcher ? [extensionDevelopmentPath, sidebarFixture] : [extensionDevelopmentPath];
       if (windows) {
         // Pass paths directly to the executable so cmd.exe never interprets them.
-        execFileSync(vscodeExecutablePath, [...launchArgs, '--disable-updates', '--skip-release-notes',
+        const child = run(vscodeExecutablePath, [...launchArgs, '--disable-updates', '--skip-release-notes',
           ...developmentPaths.map(directory => `--extensionDevelopmentPath=${directory}`), '--extensionTestsPath', extensionTestsPath],
-        { stdio: 'inherit', env: { ...process.env, ...env }, timeout: 120000 });
+        { env: { ...process.env, ...env }, timeout: 120000 });
+        child.child.stdout.pipe(process.stdout, { end: false });
+        child.child.stderr.pipe(process.stderr, { end: false });
+        await child;
       } else {
         await runTests({ vscodeExecutablePath, extensionDevelopmentPath: developmentPaths, extensionTestsPath, launchArgs, extensionTestsEnv: env });
       }

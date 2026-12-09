@@ -1,3 +1,6 @@
+// Copyright (c) 2020-2022 Oracle and/or its affiliates. All rights reserved.
+// Licensed under the Universal Permissive License v 1.0 as shown at http://oss.oracle.com/licenses/upl.
+
 package runnerplatform
 
 import (
@@ -19,6 +22,10 @@ import (
 )
 
 const runnerPipePrefix = `\\.\pipe\agent-dashboard-`
+
+func LegacySocketIdentity(_ string) (string, error) {
+	return "", errors.New("the previous runner did not report a process ID")
+}
 
 func lockFile(file *os.File) error {
 	err := windows.LockFileEx(windows.Handle(file.Fd()), windows.LOCKFILE_EXCLUSIVE_LOCK|windows.LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &windows.Overlapped{})

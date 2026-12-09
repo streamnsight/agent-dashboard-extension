@@ -1,5 +1,8 @@
 //go:build darwin || linux
 
+// Copyright (c) 2020-2022 Oracle and/or its affiliates. All rights reserved.
+// Licensed under the Universal Permissive License v 1.0 as shown at http://oss.oracle.com/licenses/upl.
+
 package runnerplatform
 
 import (
@@ -31,6 +34,18 @@ func owned(info os.FileInfo) bool {
 
 func OwnedSocket(_ string, info os.FileInfo) bool {
 	return info.Mode()&os.ModeSocket != 0 && owned(info)
+}
+
+func LegacySocketIdentity(path string) (string, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return "", err
+	}
+	if !OwnedSocket(path, info) {
+		return "", errors.New("the previous runner socket is unavailable")
+	}
+	stat := info.Sys().(*syscall.Stat_t)
+	return fmt.Sprintf("socket:%d:%d:%d", uint64(stat.Dev), stat.Ino, info.ModTime().UnixNano()), nil
 }
 
 func SocketDirectory(dataDir string) (string, error) {
