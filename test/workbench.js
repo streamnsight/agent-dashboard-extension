@@ -199,16 +199,19 @@ async function verifyReviewPolicy(runner, first, second) {
     await until(() => policy(true, true, undefined), 'the User default did not return to required review');
     await setProjectReview(false, true);
     await vscode.commands.executeCommand('agentDashboard.openGlobalBoard');
-    await verifyReviewCompletion((await findBoard(browser, page, '')).frame, runner, site, tool, setProjectReview);
+    await verifyReviewCompletion((await findBoard(browser, page, '')).frame, runner, site, tool, setProjectReview, projectBoard);
   } finally {
     await browser.close();
   }
 }
 
-async function verifyReviewCompletion(frame, runner, site, tool, setProjectReview) {
-  const gitHead = repo => execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repo, encoding: 'utf8' }).trim();
+async function verifyReviewCompletion(frame, runner, site, tool, setProjectReview, projectBoard) {
+  const git = (repo, ...args) => execFileSync('git', args, { cwd: repo, encoding: 'utf8' }).trim();
+  const gitHead = repo => git(repo, 'rev-parse', 'HEAD');
   const autoBase = gitHead(site.path);
   const manualBase = gitHead(tool.path);
+  git(site.path, 'switch', '-c', 'pilot');
+  await runner.call('projectSettings', { projectId: site.id, agent: 'claude', branch: 'pilot' });
   const key = `${site.id}:AUTO-01`;
   const successor = `${site.id}:AUTO-02`;
   const manual = `${tool.id}:MAN-01`;
@@ -303,7 +306,27 @@ async function verifyReviewCompletion(frame, runner, site, tool, setProjectRevie
   await runControl(site, 'Run').click();
   await autoCard.getByText('Final review is required by the VS Code setting', { exact: true }).waitFor();
   assert.equal(gitHead(site.path), autoBase);
+  const resultCommit = gitHead(run.worktree);
+  git(site.path, 'update-ref', 'refs/heads/main', resultCommit, autoBase);
+  const draft = 'Overlapping draft in the integration checkout.\n';
+  const draftPath = path.join(site.path, 'verified.txt');
+  await fs.writeFile(draftPath, draft);
   await setProjectReview(false, true);
+  await autoCard.getByText(/would be overwritten by merge/).waitFor();
+  assert.equal(git(site.path, 'rev-parse', 'main'), resultCommit);
+  assert.equal(git(site.path, 'rev-parse', 'pilot'), autoBase);
+  assert.equal((await runner.call('board')).tasks[successor].runId, undefined);
+  await autoCard.getByRole('button', { name: 'Review', exact: true }).click();
+  await review.getByText(/would be overwritten by merge/).waitFor();
+  assert.equal(await review.getByRole('button', { name: 'Approve', exact: true }).count(), 0);
+  const beforeRestart = await runner.health();
+  await runner.stop();
+  assert.notEqual((await runner.start()).pid, beforeRestart.pid);
+  await until(async () => (await runner.call('board')).blocked[key]?.includes('would be overwritten by merge'),
+    'the restarted runner did not recheck the blocked integration into pilot');
+  assert.equal(await fs.readFile(draftPath, 'utf8'), draft);
+  await fs.rename(draftPath, path.join(site.path, 'kept-draft.txt'));
+  await review.getByRole('button', { name: 'Close details' }).click();
   const autoDone = card(site, 'done', 'Automatic fixture');
   await autoDone.waitFor();
   await card(site, 'done', 'Verify the prerequisite').waitFor();
@@ -326,7 +349,40 @@ async function verifyReviewCompletion(frame, runner, site, tool, setProjectRevie
   await humanReview.getByText('Which fixture result should be integrated?', { exact: true }).waitFor();
   assert.equal(await humanReview.getByRole('button', { name: 'Approve', exact: true }).count(), 0);
   assert.equal(board.tasks[`${site.id}:HUM-01`].reviewKind, 'input');
-  console.log('The paused project held work. After Run and a review policy change, the verified result and its dependent reached Done. The other project used Approve.');
+  await humanReview.getByRole('button', { name: 'Close details' }).click();
+
+  const discoveredTitle = 'Discovered session without evidence';
+  const discoveredId = '34ff4f1f-98fb-42dc-8add-1190a4facf53';
+  const transcriptDir = path.join(process.env.CLAUDE_CONFIG_DIR, 'projects', site.path.replace(/[^A-Za-z0-9]/g, '-'));
+  await fs.mkdir(transcriptDir, { recursive: true });
+  await fs.writeFile(path.join(transcriptDir, `${discoveredId}.jsonl`), JSON.stringify({
+    type: 'assistant', sessionId: discoveredId, message: { content: 'The session has ended.' }
+  }) + '\n');
+  const inventory = JSON.parse(await fs.readFile(inventoryFile, 'utf8'));
+  const discovered = { id: discoveredId.slice(0, 8), sessionId: discoveredId, name: discoveredTitle,
+    cwd: site.path, kind: 'background', state: 'working', startedAt: Date.now() };
+  inventory.push(discovered);
+  const saveDiscovered = async () => {
+    const updatedInventory = `${inventoryFile}.discovered`;
+    await fs.writeFile(updatedInventory, JSON.stringify(inventory));
+    await fs.rename(updatedInventory, inventoryFile);
+  };
+  await saveDiscovered();
+  await card(site, 'in_progress', discoveredTitle).waitFor();
+  Object.assign(discovered, { state: 'done', updatedAt: Date.now() });
+  await saveDiscovered();
+  for (const view of [frame, await projectBoard()]) {
+    const discoveredCard = lane(view, site.name).locator('.column.review article.card')
+      .filter({ has: view.getByRole('button', { name: discoveredTitle, exact: true }) });
+    await discoveredCard.getByText('Check the latest result from the original session', { exact: true }).waitFor();
+    await discoveredCard.getByRole('button', { name: 'Review', exact: true }).click();
+    const dialog = view.getByRole('dialog', { name: discoveredTitle });
+    await dialog.getByText(/identifies no verified result/).waitFor();
+    await dialog.getByRole('button', { name: 'Ask Original Session', exact: true }).waitFor();
+    assert.equal(await dialog.getByRole('button', { name: /^Approve/ }).count(), 0);
+    await dialog.getByRole('button', { name: 'Close details' }).click();
+  }
+  console.log('The held result integrated into pilot after restart and released its dependent. The other project used Approve. Both boards kept the unverified discovered card actionable.');
 }
 
 async function verifyReviewWorktree(runner, projectPath) {

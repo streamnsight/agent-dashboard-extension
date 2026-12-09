@@ -194,7 +194,8 @@ func (e *Engine) detailsForRun(ctx context.Context, state State, task *Task, run
 		if err != nil {
 			details = SessionDetails{Session: session}
 		}
-		result := inspectImportedResult(ctx, state.Projects[task.ProjectID], run, session, details)
+		project := state.Projects[task.ProjectID]
+		result := inspectImportedResult(ctx, project, run, session, details, !requiresFinishedWorkReview(state, project))
 		details.ImportedReview = &result
 		details.HandoffDraft = handoffDraft(details.Activity)
 		if result.CanVerify && details.HandoffDraft == "" {
@@ -204,7 +205,8 @@ func (e *Engine) detailsForRun(ctx context.Context, state State, task *Task, run
 	}
 	if task.Status == Review && task.ReviewKind == "final" {
 		details.HandoffDraft = handoffDraft(details.Activity)
-		if review := run.currentProjectReview(); review != nil && review.Status == projectReviewManual && review.RunUpdated == run.Updated {
+		if review := run.currentProjectReview(); review.canApply() && review.RunUpdated == run.Updated &&
+			(review.Status == projectReviewManual || review.Status == projectReviewGit) {
 			details.HandoffDraft = firstNonempty(review.Report.Handoff, review.Report.Summary)
 		}
 	}

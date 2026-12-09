@@ -17,6 +17,8 @@ const (
 	projectReviewStale     = "stale"
 	projectReviewWorker    = "worker"
 	projectReviewRepair    = "repair"
+	projectReviewGit       = "integration"
+	projectReviewRecheck   = "recheck"
 	projectReviewAccepted  = "accepted"
 	projectReviewOperation = "Project agent review"
 	finishedWorkReviewHold = "Final review is required by the VS Code setting"
@@ -40,6 +42,7 @@ type projectReview struct {
 	WorkerTurn     string `json:"workerTurn,omitempty"`
 	Commit         string `json:"commit,omitempty"`
 	TargetBranch   string `json:"targetBranch"`
+	OnTarget       bool   `json:"onTarget,omitempty"`
 	SourceSnapshot string `json:"sourceSnapshot,omitempty"`
 	Status         string `json:"status,omitempty"`
 	Reason         string `json:"reason,omitempty"`
@@ -77,6 +80,9 @@ func (e *Engine) offerProjectReview(ctx context.Context, state State, project Pr
 		review.Status, review.Reason = projectReviewWorker, err.Error()
 	case review.Commit == "":
 		review.Reason = "The worker has no committed changes"
+	default:
+		_, err := integratedCommit(ctx, project, review.Commit)
+		review.OnTarget = err == nil
 	}
 	return review
 }
@@ -255,7 +261,7 @@ func (e *Engine) updateProjectReview(ctx context.Context, runID, reviewID, statu
 	return e.store.Change(ctx, func(state *State) error {
 		run := state.Runs[runID]
 		review := run.currentProjectReview()
-		if review != nil && review.ID == reviewID && (review.Status == projectReviewPending || review.Status == projectReviewManual) {
+		if review != nil && review.ID == reviewID && review.canApply() {
 			review.Status, review.Reason = status, reason
 			if status == projectReviewStale && run.Updated == review.RunUpdated {
 				run.Updated = max(nowMillis(), run.Updated+1)
@@ -263,6 +269,11 @@ func (e *Engine) updateProjectReview(ctx context.Context, runID, reviewID, statu
 		}
 		return nil
 	})
+}
+
+func (review *projectReview) canApply() bool {
+	return review != nil && review.Report != nil &&
+		(review.Status == projectReviewPending || review.Status == projectReviewManual || review.Status == projectReviewGit)
 }
 
 func (e *Engine) resolveProjectReviews(ctx context.Context) {
@@ -273,7 +284,15 @@ func (e *Engine) resolveProjectReviews(ctx context.Context) {
 	for _, task := range state.Tasks {
 		run, project := state.Runs[task.RunID], state.Projects[task.ProjectID]
 		review := run.currentProjectReview()
-		if review == nil || (review.Status != projectReviewPending && review.Status != projectReviewManual) || project == nil || project.Paused {
+		if review == nil || project == nil || project.Paused {
+			continue
+		}
+		if !review.canApply() {
+			e.recheckIntegratedHold(ctx, state, project, task, run, review)
+			continue
+		}
+		if planning := state.Sessions[sessionKey(CodexAgent, project.PlanningSession)]; planning != nil &&
+			(planning.Status == SessionWaiting || planning.Input.pending()) {
 			continue
 		}
 		if err := e.applyProjectReview(ctx, state, task, run, *project, review); err != nil {
@@ -283,12 +302,48 @@ func (e *Engine) resolveProjectReviews(ctx context.Context) {
 			}
 			status := projectReviewBlocked
 			var changed changedProjectResult
-			if errors.As(err, &changed) {
+			var git *integrationFailure
+			var signOff humanSignOff
+			var reviewerHold projectReviewerHold
+			switch {
+			case errors.As(err, &changed):
 				status = projectReviewStale
+			case errors.As(err, &git):
+				status = projectReviewGit
+			case errors.As(err, &signOff) || errors.As(err, &reviewerHold):
+				status = projectReviewManual
 			}
 			_ = e.updateProjectReview(ctx, run.ID, review.ID, status, bounded(err.Error(), 1000))
 		}
 	}
+}
+
+func (e *Engine) recheckIntegratedHold(ctx context.Context, state State, project *Project, task *Task, run *Run, review *projectReview) {
+	// A legacy project-agent hold may describe a Git problem in prose. If the exact
+	// result reaches the target, ask for a fresh review of the hold before accepting.
+	if review.Status != projectReviewBlocked || review.Report == nil || review.Report.Decision != "hold" ||
+		review.Reason != review.Report.Summary || review.Report.ApprovalReason != "" || review.OnTarget || review.Commit == "" ||
+		(review.Report.Commit != "" && review.Report.Commit != review.Commit) ||
+		!review.matches(task, run) || !project.coordinates() || project.PlanningSession != review.SessionID ||
+		requiresFinishedWorkReview(state, project) || planningChatHold(state.Sessions[sessionKey(CodexAgent, project.PlanningSession)]) != "" {
+		return
+	}
+	if _, err := integratedCommit(ctx, *project, review.Commit); err != nil || checkProjectReviewCommit(ctx, *project, run, review) != nil {
+		return
+	}
+	_ = e.store.Change(ctx, func(state *State) error {
+		latest := state.Projects[project.ID]
+		stored := state.Runs[run.ID]
+		current := stored.currentProjectReview()
+		if !latest.coordinates() || latest.Paused || latest.PlanningSession != review.SessionID ||
+			latest.IntegrationBranch != project.IntegrationBranch || requiresFinishedWorkReview(*state, latest) || latest.Coordination == nil ||
+			current == nil || current.ID != review.ID || current.Status != review.Status || !current.matches(state.Tasks[task.Key], stored) {
+			return nil
+		}
+		current.Status = projectReviewRecheck
+		delete(latest.Coordination.Seen, handoffEvent(task.Spec.ID))
+		return nil
+	})
 }
 
 func (e *Engine) applyProjectReview(ctx context.Context, state State, task *Task, run *Run, project Project, review *projectReview) error {
@@ -301,8 +356,12 @@ func (e *Engine) applyProjectReview(ctx context.Context, state State, task *Task
 	if err := checkProjectReviewCommit(ctx, project, run, review); err != nil {
 		return err
 	}
-	if review.Status == projectReviewManual &&
-		(review.Reason != finishedWorkReviewHold || requiresFinishedWorkReview(state, &project)) {
+	if review.Status == projectReviewManual && (review.Report.ApprovalReason != "" || strings.HasPrefix(review.Reason, humanSignOffPrefix) ||
+		(review.Reason == finishedWorkReviewHold && requiresFinishedWorkReview(state, &project)) ||
+		(review.Reason == projectApprovalHold("user") && project.CodexApprovalReviewer == "user")) {
+		return nil
+	}
+	if review.Status == projectReviewGit && requiresFinishedWorkReview(state, &project) {
 		return nil
 	}
 	if err := e.checkProjectReviewWorker(ctx, state, run, review); err != nil {
@@ -321,27 +380,18 @@ func (e *Engine) applyProjectReview(ctx context.Context, state State, task *Task
 			SourceCommit: review.Commit, ProjectReviewID: review.ID, snapshot: review.SourceSnapshot,
 		}, true)
 	}
-	codex := e.providers[CodexAgent].(*Codex)
-	client, err := codex.connected(ctx)
-	if err != nil {
-		return err
-	}
-	approval := codex.projectApprovals(ctx, client, &project)
-	if reason := firstNonempty(review.Report.ApprovalReason, projectApprovalHold(approval.Reviewer)); reason != "" {
+	if reason := review.Report.ApprovalReason; reason != "" {
 		return e.updateProjectReview(ctx, run.ID, review.ID, projectReviewManual, reason)
+	}
+	if err := e.checkProjectReviewer(ctx, &project); err != nil {
+		return err
 	}
 	if requiresFinishedWorkReview(state, &project) {
 		return e.updateProjectReview(ctx, run.ID, review.ID, projectReviewManual, finishedWorkReviewHold)
 	}
-	err = e.accept(ctx, task.Key, acceptance{Approve: true, RunID: run.ID, RunUpdated: &review.RunUpdated,
+	return e.accept(ctx, task.Key, acceptance{Approve: true, RunID: run.ID, RunUpdated: &review.RunUpdated,
 		Handoff: firstNonempty(review.Report.Handoff, review.Report.Summary), projectReviewID: review.ID,
 		projectReviewer: project.CodexApprovalReviewer})
-	var changed changedProjectResult
-	var repair *approvalRepairRequested
-	if err != nil && !errors.As(err, &changed) && !errors.As(err, &repair) && !errors.Is(err, errCompletionChanged) && !errors.Is(err, errProjectPaused) {
-		return e.updateProjectReview(ctx, run.ID, review.ID, projectReviewManual, bounded(err.Error(), 1000))
-	}
-	return err
 }
 
 func (e *Engine) approvalProjectReview(ctx context.Context, state State, task *Task, run *Run, project *Project, approval acceptance) (*projectReview, error) {
@@ -368,8 +418,7 @@ func (e *Engine) approvalProjectReview(ctx context.Context, state State, task *T
 		}
 	}
 	if approval.projectReviewID != "" {
-		if review == nil || review.ID != approval.projectReviewID || !project.coordinates() ||
-			(review.Status != projectReviewPending && (review.Status != projectReviewManual || review.Reason != finishedWorkReviewHold)) {
+		if !review.canApply() || review.ID != approval.projectReviewID || !project.coordinates() {
 			return nil, errors.New("the project-agent review is no longer current")
 		}
 		if requiresFinishedWorkReview(state, project) {
@@ -381,9 +430,9 @@ func (e *Engine) approvalProjectReview(ctx context.Context, state State, task *T
 		if project.CodexApprovalReviewer != approval.projectReviewer {
 			return nil, changedProjectResult("The project's approval settings changed during review")
 		}
-	} else if review == nil || review.RunUpdated != run.Updated || review.Status != projectReviewManual {
+	} else if review == nil || review.RunUpdated != run.Updated || (review.Status != projectReviewManual && review.Status != projectReviewGit) {
 		if review != nil && review.RunUpdated == run.Updated &&
-			(review.Status == projectReviewPending || review.Status == projectReviewBlocked || review.Status == projectReviewWorker) {
+			(review.Status == projectReviewPending || review.Status == projectReviewBlocked || review.Status == projectReviewWorker || review.Status == projectReviewRecheck) {
 			return nil, errors.New(firstNonempty(review.Reason, "Wait for the project-agent review to finish"))
 		}
 		if !approval.automatic && project.coordinates() && task.ReviewKind == "final" && hasTaskWorktree(run) {
@@ -409,7 +458,7 @@ func (e *Engine) approvalProjectReview(ctx context.Context, state State, task *T
 		session := state.Sessions[sessionKey(run.Agent, run.SessionID)]
 		if response, err := e.workerCompletion(ctx, run, *session); err == nil {
 			if report, err := readCompletion(response); err == nil && strings.TrimSpace(report.HumanReview) != "" {
-				return nil, fmt.Errorf("Human sign-off required: %s", report.HumanReview)
+				return nil, humanSignOff(report.HumanReview)
 			}
 		}
 	}
@@ -434,8 +483,11 @@ func projectReviewHold(state State, task *Task, run *Run, project *Project) (rea
 	review := run.currentProjectReview()
 	planning := state.Sessions[sessionKey(CodexAgent, project.PlanningSession)]
 	turn := project.coordinationTurn()
-	if planning != nil && planning.Status == SessionWaiting &&
+	if planning != nil && (planning.Status == SessionWaiting || planning.Input.pending()) &&
 		((turn != nil && turn.Events[handoffEvent(task.Spec.ID)] != "") || review != nil) {
+		if planning.Input.pending() {
+			return planning.Input.Question, true
+		}
 		return firstNonempty(planning.Reason, "The pinned Planning Chat needs a decision about this result"), true
 	}
 	if review != nil && (review.RunUpdated == run.Updated || review.Status == projectReviewStale) {
@@ -444,6 +496,12 @@ func projectReviewHold(state State, task *Task, run *Run, project *Project) (rea
 				return "Project-agent review submitted · " + projectPausedReason, true
 			}
 			return "Project-agent review submitted", true
+		}
+		if review.Status == projectReviewRecheck {
+			return "The reviewed commit is on " + review.TargetBranch + ". Waiting for Planning Chat to recheck the hold.", true
+		}
+		if review.Status == "" && run.CompletionIssue != "" {
+			return "", false
 		}
 		return review.Reason, review.Status != projectReviewWorker
 	}
