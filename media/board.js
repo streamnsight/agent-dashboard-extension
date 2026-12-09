@@ -598,11 +598,12 @@ function appendAcceptedResult(body, result, run) {
   }
 }
 
-function appendProjectReviews(body, reviews = []) {
+function appendProjectReviews(body, reviews = [], currentReason) {
   for (const review of reviews.slice().reverse()) {
     if (!review.report) continue;
     const section = node('details', 'result-history project-review');
-    section.open = review === reviews.at(-1);
+    const latest = review === reviews.at(-1);
+    section.open = latest;
     section.append(node('summary', '', review.dedicated ? 'Dedicated review' : 'Project-agent review'));
     const commit = review.report.commit || review.commit;
     if (commit) section.append(node('p', 'preserve', `Reviewed commit ${commit}\nIntegration branch ${review.targetBranch}`));
@@ -620,7 +621,9 @@ function appendProjectReviews(body, reviews = []) {
     }
     if (review.report.noTests) section.append(node('p', 'preserve', review.report.noTests));
     if (review.report.deliverable) section.append(node('p', 'preserve', review.report.deliverable));
-    if (review.reason) section.append(node('p', 'preserve', review.reason));
+    if (review.reason && review.reason !== review.report.summary && (!latest || review.reason !== currentReason)) {
+      section.append(node('p', 'preserve', review.reason));
+    }
     body.append(section);
   }
 }
@@ -670,7 +673,7 @@ function renderDetails(task, run, details) {
     boardReason || (task.reviewKind === 'final' && run?.completionIssue) || (task.status === 'todo' && task.spec.hold) || task.reason;
   if (reason) body.append(node('p', 'review-reason', reason));
   if (repair) appendRepair(body, task, run, repair);
-  appendProjectReviews(body, run?.projectReviews);
+  appendProjectReviews(body, run?.projectReviews, reason);
   if (run?.revision && task.revision !== run.revision) body.append(node('p', 'subtle', 'This run uses the task definition from the earlier published revision.'));
   if (task.status === 'done') appendAcceptedResult(body, task, run);
   if (previous.length) {

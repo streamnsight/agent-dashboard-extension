@@ -27,7 +27,7 @@ test('review shows the current blocker and only offers approval for human review
     blocked[key] = reason;
   }
   const blocker = 'The latest response identifies no verified result.';
-  runs.manual.projectReviews = [{ dedicated: true, status: 'manual', report: { commit: 'fixture-commit', summary: 'Independent review passed.',
+  runs.manual.projectReviews = [{ dedicated: true, status: 'manual', reason: blocked.manual, report: { commit: 'fixture-commit', summary: 'Independent review passed.',
     checks: [{ command: 'go test ./...', status: 'passed', detail: 'All packages passed.' }],
     criteria: [{ status: 'passed', detail: 'Verified the fixture requirement.' }] } }];
   const state = { projects, tasks, runs, blocked, automaticReview: { git: true, reviewer: true }, reviewInPlanning: { planning: true },
@@ -52,6 +52,7 @@ test('review shows the current blocker and only offers approval for human review
         await dialog.getByText(key === 'discovered' ? blocker : reason, { exact: true }).first().waitFor();
         await dialog.getByRole('button', { name: action, exact: true }).waitFor();
         if (key === 'manual') {
+          assert.equal(await dialog.getByText(reason, { exact: true }).count(), 1);
           await dialog.getByText('go test ./... · passed · All packages passed.').waitFor();
           await dialog.getByText('passed · Verified the fixture requirement.').waitFor();
         }
