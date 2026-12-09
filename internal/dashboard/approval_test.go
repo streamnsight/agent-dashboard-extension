@@ -16,6 +16,105 @@ import (
 	"time"
 )
 
+func TestApproveHoldsForInFlightBranchSwitch(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the Git checkout filter uses a POSIX shell")
+	}
+	for _, location := range []string{"main worktree", "linked worktree"} {
+		t.Run(location, func(t *testing.T) {
+			store, root := testStore(t)
+			project := registerTestProject(t, store, filepath.Join(root, "app"), CodexAgent)
+			project.IntegrationBranch = "pilot"
+			repo := project.Path
+			write(t, filepath.Join(repo, ".gitattributes"), "switch-only.txt filter=switchgate\n")
+			gitMust(t, repo, "add", ".gitattributes")
+			gitMust(t, repo, "commit", "-m", "Configure checkout filter")
+			gitMust(t, repo, "switch", "-c", "pilot")
+			write(t, filepath.Join(repo, "switch-only.txt"), "pilot file\n")
+			gitMust(t, repo, "add", "switch-only.txt")
+			gitMust(t, repo, "commit", "-m", "Add file to materialize during switch")
+			target := gitMust(t, repo, "rev-parse", "HEAD")
+			gitMust(t, repo, "switch", "main")
+			worker := filepath.Join(root, "worker")
+			gitMust(t, repo, "worktree", "add", "-b", "worker", worker, target)
+			const staged = "same content as the verified commit\n"
+			candidate := commitReviewFile(t, worker, staged)
+
+			checkout := repo
+			if location == "linked worktree" {
+				checkout = filepath.Join(root, "user checkout")
+				gitMust(t, repo, "worktree", "add", "-b", "user-draft", checkout, "main")
+			}
+			tracked := filepath.Join(checkout, "tracked.txt")
+			write(t, tracked, staged)
+			gitMust(t, checkout, "add", "--", "tracked.txt")
+			write(t, tracked, staged+"unfinished user draft\n")
+			stagedBefore := gitMust(t, checkout, "diff", "--cached", "--binary", "--", "tracked.txt")
+			draftBefore := gitMust(t, checkout, "diff", "--binary", "--", "tracked.txt")
+
+			barrier := t.TempDir()
+			entered, release := filepath.Join(barrier, "enter"), filepath.Join(barrier, "release")
+			filter := filepath.Join(barrier, "smudge")
+			must(t, os.WriteFile(filter, []byte(`#!/bin/sh
+: > "$APPROVAL_SWITCH_ENTERED"
+while [ ! -e "$APPROVAL_SWITCH_RELEASE" ]; do sleep 0.02; done
+cat
+`), 0o700))
+			t.Setenv("APPROVAL_SWITCH_ENTERED", entered)
+			t.Setenv("APPROVAL_SWITCH_RELEASE", release)
+			gitMust(t, repo, "config", "filter.switchgate.smudge", "'"+filter+"'")
+			gitMust(t, repo, "config", "filter.switchgate.clean", "cat")
+			gitMust(t, repo, "config", "filter.switchgate.required", "true")
+
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			review := &projectReview{TargetBranch: "pilot", TargetCommit: target, PreparedCommit: candidate,
+				Commit: candidate, Report: &projectReviewReport{Decision: "integrate", Commit: candidate}}
+			apply, err := prepareVerifiedReviewIntegration(ctx, project, review, target)
+			must(t, err)
+			switched := make(chan struct{})
+			var switchErr error
+			go func() {
+				defer close(switched)
+				_, switchErr = gitText(ctx, checkout, "switch", "pilot")
+			}()
+			defer func() {
+				_ = os.WriteFile(release, nil, 0o600)
+				<-switched
+			}()
+			ticker := time.NewTicker(10 * time.Millisecond)
+			defer ticker.Stop()
+			for {
+				if _, err := os.Stat(entered); err == nil {
+					break
+				}
+				select {
+				case <-switched:
+					t.Fatalf("git switch exited before reaching its checkout filter: %v", switchErr)
+				case <-ctx.Done():
+					t.Fatal("git switch did not reach its checkout filter")
+				case <-ticker.C:
+				}
+			}
+			if owner, err := integrationCheckout(ctx, repo, "refs/heads/pilot"); err != nil || owner != "" {
+				t.Fatalf("target should still appear unchecked out during the switch: %q, %v", owner, err)
+			}
+			if err := apply(); err == nil || !strings.Contains(err.Error(), "Finish the other Git operation") {
+				t.Fatalf("expected a hold for the in-flight switch: %v", err)
+			}
+			must(t, os.WriteFile(release, nil, 0o600))
+			<-switched
+			must(t, switchErr)
+			if gitMust(t, checkout, "branch", "--show-current") != "pilot" || gitMust(t, checkout, "rev-parse", "HEAD") != target ||
+				gitMust(t, checkout, "diff", "--cached", "--binary", "--", "tracked.txt") != stagedBefore ||
+				gitMust(t, checkout, "diff", "--binary", "--", "tracked.txt") != draftBefore ||
+				gitMust(t, worker, "rev-parse", "HEAD") != candidate {
+				t.Fatal("approval changed the target, staged patch, unstaged draft, or worker result")
+			}
+		})
+	}
+}
+
 func TestApprovePreservesConcurrentCheckoutChanges(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("the Git barrier uses a POSIX shell")

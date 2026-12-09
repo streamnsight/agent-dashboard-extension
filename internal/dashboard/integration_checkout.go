@@ -27,38 +27,135 @@ func advanceIntegrationWithoutCheckout(ctx context.Context, repo, branch, ref, h
 		return err
 	}
 	defer remove()
-	return withPreparedIntegrationRef(ctx, checkout, ref, head, candidate, func(commit func() error) error {
-		if current, err := gitText(ctx, checkout, "symbolic-ref", "HEAD"); err != nil || current != ref {
-			return changed
-		}
-		worktrees, err := gitOutput(ctx, checkout, "worktree", "list", "--porcelain", "-z")
-		if err != nil {
-			return err
-		}
-		// A checkout already in progress can appear after the reservation.
-		if bytes.Count(worktrees, []byte("\x00branch "+ref+"\x00")) != 1 {
-			return changed
-		}
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		return commit()
-	})
-}
-
-func fastForwardIntegrationCheckout(ctx context.Context, checkout, ref, head, candidate string, changed error) error {
-	index, err := gitText(ctx, checkout, "rev-parse", "--path-format=absolute", "--git-path", "index")
+	reserved, err := gitText(ctx, checkout, "rev-parse", "--show-toplevel")
 	if err != nil {
 		return err
 	}
-
-	// Use Git's index lock to exclude add, reset, and checkout throughout the
-	// operation. Git can prepare the replacement index at the locked path.
-	lock := index + ".lock"
-	file, err := os.OpenFile(lock, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o666)
+	listed, err := gitOutput(ctx, checkout, "worktree", "list", "--porcelain", "-z")
 	if err != nil {
-		return fmt.Errorf("Git could not lock the index in %q. Finish the other Git operation and retry approval: %w", checkout, err)
+		return err
 	}
+	owner := []byte("\x00branch " + ref + "\x00")
+	if bytes.Count(listed, owner) != 1 {
+		return changed
+	}
+	main, linked, err := approvalCheckoutHeads(listed, reserved)
+	if err != nil {
+		return err
+	}
+	scope, updates := checkout, integrationRefUpdate(ref, head, candidate)
+	if main.path != "" {
+		// The main checkout's HEAD and the branch belong to the same
+		// transaction so they can share a reftable lock.
+		scope, updates = main.path, main.verify()+updates
+	}
+	err = withPreparedRefTransaction(ctx, scope, updates, func(commit func() error) error {
+		// A switch that started before the reservation can still be updating
+		// an index, or can be about to attach HEAD after releasing that index.
+		for _, other := range append([]approvalCheckoutHead{main}, linked...) {
+			if other.path == "" {
+				continue
+			}
+			_, lock, err := lockIntegrationIndex(ctx, other.path)
+			if err != nil {
+				return err
+			}
+			defer os.Remove(lock.Name())
+			if err := lock.Close(); err != nil {
+				return err
+			}
+		}
+		return withLockedCheckoutHeads(ctx, linked, func() error {
+			current, err := gitOutput(ctx, checkout, "worktree", "list", "--porcelain", "-z")
+			if err != nil {
+				return err
+			}
+			// All previously listed checkouts are guarded. If another one
+			// appeared or changed during setup, reassess it on a fresh review.
+			if !bytes.Equal(current, listed) {
+				return changed
+			}
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			return commit()
+		})
+	})
+	if err != nil {
+		if current, listErr := gitOutput(ctx, checkout, "worktree", "list", "--porcelain", "-z"); listErr == nil && bytes.Count(current, owner) != 1 {
+			return changed
+		}
+	}
+	return err
+}
+
+type approvalCheckoutHead struct {
+	path string
+	head string
+}
+
+func (checkout approvalCheckoutHead) verify() string {
+	return "option no-deref\nverify HEAD " + checkout.head + "\n"
+}
+
+func approvalCheckoutHeads(worktrees []byte, reservation string) (approvalCheckoutHead, []approvalCheckoutHead, error) {
+	var main approvalCheckoutHead
+	var linked []approvalCheckoutHead
+	for i, record := range strings.Split(string(worktrees), "\x00\x00") {
+		entry, details, _ := strings.Cut(record, "\x00")
+		directory, ok := strings.CutPrefix(entry, "worktree ")
+		if !ok || filepath.Clean(directory) == filepath.Clean(reservation) || strings.Contains(record, "\x00prunable") {
+			continue
+		}
+		line, _, _ := strings.Cut(details, "\x00")
+		head, ok := strings.CutPrefix(line, "HEAD ")
+		if !ok { // A bare repository has no checkout to guard.
+			continue
+		}
+		if _, err := os.Stat(directory); errors.Is(err, os.ErrNotExist) {
+			continue // Git still lists worktrees on disks that are offline.
+		} else if err != nil {
+			return main, nil, err
+		}
+		checkout := approvalCheckoutHead{path: directory, head: head}
+		if i == 0 {
+			main = checkout
+		} else {
+			linked = append(linked, checkout)
+		}
+	}
+	return main, linked, nil
+}
+
+func withLockedCheckoutHeads(ctx context.Context, checkouts []approvalCheckoutHead, apply func() error) error {
+	if len(checkouts) == 0 {
+		return apply()
+	}
+	checkout := checkouts[0]
+	return withPreparedRefTransaction(ctx, checkout.path, checkout.verify(), func(_ func() error) error {
+		return withLockedCheckoutHeads(ctx, checkouts[1:], apply)
+	})
+}
+
+func lockIntegrationIndex(ctx context.Context, checkout string) (string, *os.File, error) {
+	index, err := gitText(ctx, checkout, "rev-parse", "--path-format=absolute", "--git-path", "index")
+	if err != nil {
+		return "", nil, err
+	}
+	file, err := os.OpenFile(index+".lock", os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o666)
+	if err != nil {
+		return "", nil, fmt.Errorf("Git could not lock the index in %q. Finish the other Git operation and retry approval: %w", checkout, err)
+	}
+	return index, file, nil
+}
+
+func fastForwardIntegrationCheckout(ctx context.Context, checkout, ref, head, candidate string, changed error) error {
+	index, file, err := lockIntegrationIndex(ctx, checkout)
+	if err != nil {
+		return err
+	}
+	// Git can prepare the replacement index at the locked path.
+	lock := file.Name()
 	published := false
 	defer func() {
 		if !published {
@@ -73,7 +170,7 @@ func fastForwardIntegrationCheckout(ctx context.Context, checkout, ref, head, ca
 		return err
 	}
 
-	return withPreparedIntegrationRef(ctx, checkout, ref, head, candidate, func(commit func() error) error {
+	return withPreparedRefTransaction(ctx, checkout, integrationRefUpdate(ref, head, candidate), func(commit func() error) error {
 		// The prepared transaction locks the named ref at head and holds its
 		// checkout's HEAD for the reflog update. Recheck the branch under both locks.
 		if current, err := gitText(ctx, checkout, "symbolic-ref", "HEAD"); err != nil || current != ref {
@@ -119,8 +216,12 @@ func fastForwardIntegrationCheckout(ctx context.Context, checkout, ref, head, ca
 	})
 }
 
+func integrationRefUpdate(ref, head, candidate string) string {
+	return fmt.Sprintf("update %s %s %s\n", ref, candidate, head)
+}
+
 // Git holds the ref transaction open while the caller rechecks and updates the checkout.
-func withPreparedIntegrationRef(ctx context.Context, checkout, ref, head, candidate string, apply func(func() error) error) error {
+func withPreparedRefTransaction(ctx context.Context, checkout, updates string, apply func(func() error) error) error {
 	refCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 45*time.Second)
 	defer cancel()
 	cmd := gitCommand(refCtx, checkout, "update-ref", "--stdin", "-m", "Agent Dashboard approval")
@@ -155,7 +256,7 @@ func withPreparedIntegrationRef(ctx context.Context, checkout, ref, head, candid
 			_ = wait()
 		}
 	}()
-	if _, err := fmt.Fprintf(input, "start\nupdate %s %s %s\nprepare\n", ref, candidate, head); err != nil {
+	if _, err := fmt.Fprintf(input, "start\n%sprepare\n", updates); err != nil {
 		return errors.Join(err, wait())
 	}
 	reply := bufio.NewReader(output)
