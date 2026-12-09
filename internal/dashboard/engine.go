@@ -274,47 +274,6 @@ func taskReady(state State, task *Task) bool {
 	return run == nil || run.Phase == phaseSetup
 }
 
-func activeCounts(state State) (running, waiting, occupied int) {
-	counted := map[string]bool{}
-	for key, session := range state.Sessions {
-		switch session.taskStatus() {
-		case SessionActive:
-			running++
-			counted[key] = true
-		case SessionWaiting:
-			waiting++
-		}
-	}
-	for _, task := range state.Tasks {
-		run := state.Runs[task.RunID]
-		if run == nil {
-			continue
-		}
-		key := sessionKey(run.Agent, run.SessionID)
-		session := state.Sessions[key]
-		confirmingPause := run.Phase == phaseActive && run.ProjectPauseTurn != "" &&
-			(session == nil || session.taskStatus() == SessionUnknown)
-		if !counted[key] && (workerStartReserved(run) || confirmingPause) {
-			running++
-		}
-	}
-	occupied = running
-	for _, project := range state.Projects {
-		if turn := project.coordinationTurn(); turn != nil {
-			key := sessionKey(CodexAgent, turn.SessionID)
-			if !counted[key] {
-				// Retain the coordinator's slot while a native request can
-				// resume its turn without a separate dispatch.
-				occupied++
-				if session := state.Sessions[key]; session == nil || session.Status != SessionWaiting {
-					running++
-				}
-			}
-		}
-	}
-	return running, waiting, occupied
-}
-
 func remainingCapacity(state State) int {
 	_, _, occupied := activeCounts(state)
 	return max(0, state.Settings.MaxConcurrent-occupied)
@@ -604,9 +563,14 @@ func (e *Engine) Board(ctx context.Context, projectID string) (Board, error) {
 	}
 	board := Board{State: state, ProjectID: projectID, Blocked: map[string]string{}, DataDir: e.store.dataDir,
 		ReviewInPlanning: map[string]bool{}, ProjectPausing: map[string]string{}, WorkspacePath: filepath.Join(e.store.dataDir, workspaceName)}
+	var includes func(key, reservedProject string) bool
+	if projectID != "" {
+		includes = projectActivityFilter(ctx, state, projectID)
+	}
 	var occupied int
-	board.Running, board.Waiting, occupied = activeCounts(state)
+	board.Running, board.Waiting, occupied = countActivity(state, includes)
 	board.Available = max(0, state.Settings.MaxConcurrent-occupied)
+	board.Tasks = make(map[string]*Task)
 	workers := countProjectWorkers(state)
 	for id, project := range state.Projects {
 		if project.Paused && project.coordinationTurn() != nil {
@@ -615,9 +579,9 @@ func (e *Engine) Board(ctx context.Context, projectID string) (Board, error) {
 	}
 	for key, task := range state.Tasks {
 		if (projectID != "" && task.ProjectID != projectID) || (!task.Published && task.Source != "imported" && task.Status != InProgress && task.Status != Review) {
-			delete(board.Tasks, key)
 			continue
 		}
+		board.Tasks[key] = task
 		run := state.Runs[task.RunID]
 		project := state.Projects[task.ProjectID]
 		slots := workers[task.ProjectID]
