@@ -12,9 +12,9 @@ Agent Dashboard tracks local Codex and Claude Code work in VS Code. The Global B
 3. Click the **Agent Dashboard** icon in the left Activity Bar to open the board in the center editor. With the runner active, a single-folder window for a registered project or its worktree opens the Project Board. The master workspace and unregistered windows open the Global Board. Click **Start Runner** if prompted. Run **Agent Dashboard: Open Master Workspace** for a separate window with all projects.
 4. On the Global Board, click **New Project Plan**, select a folder or create one, and choose your agent. Pick an existing chat from the project or its Git worktrees if suggested, or start a new chat in the project folder. The project window opens with its `PLAN.md` and planning guide. New chats start with the planning instructions loaded. The master workspace can display any folders you add to its Explorer.
 
-**Planning Chat** opens the project folder in VS Code and returns to its pinned conversation. For a live chat owned by another client, the dashboard opens that conversation where supported or shows its original client, working directory, and session ID.
+**Planning Chat** opens the project folder in VS Code and returns to its pinned conversation. If the saved Codex chat is unavailable, **Choose Chat** lets you open an existing conversation or start a new one. For a live chat owned by another client, the dashboard opens that conversation where supported or shows its original client, working directory, and session ID.
 
-Click a project name on the Global Board to open or focus its folder window. Its Project Board opens in the editor alongside the pinned Codex Planning Chat when the Codex sidebar is available. Use **More → Open Plan** to read its `PLAN.md`. From the Project Board, click **Open Global Board** or run **Agent Dashboard: Open Global Board** from the Command Palette.
+Click a project name on the Global Board to open or focus its folder window. Its Project Board opens in the editor alongside the pinned Codex Planning Chat when the Codex sidebar is available. Use **More → Open Plan** to read its `PLAN.md`. From the Project Board, click **View All Projects** or run **Agent Dashboard: View All Projects** from the Command Palette.
 
 The runner starts as a separate local process and keeps dispatching while VS Code is closed and the computer is awake. All VS Code windows for the same user reconnect to the runner. Use **Agent Dashboard: Stop Runner** to stop the scheduler.
 
@@ -22,7 +22,7 @@ After installing an updated VSIX, the extension verifies its bundled runner and 
 
 ## Publish work and review it
 
-Save your planning draft in `PLAN.md`, then open **Review Plan** at the top of the project's Review column on either board. The preview shows which cards would change and reports validation issues by line. You can also open the preview with **Agent Dashboard: Check Plan** in the Command Palette. When you use **More → Pin Planning Chat** with an existing chat, the dashboard opens the guide for you to copy into that conversation. Reopen the guide from **More → Planning Instructions** or the **Agent Dashboard: Open Planning Instructions** command.
+Save your planning draft in `PLAN.md`, then open **Review Plan** at the top of the project's Review column on either board. The preview shows which cards would change and reports validation issues by line. You can also open the preview with **Agent Dashboard: Check Plan** in the Command Palette. Open the planning guide with **More → Planning Instructions** or the **Agent Dashboard: Open Planning Instructions** command.
 
 Choose **Publish Plan** to publish the reviewed revision and hold new starts until you click **Run**. Active sessions can finish their current turns. Choose **Publish and Start Working** to let the runner start eligible work under its normal dispatch rules.
 

@@ -68,12 +68,11 @@ textarea { min-height: 78px; resize: vertical; }
 .planning-activity { font-size: 11px; color: var(--accent); padding-left: 3px; }
 .project-run-state { font-size: 11px; color: var(--green); }
 .project-run-state.held { color: var(--amber); }
-.project-run-control, .project-settings-control { display: grid; place-items: center; width: 28px; height: 28px; padding: 0; }
-.project-run-control { color: var(--green); }
+.project-run-control { display: inline-flex; align-items: center; gap: 6px; color: #000; background: #ededed; border-color: #777; }
+.project-run-control:hover { background: #dedede; }
 .project-run-control::before { content: ''; width: 11px; height: 12px; border-inline: 3px solid currentColor; }
-.project-run-control.held { color: var(--error); }
 .project-run-control.held::before { border: 0; background: currentColor; clip-path: polygon(0 0, 100% 50%, 0 100%); }
-.project-settings-control { font-size: 18px; line-height: 1; }
+.project-settings-control { display: grid; place-items: center; width: 28px; height: 28px; padding: 0; font-size: 18px; line-height: 1; }
 .collapsed-counts { display: flex; flex-wrap: wrap; gap: 4px; margin-left: 3px; }
 .count { font-size: 11px; color: var(--muted); padding: 2px 5px; background: var(--inset); border-radius: 3px; }
 .count.in_progress { color: var(--accent); }
