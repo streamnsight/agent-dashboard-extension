@@ -659,9 +659,14 @@ async function verifyPlanReviewWorkbench(runner, first, second) {
     const column = (frame, project) => lane(frame, project.name).locator('.column.review');
     const card = (frame, project) => column(frame, project).getByRole('button', { name: 'Review Plan', exact: true });
     const control = (frame, project, name) => lane(frame, project.name).getByRole('button', { name, exact: true });
-    const openProject = async (project, targetPage) => {
-      await control(global, project, project.name).click();
-      return findBoard(browser, targetPage || await projectWindow(browser, project.path, page), project.id);
+    const openProject = async (project, owner) => {
+      owner ??= await projectWindow(browser, project.path, page);
+      await owner.bringToFront();
+      await owner.keyboard.press('F1');
+      const palette = owner.locator('.quick-input-widget');
+      await palette.locator('input:visible').fill('>Agent Dashboard: Open Board');
+      await palette.getByText('Agent Dashboard: Open Board', { exact: true }).click();
+      return findBoard(browser, owner, project.id);
     };
     const verifyCard = async (frame, project, count) => {
       await card(frame, project).waitFor();
@@ -695,6 +700,7 @@ async function verifyPlanReviewWorkbench(runner, first, second) {
     await lane(global, site.name).locator('.collapsed-counts').getByText('Review 1', { exact: true }).waitFor();
     await control(global, site, `Expand ${site.name}`).click();
 
+    await page.bringToFront();
     const command = vscode.commands.executeCommand('agentDashboard.checkPlan');
     await page.locator('.quick-input-widget').getByText(site.name, { exact: true }).click();
     await command;
@@ -729,7 +735,7 @@ async function verifyPlanReviewWorkbench(runner, first, second) {
     await control(projectBoard, site, 'Run').click();
     await column(global, site).getByRole('button', { name: 'Reviewed task', exact: true }).waitFor();
 
-    const tool = await verifyAdoptionImport(runner, browser, second);
+    const tool = await verifyAdoptionImport(runner, browser, page, second);
     const { frame: toolBoard } = await openProject(tool);
     await verifyCard(global, tool, 1);
     await verifyCard(toolBoard, tool, 1);
@@ -776,7 +782,7 @@ async function verifyWorkbench(runner, first, second, currentVersion) {
       for (const filename of ['AGENTS.md', 'CLAUDE.md']) {
         assert.equal(await fs.readFile(path.join(first, filename), 'utf8'), projectInstructions);
       }
-      tool = await verifyAdoptionImport(runner, browser, second);
+      tool = await verifyAdoptionImport(runner, browser, page, second);
       await runner.call('projectSettings', { projectId: tool.id, agent: 'codex', branch: 'main' });
       await vscode.commands.executeCommand('agentDashboard.openGlobalBoard');
       await verifyPinExisting(runner, browser, site, guide, projectPage);
@@ -793,7 +799,7 @@ async function verifyWorkbench(runner, first, second, currentVersion) {
     await preview.getByText(/TEST-01 · Prerequisite TEST-99 is missing from this plan\./).waitFor();
     assert.ok(await preview.getByRole('button', { name: 'Publish Plan' }).isDisabled());
     if (currentVersion) {
-      preview = await draftInSelectedChat(browser, site, preview, 'Repair with Planning Chat', path.join(site.path, 'docs'));
+      preview = await draftInSelectedChat(browser, page, site, preview, 'Repair with Planning Chat', path.join(site.path, 'docs'));
       assert.equal(await fs.readFile(firstPlan, 'utf8'), draft, 'repair preserves the existing task ID and prose');
       await preview.getByRole('button', { name: 'Refresh Preview' }).click();
       await until(() => preview.getByRole('button', { name: 'Publish Plan' }).isEnabled(), 'the repaired draft did not validate');
@@ -1192,6 +1198,7 @@ async function verifyDispatchWaiting(frame, board, projectId) {
 }
 
 async function verifyNewProjectPlanning(runner, browser, page, frame, folder) {
+  await page.bringToFront();
   await frame.getByRole('button', { name: 'New Project Plan' }).click();
   const picker = page.locator('.quick-input-widget');
   await picker.getByText('Use an existing folder', { exact: true }).click();
@@ -1199,19 +1206,28 @@ async function verifyNewProjectPlanning(runner, browser, page, frame, folder) {
   await input.fill(folder + path.sep);
   await input.press('Enter');
   await picker.getByText('Claude Code', { exact: true }).click();
-  await picker.getByText('Show on Board', { exact: true }).click();
-  await picker.getByText('Existing planning chat', { exact: true }).waitFor();
-  assert.equal(await picker.getByText('Tool planning chat', { exact: true }).count(), 0);
-  await picker.getByText('Start a new planning chat', { exact: true }).click();
+  const withTitle = title => picker.filter({ has: page.locator('.quick-input-title').getByText(title, { exact: true }) });
+  const accept = async (current, label) => {
+    const field = current.locator('input:visible');
+    await current.getByText(label, { exact: true }).waitFor();
+    await field.fill(label);
+    await current.locator('.monaco-list-row.focused').getByText(label, { exact: true }).waitFor();
+    await field.press('Enter');
+  };
+  // Quick Input reuses its DOM for the next picker. Bind each action to its own prompt.
+  await accept(withTitle('Project folder in the master workspace'), 'Show on Board');
+  const planningPicker = withTitle(`Pin a planning chat for ${path.basename(folder)}`);
+  await planningPicker.getByText('Existing planning chat', { exact: true }).waitFor();
+  assert.equal(await planningPicker.getByText('Tool planning chat', { exact: true }).count(), 0);
+  await accept(planningPicker, 'Start a new planning chat');
 
+  const projectPage = await projectWindow(browser, folder, page);
+  await projectPage.getByRole('tab', { name: /^PLAN\.md\b/ }).waitFor();
+  await projectPage.getByRole('tab', { name: /^Planning Instructions\.md\b/ }).waitFor();
   const planning = await planningReceipt('started');
   const site = await runner.call('resolveProject', { path: folder });
   assert.equal(planning.sessionId, site.planningSession);
   assert.equal(planning.cwd, await fs.realpath(folder));
-  const projectPage = await projectWindow(browser, site.path);
-  assert.notEqual(projectPage, page);
-  await projectPage.getByRole('tab', { name: /^PLAN\.md\b/ }).waitFor();
-  await projectPage.getByRole('tab', { name: /^Planning Instructions\.md\b/ }).waitFor();
   const guide = planning.instructions;
   assert.ok(guide.includes(path.join(site.path, 'PLAN.md')));
   for (const text of ['## Tasks', 'Depends on: TASK-01', '#### Acceptance criteria', 'Review Plan', 'Publish Plan', 'Publish and Start Working']) {
@@ -1225,7 +1241,7 @@ async function verifyNewProjectPlanning(runner, browser, page, frame, folder) {
   return { site, guide, projectPage };
 }
 
-async function verifyAdoptionImport(runner, browser, folder) {
+async function verifyAdoptionImport(runner, browser, page, folder) {
   const filename = path.join(folder, 'PLAN.md');
   const docs = path.join(folder, 'docs');
   const roadmap = '### TOOL-25 Export a CSV report\nExport balances for offline review.\n### TOOL-26 Schedule the export\n';
@@ -1233,12 +1249,12 @@ async function verifyAdoptionImport(runner, browser, folder) {
   await fs.writeFile(path.join(docs, 'ROADMAP.md'), roadmap);
   await assert.rejects(fs.access(filename), { code: 'ENOENT' });
 
-  let preview = await adoptFolder(browser, folder, 'Tool planning chat');
+  let preview = await adoptFolder(browser, page, folder, 'Tool planning chat');
   const project = await runner.call('resolveProject', { path: folder });
   assert.equal(project.planningSession, '6d7a1ef8-f05a-481a-aa30-7f81180bf57a');
   const retry = await preview.getByRole('button', { name: 'Import with Planning Chat' }).elementHandle();
-  preview = await draftInSelectedChat(browser, project, preview, 'Import with Planning Chat');
-  const { frame } = await findBoard(browser);
+  preview = await draftInSelectedChat(browser, page, project, preview, 'Import with Planning Chat');
+  const { frame } = await findBoard(browser, page, '');
   await retry.evaluate(button => button.click());
   await retry.dispose();
   await frame.locator('#notice').filter({ hasText: 'The saved plan changed. Review the refreshed preview.' }).waitFor();
@@ -1249,7 +1265,7 @@ async function verifyAdoptionImport(runner, browser, folder) {
   assert.match(imported, /The CSV includes the agreed account and balance columns\./);
   await preview.getByRole('button', { name: 'Close details' }).click();
 
-  preview = await adoptFolder(browser, folder, 'Use the pinned planning chat', true);
+  preview = await adoptFolder(browser, page, folder, 'Use the pinned planning chat', true);
   await preview.getByText('TOOL-25 Export a CSV report', { exact: true }).waitFor();
   assert.equal(await preview.getByRole('button', { name: 'Import with Planning Chat' }).count(), 0);
   assert.equal(await fs.readFile(filename, 'utf8'), imported);
@@ -1257,9 +1273,9 @@ async function verifyAdoptionImport(runner, browser, folder) {
 
   const empty = '# Tool plan\n\nKeep the report compatible with our spreadsheet.\n\n## Tasks\n';
   await fs.writeFile(filename, empty);
-  preview = await adoptFolder(browser, folder, 'Use the pinned planning chat');
+  preview = await adoptFolder(browser, page, folder, 'Use the pinned planning chat');
   assert.equal(await fs.readFile(filename, 'utf8'), empty);
-  preview = await draftInSelectedChat(browser, project, preview, 'Import with Planning Chat');
+  preview = await draftInSelectedChat(browser, page, project, preview, 'Import with Planning Chat');
   await preview.getByText('TOOL-25 Export a CSV report', { exact: true }).waitFor();
   assert.ok((await fs.readFile(filename, 'utf8')).startsWith(empty), 'import keeps the existing prose in place');
   assert.equal(await fs.readFile(path.join(docs, 'ROADMAP.md'), 'utf8'), roadmap);
@@ -1292,9 +1308,10 @@ async function verifyAdoptionLink(browser, adoptionUrl, chat) {
   await picker.waitFor({ state: 'hidden' });
 }
 
-async function adoptFolder(browser, folder, chat, review = false) {
+async function adoptFolder(browser, page, folder, chat, review = false) {
+  await page.bringToFront();
   await vscode.commands.executeCommand('agentDashboard.openGlobalBoard');
-  const { page, frame } = await findBoard(browser);
+  const { frame } = await findBoard(browser, page, '');
   await frame.getByRole('button', { name: 'Adopt Existing Project', exact: true }).click();
   const picker = page.locator('.quick-input-widget');
   const input = picker.locator('input:visible');
@@ -1310,15 +1327,15 @@ async function adoptFolder(browser, folder, chat, review = false) {
   return preview;
 }
 
-async function draftInSelectedChat(browser, project, preview, action, workingDirectory = project.path) {
+async function draftInSelectedChat(browser, page, project, preview, action, workingDirectory = project.path) {
   const clipboard = await vscode.env.clipboard.readText();
   await fs.rm(planningReceiptFile('resumed'), { force: true });
   try {
     await preview.getByRole('button', { name: action, exact: true }).click();
+    await projectWindow(browser, project.path, page);
     const opened = await planningReceipt('resumed');
     assert.equal(opened.sessionId, project.planningSession);
     assert.equal(opened.cwd, workingDirectory);
-    await projectWindow(browser, project.path);
     // Simulate submitting the copied request at the native agent prompt.
     const request = await vscode.env.clipboard.readText();
     const fixture = path.join(path.dirname(planningReceiptFile('resumed')), 'claude-fixture');
@@ -1327,8 +1344,9 @@ async function draftInSelectedChat(browser, project, preview, action, workingDir
     await vscode.env.clipboard.writeText(clipboard);
     await fs.rm(planningReceiptFile('resumed'), { force: true });
   }
+  await page.bringToFront();
   await vscode.commands.executeCommand('agentDashboard.openGlobalBoard');
-  return (await findBoard(browser)).frame.getByRole('dialog', { name: 'Plan Preview' });
+  return (await findBoard(browser, page, '')).frame.getByRole('dialog', { name: 'Plan Preview' });
 }
 
 async function verifyForeignPlanningRoute(runner, browser, project, page) {
@@ -1469,7 +1487,8 @@ function planningReceiptFile(action) {
 
 async function planningReceipt(action) {
   const receipt = planningReceiptFile(action);
-  await until(() => fs.access(receipt).then(() => true, () => false), `the planning chat was not ${action}`);
+  // A project window can show its Explorer while the terminal host is still starting.
+  await until(() => fs.access(receipt).then(() => true, () => false), `the planning chat was not ${action}`, 250);
   return JSON.parse(await fs.readFile(receipt, 'utf8'));
 }
 
@@ -1616,8 +1635,8 @@ async function capture(page, filename) {
   await page.screenshot({ path: path.join(directory, filename), scale: 'css' });
 }
 
-async function until(condition, message = 'the real VS Code webview did not load the expected board state') {
-  for (let i = 0; i < 100; i++) {
+async function until(condition, message = 'the real VS Code webview did not load the expected board state', attempts = 100) {
+  for (let i = 0; i < attempts; i++) {
     if (await condition()) return;
     await new Promise(resolve => setTimeout(resolve, 120));
   }

@@ -176,7 +176,8 @@ async function main() {
           'workbench.startupEditor': 'none', 'telemetry.telemetryLevel': 'off', 'window.restoreWindows': 'none', 'window.title': '${rootPath}',
           'files.simpleDialog.enable': true,
           'git.openRepositoryInParentFolders': 'never',
-          ...(launcher && { 'chat.disableAIFeatures': true, 'extensions.autoUpdate': false, 'extensions.autoCheckUpdates': false,
+          ...((launcher || planReview) && { 'chat.disableAIFeatures': true }),
+          ...(launcher && { 'extensions.autoUpdate': false, 'extensions.autoCheckUpdates': false,
             'chatgpt.cliExecutable': path.join(await fs.realpath(dataDir), 'bin', 'codex-sidebar'),
             'extensions.confirmedUriHandlerExtensionIds': ['openai.chatgpt'] }),
           ...(chatIntake && { 'extensions.confirmedUriHandlerExtensionIds': ['local-agent-tools.agent-dashboard'] }),
@@ -193,7 +194,7 @@ async function main() {
         }
       }
       const launchArgs = [folder, '--user-data-dir', userData, '--extensions-dir', extensions, '--skip-welcome', '--disable-workspace-trust'];
-      if (launcher) launchArgs.push('--disable-extension', 'GitHub.copilot-chat');
+      if (launcher || planReview) launchArgs.push('--disable-extension', 'GitHub.copilot-chat');
       const env = { ...common, AGENT_DASHBOARD_TEST_SCOPE: scope, AGENT_DASHBOARD_TEST_WINDOW: folder,
         AGENT_DASHBOARD_TEST_UPDATED_VERSION: updatedVersion };
       if (scope === 'chatIntake') env.AGENT_DASHBOARD_TEST_PROFILE = userData;

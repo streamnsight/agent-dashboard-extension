@@ -294,7 +294,9 @@ class Dashboard {
     const { project } = pending;
     this.syncedProjectPreferences = undefined;
     await this.syncProjectPreferences();
-    const connection = await this.open('');
+    const board = this.panels.get('');
+    // Revealing the active board again can move focus from the enrollment picker to its webview.
+    const connection = board?.panel.active ? board : await this.open('');
     await this.refresh(connection);
     if (this.isMaster() && !vscode.workspace.workspaceFolders?.some(folder => folder.uri.fsPath === project.path)) {
       const explorer = await vscode.window.showQuickPick([
