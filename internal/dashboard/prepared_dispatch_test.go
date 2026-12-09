@@ -35,7 +35,7 @@ func TestPreparedDispatchRechecksBoardBeforeStartingProvider(t *testing.T) {
 			if err != nil {
 				return err
 			}
-			_, err = e.store.Publish(ctx, project.ID, preview.Revision)
+			_, err = e.store.Publish(ctx, project.ID, preview.Revision, true)
 			return err
 		}},
 	} {

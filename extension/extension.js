@@ -197,6 +197,12 @@ class Dashboard {
         connection.lastState = serialized;
         await this.post(connection, { type: 'board', state });
       }
+      const preview = connection.preview;
+      const saved = state.plans?.[preview?.projectId];
+      if (preview?.plan && saved && (saved.revision !== preview.plan.revision ||
+          saved.publishedRevision !== preview.plan.publishedRevision || saved.changeCount !== preview.plan.changes.length)) {
+        await this.preview(connection, preview.projectId).catch(() => {});
+      }
       if (connection.detail) void this.showDetails(connection, connection.detail, false).catch(() => {});
     } catch {
       connection.state = null;
@@ -307,7 +313,9 @@ class Dashboard {
     const { project } = pending;
     this.syncedProjectPreferences = undefined;
     await this.syncProjectPreferences();
-    const connection = await this.open('');
+    const board = this.panels.get('');
+    // Revealing the active board again can move focus from the enrollment picker to its webview.
+    const connection = board?.panel.active ? board : await this.open('');
     await this.refresh(connection);
     if (this.isMaster() && !vscode.workspace.workspaceFolders?.some(folder => folder.uri.fsPath === project.path)) {
       const explorer = await vscode.window.showQuickPick([
@@ -339,7 +347,12 @@ class Dashboard {
   }
 
   async openEnrolledPlan({ project, agent, adopting }) {
-    if (adopting) return this.preview(await this.open(''), project.id);
+    if (adopting) {
+      const connection = await this.open('');
+      const plan = await this.runner.call('preview', { projectId: project.id });
+      if (!plan.needsReview) return this.preview(connection, project.id, plan);
+      return;
+    }
     project = await this.resolveRegisteredProject(project.path, project.id);
     const selection = await this.choosePlanning(project, { agent });
     if (selection) await this.openPlanning(project, selection, { showPlan: true });
@@ -373,21 +386,27 @@ class Dashboard {
     return this.preview(connection, project.id);
   }
 
-  async preview(connection, projectId) {
-    const plan = await this.runner.call('preview', { projectId });
-    connection.preview = projectId;
+  async preview(connection, projectId, loaded) {
+    const previous = connection.preview;
+    const preview = { projectId };
+    connection.preview = preview;
     connection.detail = null;
-    await this.post(connection, { type: 'preview', projectId, plan, projectName: connection.state?.projects[projectId]?.name });
+    let plan;
+    try {
+      plan = loaded ?? await this.runner.call('preview', { projectId });
+    } catch (error) {
+      if (connection.preview === preview) connection.preview = previous?.plan ? previous : null;
+      throw error;
+    }
+    if (connection.preview === preview) {
+      preview.plan = plan;
+      await this.post(connection, { type: 'preview', projectId, plan, projectName: connection.state?.projects[projectId]?.name });
+    }
     return plan;
   }
 
-  async planSaved(document) {
-    if (document.uri.scheme !== 'file' || path.basename(document.uri.fsPath) !== 'PLAN.md') return;
-    const filename = await fs.realpath(document.uri.fsPath).catch(() => document.uri.fsPath);
-    for (const connection of this.panels.values()) {
-      const project = connection.state?.projects[connection.preview];
-      if (project && path.join(project.path, 'PLAN.md') === filename) void this.preview(connection, project.id).catch(() => {});
-    }
+  planSaved(document) {
+    if (document.uri.scheme === 'file' && path.basename(document.uri.fsPath) === 'PLAN.md') this.refreshAll();
   }
 
   async planning(project, choose) {
@@ -669,7 +688,7 @@ class Dashboard {
 
   planningOpened(session, opened, draftRequest) {
     if (opened) {
-      if (draftRequest) void vscode.window.showInformationMessage('Paste the copied request into the planning chat. Run Check Plan after the draft is saved.');
+      if (draftRequest) void vscode.window.showInformationMessage('Paste the copied request into the planning chat. After it saves the draft, open Review Plan in the project’s Review column.');
       return;
     }
 
@@ -683,7 +702,7 @@ class Dashboard {
       ? `Continue ${chat} in ${client}.${location}`
       : `Open ${chat} in the ${agent} session picker.${location}`;
     void vscode.window.showInformationMessage(draftRequest
-      ? `${route} Paste the copied request, then run Check Plan after the draft is saved.` : route);
+      ? `${route} Paste the copied request. After the chat saves the draft, open Review Plan in the project’s Review column.` : route);
   }
 
   async draftAdoption(connection, project, revision) {
@@ -706,7 +725,7 @@ class Dashboard {
         'Draft the empty task list from concrete outstanding work found in those sources. Replace the dashboard starter text if the file has no project prose.',
       'Edit only PLAN.md. Keep existing project prose, decisions, and task IDs. Reuse IDs from the sources for the same work, combine overlapping proposals, and cite the document or chat decision behind each new item. Keep the rest of the project intact.',
       'If an item needs a decision or its status or scope is unclear, keep it visible with a specific Hold reason. Keep completed work in the project history and use only supported criteria and prerequisites. If you find no work to import, explain the gap in this chat and keep a valid empty Tasks section.',
-      'On a retry, leave an already valid, populated task list intact. Save the draft and tell me to use Check Plan to review it. This request covers drafting only. Leave publication and dispatch to me.'
+      'On a retry, leave an already valid, populated task list intact. Save the draft and tell me to open Review Plan in the project’s Review column. Leave publication and dispatch to me.'
     ].join('\n\n');
     await this.openPlanning(project, selection, { draftRequest: request });
   }
@@ -957,7 +976,7 @@ class Dashboard {
       case 'ready':
         connection.lastState = undefined;
         await this.refresh(connection);
-        if (connection.preview) await this.preview(connection, connection.preview);
+        if (connection.preview) await this.preview(connection, connection.preview.projectId);
         return;
       case 'start': await this.start(); break;
       case 'globalPlan': await this.openFile(path.join(this.runner.dataDir, 'GLOBAL_PLAN.md')); break;
@@ -980,14 +999,20 @@ class Dashboard {
         return;
       case 'projectCodexApprovals': if (project) await this.projectCodexApprovals(project); break;
       case 'preview': if (project) await this.preview(connection, project.id); break;
-      case 'draftAdoption': if (project && connection.preview === project.id) await this.draftAdoption(connection, project, msg.revision); break;
-      case 'publish':
-        if (project && connection.preview === project.id) {
-          await this.runner.call('publish', { projectId: project.id, revision: msg.revision });
-          await this.preview(connection, project.id);
+      case 'draftAdoption': if (project && connection.preview?.projectId === project.id) await this.draftAdoption(connection, project, msg.revision); break;
+      case 'publish': {
+        const preview = connection.preview;
+        if (project && preview?.projectId === project.id && typeof msg.start === 'boolean') {
+          if (!connection.state.plans) throw new Error('Restart the Agent Dashboard runner to publish this draft.');
+          try {
+            await this.runner.call('publish', { projectId: project.id, revision: msg.revision, start: msg.start });
+          } finally {
+            if (connection.preview === preview) await this.preview(connection, project.id).catch(() => {});
+          }
           await this.post(connection, { type: 'notice', message: 'Plan published.' });
         }
         break;
+      }
       case 'details': if (task) await this.showDetails(connection, task.key); break;
       case 'session': if (task) await this.openSession(connection, task, msg.terminal === true); break;
       case 'originatingChat': if (task) await this.openOriginatingChat(connection, task); break;

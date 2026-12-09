@@ -35,6 +35,7 @@ type Project struct {
 	Path                  string                  `json:"path"`
 	DefaultAgent          string                  `json:"defaultAgent"`
 	Paused                bool                    `json:"paused"`
+	HoldNewStarts         bool                    `json:"holdNewStarts,omitempty"`
 	IntegrationBranch     string                  `json:"integrationBranch,omitempty"`
 	Revision              string                  `json:"revision,omitempty"`
 	PlanningAgent         string                  `json:"planningAgent,omitempty"`

@@ -7,9 +7,9 @@ description: Capture actionable feature requests, bug reports, and investigation
 
 Read `runner.json` beside this file for the installed `executable` and `dataDir`. Run that executable with `chat-intake --data-dir <dataDir> status` from the originating chat's working directory. Pass the paths as individual arguments, quoting them as needed for your shell. The command uses the native `CODEX_THREAD_ID` and resolves the registered project, including chats in a subfolder or linked Git worktree.
 
-- For a progress question, read the returned cards and hold reasons. General advice and planning discussion can continue in chat. Use Check Plan and Publish Plan for reviewed plan drafts.
+- For a progress question, read the returned cards and hold reasons. General advice and planning discussion can continue in chat. For a saved plan draft, direct the user to **Review Plan** in the project's Review column.
 - A result with `managed` means the chat is already running assigned work. Continue that task.
-- A result with `adoptionUrl` means the folder is unenrolled. Continue ordinary project work. If the user requests adoption, share the returned link to confirm the project and chat in VS Code, then use its Plan Preview. The **Agent Dashboard: Adopt Existing Project** command opens the same flow.
+- A result with `adoptionUrl` means the folder is unenrolled. Continue ordinary project work. If the user requests adoption, share the returned link to confirm the project and chat in VS Code. Use **Review Plan** on the board to review saved tasks, or **Import with Planning Chat** in the empty preview to draft them. The **Agent Dashboard: Adopt Existing Project** command opens the same flow.
 - If the runner is unavailable for an enrolled project, direct the user to **Agent Dashboard: Start Runner** and retry the same submission. Report a card only after receiving it from the runner.
 
 For an actionable request in an enrolled project, write a short title, scope, and observable acceptance criteria. For a bug, capture the observed and expected behavior and any reproduction details already given. For an investigation, scope the checks and the evidence to report. Set `hold` to the specific missing decision or agreed pause when work cannot start. Report the held card and ask for the missing information.

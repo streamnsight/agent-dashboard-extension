@@ -32,14 +32,25 @@ func (e *Engine) SetProjectPaused(ctx context.Context, id string, paused bool) e
 }
 
 func (p *Project) setPaused(paused bool) {
-	p.Paused = paused
-	if turn := p.coordinationTurn(); paused && turn != nil {
-		if turn.Phase == coordinationReserved {
-			p.Coordination.Turn = nil
-		} else {
-			forgetUnclaimedAssignments(p.Coordination, turn)
-		}
+	p.HoldNewStarts = false
+	if paused {
+		p.holdStarts()
+		return
 	}
+	p.Paused = false
+}
+
+func (p *Project) holdStarts() {
+	p.Paused = true
+	turn := p.coordinationTurn()
+	if turn == nil {
+		return
+	}
+	if turn.Phase == coordinationReserved {
+		p.Coordination.Turn = nil
+		return
+	}
+	forgetUnclaimedAssignments(p.Coordination, turn)
 }
 
 func workerTurnMarker(run *Run) string { return "Agent Dashboard worker " + run.ID }
@@ -64,7 +75,7 @@ func (e *Engine) restoreWorkerStarts(ctx context.Context) {
 
 func projectPauseCandidate(state State, task *Task, run *Run) bool {
 	project := state.Projects[task.ProjectID]
-	if project == nil || !project.Paused || run == nil || run.Imported || run.Agent != CodexAgent || run.Phase != phaseActive {
+	if project == nil || !project.Paused || project.HoldNewStarts || run == nil || run.Imported || run.Agent != CodexAgent || run.Phase != phaseActive {
 		return false
 	}
 	session := state.Sessions[sessionKey(run.Agent, run.SessionID)]
