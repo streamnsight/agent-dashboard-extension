@@ -24,6 +24,14 @@ function reviewSettingControl(page) {
   return page.locator(`.settings-editor [data-key="${reviewSetting}"]`).getByRole('checkbox');
 }
 
+async function openBoardReviewSetting(page, frame) {
+  await frame.getByRole('button', { name: 'Settings', exact: true }).click();
+  await frame.getByRole('button', { name: reviewShortcut, exact: true }).click();
+  const checkbox = reviewSettingControl(page);
+  await checkbox.waitFor();
+  return checkbox;
+}
+
 async function verifyProjectAgentLimit(runner, first, second) {
   const setting = 'agentDashboard.maximumConcurrentProjectAgents';
   const browser = await connectWorkbench();
@@ -93,13 +101,13 @@ async function verifyReviewPolicy(runner, first, second) {
     assert.equal(config().inspect(reviewSetting).defaultValue, true);
     await vscode.commands.executeCommand('agentDashboard.openGlobalBoard');
     const { page, frame } = await findBoard(browser);
-    await frame.getByRole('button', { name: 'Settings', exact: true }).click();
-    await frame.getByRole('button', { name: reviewShortcut }).click();
-    const toggle = reviewSettingControl(page);
-    await toggle.waitFor();
+    const toggle = await openBoardReviewSetting(page, frame);
+    const settingsTabs = page.locator('.settings-tabs-widget');
+    await settingsTabs.getByRole('tab', { name: /^User\b/, selected: true }).waitFor();
     assert.equal(await toggle.getAttribute('aria-checked'), 'true');
     await toggle.click();
     await until(() => policy(false, undefined, undefined), 'the native User setting did not synchronize');
+    console.log('Global Board opened native User Settings and the runner applied the checkbox change');
 
     await config().update(reviewSetting, false, vscode.ConfigurationTarget.WorkspaceFolder);
     await until(() => policy(false, false, undefined), 'the runner did not receive the folder setting');
@@ -113,6 +121,7 @@ async function verifyReviewPolicy(runner, first, second) {
     await toggle.click();
     await until(() => policy(false, true, undefined), 'the project override did not take precedence over User settings');
     assert.equal(config().inspect(reviewSetting).workspaceFolderValue, true);
+    console.log('Global Board opened native Folder Settings and the runner applied the project override');
 
     await config().update(reviewSetting, false, vscode.ConfigurationTarget.Workspace);
     await until(() => policy(false, true, false), 'the Workspace setting did not apply to both folders');
@@ -121,20 +130,49 @@ async function verifyReviewPolicy(runner, first, second) {
     await config().update(reviewSetting, undefined, vscode.ConfigurationTarget.Workspace);
     await until(() => policy(false, undefined, undefined), 'clearing project overrides did not restore the User default');
 
+    await vscode.commands.executeCommand('agentDashboard.openGlobalBoard');
+    const global = (await findBoard(browser, page, '')).frame;
+    await lane(global, site.name).getByRole('button', { name: site.name, exact: true }).click();
+    const projectPage = await projectWindow(browser, site.path, page);
+    const projectBoard = async () => {
+      await projectPage.getByRole('tab', { name: new RegExp(`^${site.name} Board`) }).click();
+      return (await findBoard(browser, projectPage, site.id)).frame;
+    };
+    await findBoard(browser, projectPage, site.id);
+    const setProjectReview = async (required, user) => {
+      const checkbox = await openBoardReviewSetting(projectPage, await projectBoard());
+      await projectPage.locator('.settings-tabs-widget').getByRole('tab', { name: /^(Workspace|site)\b/, selected: true }).waitFor();
+      assert.equal(await checkbox.getAttribute('aria-checked'), String(!required));
+      await checkbox.click();
+      await until(() => policy(user, required, undefined), 'the native single-folder Workspace setting did not synchronize');
+    };
+    await setProjectReview(false, false);
+    await setProjectReview(true, false);
+    await until(() => config().inspect(reviewSetting).workspaceFolderValue === true, 'the multi-root window did not see the project setting');
+    console.log('Project Board opened native Workspace Settings and both windows observed the project override');
+
+    // A second open window sees the User change and the same file-backed folder override.
     await runner.stop();
     await config().update(reviewSetting, true, vscode.ConfigurationTarget.Global);
-    await config().update(reviewSetting, false, vscode.ConfigurationTarget.WorkspaceFolder);
     const restarted = await runner.start();
     assert.notEqual(restarted.pid, runtime.pid);
-    await until(() => policy(true, false, undefined), 'the extension did not synchronize changes on runner reconnect');
+    await until(() => policy(true, true, undefined), 'the connected windows did not synchronize changes on runner reconnect');
     await vscode.commands.executeCommand('agentDashboard.openGlobalBoard');
-    await verifyReviewCompletion((await findBoard(browser, page)).frame, runner, site, tool);
+    const userCheckbox = await openBoardReviewSetting(page, (await findBoard(browser, page, '')).frame);
+    await settingsTabs.getByRole('tab', { name: /^User\b/, selected: true }).waitFor();
+    await userCheckbox.click();
+    await until(() => policy(false, true, undefined), 'the User change did not preserve the connected project override');
+    await userCheckbox.click();
+    await until(() => policy(true, true, undefined), 'the User default did not return to required review');
+    await setProjectReview(false, true);
+    await vscode.commands.executeCommand('agentDashboard.openGlobalBoard');
+    await verifyReviewCompletion((await findBoard(browser, page, '')).frame, runner, site, tool, setProjectReview);
   } finally {
     await browser.close();
   }
 }
 
-async function verifyReviewCompletion(frame, runner, site, tool) {
+async function verifyReviewCompletion(frame, runner, site, tool, setProjectReview) {
   const gitHead = repo => execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repo, encoding: 'utf8' }).trim();
   const autoBase = gitHead(site.path);
   const manualBase = gitHead(tool.path);
@@ -143,7 +181,8 @@ async function verifyReviewCompletion(frame, runner, site, tool) {
   const manual = `${tool.id}:MAN-01`;
   const task = (id, title, depends = 'none') => `\n### ${id} ${title}\n\n- Depends on: ${depends}\n\nVerify the fixture.\n\n#### Acceptance criteria\n- The expected contents of verified.txt were checked.\n`;
   const runControl = (project, name) => lane(frame, project.name).getByRole('button', { name, exact: true });
-  await fs.writeFile(path.join(site.path, 'PLAN.md'), '## Tasks\n' + task('AUTO-01', 'Automatic fixture') + task('AUTO-02', 'Verify the prerequisite', 'AUTO-01'));
+  await fs.writeFile(path.join(site.path, 'PLAN.md'), '## Tasks\n' + task('AUTO-01', 'Automatic fixture') +
+    task('AUTO-02', 'Verify the prerequisite', 'AUTO-01') + task('HUM-01', 'Needs a decision'));
   await publishPlan(frame, site.name);
   await runControl(site, 'Run').click();
   // The workflow fixture keeps one outside session active.
@@ -160,6 +199,8 @@ async function verifyReviewCompletion(frame, runner, site, tool) {
   assert.equal(board.tasks[successor].runId, undefined);
   assert.equal(gitHead(site.path), autoBase);
   const run = board.runs[board.tasks[key].runId];
+  const humanCard = card(site, 'review', 'Needs a decision');
+  await humanCard.waitFor();
 
   await fs.writeFile(path.join(tool.path, 'PLAN.md'), '## Tasks\n' + task('MAN-01', 'Manual fixture'));
   await review.getByRole('button', { name: 'Close details' }).click();
@@ -169,6 +210,7 @@ async function verifyReviewCompletion(frame, runner, site, tool) {
   const manualReview = frame.getByRole('dialog', { name: 'Manual fixture' });
   const approve = manualReview.getByRole('button', { name: 'Approve', exact: true });
   await approve.waitFor();
+  await manualReview.getByText('Final review is required by the VS Code setting', { exact: true }).waitFor();
   assert.equal(gitHead(tool.path), manualBase);
   await approve.click();
   await card(tool, 'done', 'Manual fixture').waitFor();
@@ -216,7 +258,14 @@ async function verifyReviewCompletion(frame, runner, site, tool) {
   await autoCard.waitFor();
   assert.equal(gitHead(site.path), autoBase);
   assert.equal((await runner.call('board')).tasks[successor].runId, undefined);
+  await autoCard.getByRole('button', { name: 'Review', exact: true }).click();
+  await review.getByText('Project paused', { exact: true }).waitFor();
+  await review.getByRole('button', { name: 'Close details' }).click();
+  await setProjectReview(true, true);
   await runControl(site, 'Run').click();
+  await autoCard.getByText('Final review is required by the VS Code setting', { exact: true }).waitFor();
+  assert.equal(gitHead(site.path), autoBase);
+  await setProjectReview(false, true);
   const autoDone = card(site, 'done', 'Automatic fixture');
   await autoDone.waitFor();
   await card(site, 'done', 'Verify the prerequisite').waitFor();
@@ -233,6 +282,12 @@ async function verifyReviewCompletion(frame, runner, site, tool) {
   await autoDone.getByRole('button', { name: 'Details', exact: true }).click();
   await review.getByText('Accepted verification', { exact: true }).click();
   await review.getByText(`Verified commit ${accepted.integration}`, { exact: true }).waitFor();
+  await review.getByRole('button', { name: 'Close details' }).click();
+  await humanCard.getByRole('button', { name: 'Review', exact: true }).click();
+  const humanReview = frame.getByRole('dialog', { name: 'Needs a decision' });
+  await humanReview.getByText('Which fixture result should be integrated?', { exact: true }).waitFor();
+  assert.equal(await humanReview.getByRole('button', { name: 'Approve', exact: true }).count(), 0);
+  assert.equal(board.tasks[`${site.id}:HUM-01`].reviewKind, 'input');
 }
 
 async function verifyReviewWorktree(runner, projectPath) {
@@ -256,6 +311,7 @@ async function verifyReviewWorktree(runner, projectPath) {
       return false;
     }, 'the Project Board did not open the registered project’s native settings');
     assert.match(await projectPage.title(), /\/site$/);
+    await projectPage.locator('.settings-tabs-widget').getByRole('tab', { name: /^(Workspace|site)\b/, selected: true }).waitFor();
     assert.equal(await reviewSettingControl(projectPage).getAttribute('aria-checked'), 'false');
     const state = await runner.call('board');
     assert.equal(state.projects[project.id].reviewPolicy.folder, false);
@@ -359,17 +415,33 @@ async function verifyBoardRouting(runner, first, second, worktree) {
   }
 }
 
-async function verifyPackageSmoke(runner, directory, version, previousVersion, upgradeState) {
-  assert.equal(await runner.health(), null, 'there is no runner before opening the board');
+async function verifyPackageSmoke(runner, directory, version, upgrade, upgradeState) {
+  let runtime;
+  if (upgrade) {
+    const { previous, expected, stale, output } = upgrade;
+    if (stale) assert.equal(version, previous.version, 'the stale host loaded the previous VSIX');
+    else assert.notEqual(version, previous.version, 'the upgraded host loaded a different VSIX');
+    if (expected && !stale) assert.equal(version, expected.version, 'the reload used the updated VSIX');
+    await until(async () => {
+      runtime = await runner.health();
+      return runtime?.version === (expected?.version || version) && runtime.pid > 0 && runtime.pid !== previous.pid;
+    }, 'extension activation alone did not connect to the exact updated runner version');
+    if (expected) assert.equal(runtime.pid, expected.pid, 'the window reconnected without replacing the runner');
+    if (output) await fs.writeFile(output, JSON.stringify({ pid: runtime.pid, version: runtime.version }));
+  } else {
+    assert.equal(await runner.health(), null, 'there is no runner before opening the board');
+  }
   const board = await vscode.commands.executeCommand('agentDashboard.openGlobalBoard');
   assert.ok(board, 'the installed extension opened its webview');
   await until(() => board.panel.visible && vscode.window.tabGroups.activeTabGroup.activeTab?.label === 'Global Board',
     'the Global Board did not become visible');
-  const runtime = await vscode.commands.executeCommand('agentDashboard.startRunner');
-  assert.ok(runtime, 'the installed runner started');
-  assert.equal(runtime.version, version);
+  if (!upgrade) {
+    runtime = await vscode.commands.executeCommand('agentDashboard.startRunner');
+    assert.ok(runtime, 'the installed runner started');
+    assert.equal(runtime.version, version);
+  }
   assert.equal(runtime.claude, vscode.workspace.getConfiguration('agentDashboard').get('claudeExecutable'));
-  const project = previousVersion
+  const project = upgrade
     ? await runner.call('resolveProject', { path: directory })
     : await runner.call('register', { path: directory, agent: 'claude' });
   assert.ok(project, 'the board has the test project');
@@ -379,9 +451,7 @@ async function verifyPackageSmoke(runner, directory, version, previousVersion, u
   const retainedSettings = { maxConcurrent: 7, dispatchEnabled: false, tokenLimit: 12345, allowCodexWorkspaceCredits: false };
   const evidence = 'Verified the initial project commit.';
   const commit = upgradeState && execFileSync('git', ['rev-parse', 'HEAD'], { cwd: directory, encoding: 'utf8' }).trim();
-  if (previousVersion) {
-    assert.notEqual(runtime.version, previousVersion, 'the updated VSIX starts its own runner');
-  } else {
+  if (!upgrade) {
     const history = '\n### TEST-02 Earlier task\n\nRecorded before upgrading.\n\n#### Acceptance criteria\n- The initial project commit is on main.\n';
     await fs.writeFile(path.join(directory, 'PLAN.md'), upgradeState ? draft + history : draft);
     const { revision } = await runner.call('preview', { projectId: project.id });
@@ -407,9 +477,9 @@ async function verifyPackageSmoke(runner, directory, version, previousVersion, u
       if (registered[setting] && Object.keys(registered[setting]).length === 0) delete registered[setting];
     }
     const state = { database, project: registered, queued: tasks[key], completed: tasks[completedKey], settings, claude: runtime.claude };
-    if (previousVersion) {
+    if (upgrade) {
       assert.deepEqual(state, JSON.parse(await fs.readFile(upgradeState, 'utf8')), 'the upgrade preserved stored board data and settings');
-      console.log(`Installed VSIX upgrade ${previousVersion} to ${version} preserved the database, project path, task history and settings`);
+      console.log(`VSIX ${version} connected to runner ${runtime.version} (PID ${runtime.pid}) with the saved history and settings`);
     } else {
       await fs.writeFile(upgradeState, JSON.stringify(state));
     }
@@ -578,40 +648,81 @@ async function verifyProjectRunWorkbench(runner, first, second, reopened) {
       }, 'the expected board did not open');
       return view;
     }
-    const action = (view, project, name) => lane(view.frame, project.name).getByRole('button', { name, exact: true });
+    async function checkAction(view, project, paused) {
+      const projectLane = lane(view.frame, project.name);
+      const control = projectLane.getByRole('button', { name: paused ? 'Run' : 'Pause', exact: true });
+      await control.waitFor();
+      assert.equal(await projectLane.getByRole('button', { name: /^(Run|Pause)$/ }).count(), 1);
+      assert.equal(await control.textContent(), '', 'the run control is icon-only');
+      assert.equal(await control.getAttribute('title'), paused ? 'Start running the plan for this project' : 'Pause this project');
+      const icon = await control.evaluate(element => {
+        const style = getComputedStyle(element, '::before');
+        return {
+          color: style.color.match(/\d+/g).map(Number),
+          triangle: style.clipPath.startsWith('polygon('),
+          bars: style.borderLeftWidth === '3px' && style.borderRightWidth === '3px'
+        };
+      });
+      const [red, green, blue] = icon.color;
+      assert.ok(paused ? red > Math.max(green, blue) : green > Math.max(red, blue), 'the run icon has its state color');
+      assert.equal(icon.triangle, paused);
+      assert.equal(icon.bars, !paused);
+      return control;
+    }
+    async function activateWithKey(view, project, control, key) {
+      await lane(view.frame, project.name).getByRole('button', { name: 'Planning Chat', exact: true }).press('Shift+Tab');
+      assert.equal(await control.evaluate(element => element === document.activeElement), true, 'the icon is reachable by Tab');
+      await view.page.keyboard.press(key);
+    }
     const status = (view, project, name) => lane(view.frame, project.name).locator('.project-run-state').filter({ hasText: name });
     const board = () => runner.call('board');
     let projectView = await show(false);
     await status(projectView, site, 'Paused').waitFor();
-    await action(projectView, site, 'Run').waitFor();
+    const start = await checkAction(projectView, site, true);
     if (reopened) {
       const global = await show(true);
       await status(global, site, 'Paused').waitFor();
       await status(global, tool, 'Running').waitFor();
+      await checkAction(global, site, true);
+      await checkAction(global, tool, false);
       assert.equal((await board()).tasks[siteKey].status, 'review');
       console.log('Project Run state persisted across VS Code restart in both boards');
       return;
     }
 
     await runner.call('settings', { settings: { maxConcurrent: 1, dispatchEnabled: true } });
-    await action(projectView, site, 'Run').click();
+    await activateWithKey(projectView, site, start, 'Enter');
     await status(projectView, site, 'Running').waitFor();
+    const projectPause = await checkAction(projectView, site, false);
+    assert.equal(await projectPause.evaluate(element => element === document.activeElement), true, 'focus stays on the project control');
     await until(async () => (await board()).tasks[siteKey].status === 'in_progress');
-    const original = (await board()).tasks[siteKey].runId;
+    const running = await board();
+    assert.equal(running.projects[site.id].paused, false);
+    const original = running.tasks[siteKey].runId;
+    await capture(projectView.page, 'project-running.png');
 
     let global = await show(true);
-    await action(global, tool, 'Run').click();
+    await (await checkAction(global, tool, true)).click();
     await lane(global.frame, tool.name).getByText('Ready · waiting for a slot', { exact: true }).waitFor();
-    await action(global, site, 'Pause').click();
+    const globalPause = await checkAction(global, site, false);
+    await activateWithKey(global, site, globalPause, 'Space');
     await status(global, site, /Pausing.*finishing its current turn/).waitFor();
-    assert.equal((await board()).available, 0);
+    const globalStart = await checkAction(global, site, true);
+    assert.equal(await globalStart.evaluate(element => element === document.activeElement), true, 'focus stays on the global control');
+    const pausing = await board();
+    assert.equal(pausing.projects[site.id].paused, true);
+    assert.equal(pausing.projects[tool.id].paused, false);
+    assert.equal(pausing.available, 0);
     await capture(global.page, 'project-pausing-global.png');
 
     projectView = await show(false);
-    await action(projectView, site, 'Run').click();
-    await status(projectView, site, 'Running').waitFor();
-    await action(projectView, site, 'Pause').click();
     await status(projectView, site, /Pausing.*finishing its current turn/).waitFor();
+    await (await checkAction(projectView, site, true)).click();
+    await status(projectView, site, 'Running').waitFor();
+    await (await checkAction(projectView, site, false)).click();
+    await status(projectView, site, /Pausing.*finishing its current turn/).waitFor();
+    await checkAction(projectView, site, true);
+    assert.equal((await board()).projects[site.id].paused, true);
     const inventory = process.env.AGENT_DASHBOARD_TEST_CLAUDE_STATE;
     const workers = JSON.parse(await fs.readFile(inventory, 'utf8'));
     assert.equal(workers.length, 1);
@@ -634,7 +745,7 @@ async function verifyProjectRunWorkbench(runner, first, second, reopened) {
     assert.equal(restored.tasks[toolKey].status, 'in_progress');
     assert.equal(restored.settings.maxConcurrent, 1);
     await capture(global.page, 'project-paused-global.png');
-    console.log('Run and Pause passed in both VS Code boards with a shared slot and runner restart');
+    console.log('Run and Pause icons, tooltips, click and keyboard activation passed on both boards with a shared slot and runner restart');
   } finally {
     await browser.close();
   }

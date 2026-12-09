@@ -16,10 +16,12 @@ import (
 )
 
 type ServerOptions struct {
-	DataDir    string
-	Executable string
-	Codex      string
-	Claude     string
+	DataDir         string
+	Executable      string
+	Codex           string
+	Claude          string
+	ReplaceIdentity string
+	ReplaceVersion  string
 }
 
 type Runtime struct {
@@ -45,7 +47,7 @@ func Serve(ctx context.Context, options ServerOptions) error {
 	if err != nil {
 		return err
 	}
-	lock, err := runnerplatform.LockRunner(dataDir)
+	lock, err := lockRunnerForServe(ctx, dataDir, socketDir, options)
 	if err != nil {
 		return err
 	}

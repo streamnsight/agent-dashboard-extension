@@ -1,4 +1,7 @@
 #!/usr/bin/env node
+// Copyright (c) 2020-2022 Oracle and/or its affiliates. All rights reserved.
+// Licensed under the Universal Permissive License v 1.0 as shown at http://oss.oracle.com/licenses/upl.
+
 'use strict';
 
 const fs = require('node:fs');
@@ -45,7 +48,7 @@ if (args[0] === '--version') {
   }
   const state = process.env.AGENT_DASHBOARD_TEST_SCOPE === 'projectRun' ? 'working' : 'done';
   const session = { id, sessionId, name, cwd, kind: 'background', state, startedAt: Date.now() };
-  if (/\b(?:AUTO-01|AUTO-02|MAN-01)\b/.test(name)) {
+  if (/\b(?:AUTO-01|AUTO-02|HUM-01|MAN-01)\b/.test(name)) {
     const prefix = 'Dashboard verification: ';
     const prompt = args.at(-1);
     const binding = JSON.parse(prompt.split('\n').find(line => line.startsWith(prefix)).slice(prefix.length));
@@ -55,7 +58,7 @@ if (args[0] === '--version') {
       tests: [{ command: 'git diff --exit-code HEAD --', status: 'passed', detail: 'The checkout matches the verified commit.' }],
       criteria: [{ status: 'passed', detail: 'Read the expected contents of verified.txt.' }] };
     if (verificationOnly) session.completion.deliverable = 'Verified the prerequisite file in the successor checkout.';
-    const response = name.includes('AUTO-01') ?
+    const response = /\b(?:AUTO-01|HUM-01)\b/.test(name) ?
       'Which fixture result should be integrated?\n[[dashboard:needs-input]]' :
       `## Handoff\nThe fixture checked verified.txt.\n\n${prefix}${JSON.stringify(session.completion)}`;
     const project = path.join(process.env.CLAUDE_CONFIG_DIR, 'projects', cwd.replace(/[^A-Za-z0-9]/g, '-'));

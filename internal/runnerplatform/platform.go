@@ -1,3 +1,6 @@
+// Copyright (c) 2020-2022 Oracle and/or its affiliates. All rights reserved.
+// Licensed under the Universal Permissive License v 1.0 as shown at http://oss.oracle.com/licenses/upl.
+
 package runnerplatform
 
 import (
@@ -16,7 +19,15 @@ import (
 var ErrRunnerRunning = errors.New("an Agent Dashboard runner is already using this data directory")
 
 func LockRunner(directory string) (*os.File, error) {
-	lock, err := os.OpenFile(filepath.Join(directory, "runner.lock"), os.O_CREATE|os.O_RDWR, 0o600)
+	return lockRunnerFile(directory, "runner.lock")
+}
+
+func LockRunnerStartup(directory string) (*os.File, error) {
+	return lockRunnerFile(directory, "runner-startup.lock")
+}
+
+func lockRunnerFile(directory, filename string) (*os.File, error) {
+	lock, err := os.OpenFile(filepath.Join(directory, filename), os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		return nil, err
 	}
