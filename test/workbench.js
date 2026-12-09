@@ -1449,7 +1449,7 @@ async function adoptFolder(browser, page, folder, chat, review = false) {
 
 async function draftInSelectedChat(browser, page, project, preview, action, workingDirectory = project.path) {
   const clipboard = await vscode.env.clipboard.readText();
-  await fs.rm(planningReceiptFile('resumed'), { force: true });
+  await clearPlanningReceipt('resumed');
   try {
     await preview.getByRole('button', { name: action, exact: true }).click();
     const owner = await projectWindow(browser, project.path, page, planningStartupTimeout);
@@ -1605,6 +1605,28 @@ function planningReceiptFile(action) {
   return `${process.env.AGENT_DASHBOARD_TEST_CLAUDE_STATE}.planning-${action}`;
 }
 
+async function clearPlanningReceipt(action) {
+  await Promise.all([
+    fs.rm(planningReceiptFile(action), { force: true }),
+    fs.rm(planningReceiptFile(`${action}-error`), { force: true })
+  ]);
+}
+
+function watchPlanningTerminalExits() {
+  vscode.window.onDidCloseTerminal(terminal => {
+    const { shellPath, shellArgs } = terminal.creationOptions;
+    const status = terminal.exitStatus;
+    if (!['claude-fixture', 'claude-fixture.exe'].includes(path.basename(shellPath || '')) ||
+        !status || status.code === 0 || status.reason === vscode.TerminalExitReason.Shutdown ||
+        status.reason === vscode.TerminalExitReason.User) return;
+    const action = { '--session-id': 'started', '--resume': 'resumed' }[shellArgs?.[0]];
+    if (!action) return;
+    const reason = status.code === undefined ? 'no exit code' : `exit code ${status.code}`;
+    void fs.writeFile(planningReceiptFile(`${action}-error`), `The ${terminal.name} terminal closed (${reason}).`)
+      .catch(error => console.error(error));
+  });
+}
+
 async function planningReceipt(action, owner) {
   const receipt = planningReceiptFile(action);
   const launchError = owner?.locator('.monaco-dialog-box:visible, .notification-toast:visible').filter({
@@ -1614,6 +1636,10 @@ async function planningReceipt(action, owner) {
   const attempts = owner ? Math.ceil(planningStartupTimeout / pollInterval) : 250;
   const windowName = owner ? ` in ${await owner.title()}` : '';
   await until(async () => {
+    const terminalError = owner && await fs.readFile(planningReceiptFile(`${action}-error`), 'utf8').catch(error => {
+      if (error.code !== 'ENOENT') throw error;
+    });
+    if (terminalError) assert.fail(`Planning Chat launch failed${windowName}\n${terminalError}`);
     const errors = await launchError?.allTextContents();
     if (errors?.length) assert.fail(`Planning Chat launch failed${windowName}\n${errors.join('\n')}`);
     return fs.access(receipt).then(() => true, () => false);
@@ -1622,7 +1648,7 @@ async function planningReceipt(action, owner) {
 }
 
 async function verifyPlanningButton(frame, runner, project, folder, action, owner) {
-  await fs.rm(planningReceiptFile(action), { force: true });
+  await clearPlanningReceipt(action);
   await lane(frame, project.name).getByRole('button', { name: 'Planning Chat', exact: true }).click();
   const planning = await planningReceipt(action, owner);
   const { projects } = await runner.call('board');
@@ -1775,5 +1801,5 @@ async function until(condition, message = 'the real VS Code webview did not load
 module.exports = {
   verifyBoardRouting, verifyChatIntakeWorkbench, verifyPackageSmoke, verifyWorkerInputWorkbench,
   verifyProjectRunWorkbench, verifyProjectAgentLimit, verifyPlanReviewWorkbench, verifyWorkbench, verifyPlanningReopen,
-  verifyPlanningChatFailure, verifyReviewPolicy, verifyReviewWorktree, until, importedFixtureId
+  verifyPlanningChatFailure, verifyReviewPolicy, verifyReviewWorktree, watchPlanningTerminalExits, until, importedFixtureId
 };
