@@ -17,6 +17,7 @@ const runsByTask = new Map();
 let laneDrag;
 let state = null;
 let overlay = '';
+let previewDrawer;
 let detailKey;
 let detailDrawerId;
 let lastDetails;
@@ -420,13 +421,15 @@ function showDrawer(title, name, subtitle) {
 
 function closeDrawer() {
   const settingsProject = drawer.querySelector('[data-settings-project]')?.dataset.settingsProject;
+  const drawerId = overlay === 'preview' ? previewDrawer?.drawerId : undefined;
   drawer.hidden = true;
   root.inert = false;
   overlay = '';
+  previewDrawer = null;
   detailKey = null;
   detailDrawerId = null;
   lastDetails = null;
-  send('close');
+  send('close', { drawerId });
   if (settingsProject) root.querySelector(`[data-project-settings="${settingsProject}"]`)?.focus({ preventScroll: true });
 }
 
@@ -483,7 +486,8 @@ function renderSettings() {
   body.append(form);
 }
 
-function renderPreview(project, plan, title) {
+function renderPreview(preview) {
+  const { projectId: project, plan, projectName: title, drawerId } = preview;
   const body = showDrawer('Plan Preview', 'preview', title || state?.projects[project]?.name);
   const repair = plan.issues.length > 0;
   const importTasks = !repair && plan.tasks.length === 0;
@@ -523,17 +527,15 @@ function renderPreview(project, plan, title) {
   }
   const publishButtons = ['Publish Plan', 'Publish and Start Working'].map((title, index) => {
     const publish = button(title, () => {
-      for (const action of publishButtons) {
-        action.disabled = true;
-        action.dataset.publish = 'pending';
-      }
-      send('publish', { projectId: project, revision: plan.revision, start: index === 1 });
+      preview.pending = true;
+      for (const action of publishButtons) action.disabled = true;
+      send('publish', { projectId: project, revision: plan.revision, start: index === 1, drawerId });
     }, index === 0 && !repair && !importTasks ? 'primary' : '');
-    publish.disabled = repair || !plan.needsReview;
+    publish.disabled = repair || !plan.needsReview || !!preview.pending;
     return publish;
   });
   actions.append(...publishButtons, button('Open PLAN.md', () => send('plan', { projectId: project })),
-    button('Refresh Preview', () => send('preview', { projectId: project })));
+    button('Refresh Preview', () => send('refreshPreview', { drawerId })));
   body.append(actions);
 }
 
@@ -902,7 +904,20 @@ window.addEventListener('message', event => {
       renderBoard();
       break;
     case 'offline': renderOffline(); break;
-    case 'preview': renderPreview(msg.projectId, msg.plan, msg.projectName); break;
+    case 'preview':
+      if (previewDrawer?.drawerId === msg.drawerId) Object.assign(previewDrawer, msg);
+      else previewDrawer = msg;
+      renderPreview(previewDrawer);
+      break;
+    case 'publication':
+      if (overlay === 'preview' && previewDrawer?.drawerId === msg.drawerId) {
+        if (msg.error) {
+          previewDrawer.pending = false;
+          renderPreview(previewDrawer);
+        } else closeDrawer();
+      }
+      showNotice(msg.error || 'Plan published.', !!msg.error);
+      break;
     case 'details':
       if (msg.open) {
         detailKey = msg.key;
@@ -914,15 +929,7 @@ window.addEventListener('message', event => {
       if (overlay === 'details' && detailKey === msg.taskKey && detailDrawerId === msg.drawerId) closeDrawer();
       break;
     case 'notice': showNotice(msg.message, false); break;
-    case 'error':
-      showNotice(msg.message, true);
-      if (overlay === 'preview') {
-        for (const publish of drawer.querySelectorAll('[data-publish="pending"]')) {
-          publish.disabled = false;
-          delete publish.dataset.publish;
-        }
-      }
-      break;
+    case 'error': showNotice(msg.message, true); break;
   }
 });
 window.addEventListener('keydown', event => { if (event.key === 'Escape' && !drawer.hidden) closeDrawer(); });
