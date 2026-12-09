@@ -1,3 +1,6 @@
+// Copyright (c) 2020-2022 Oracle and/or its affiliates. All rights reserved.
+// Licensed under the Universal Permissive License v 1.0 as shown at http://oss.oracle.com/licenses/upl.
+
 package dashboard
 
 import (
@@ -105,7 +108,7 @@ func TestAdoptionHoldsRemainVisibleAndBlockDispatch(t *testing.T) {
 	ready := taskMarkdown("APP-03", "none", "codex")
 	write(t, plan, prefix+"\n### APP-01 Schedule deployment\n\n- Hold: "+reason+"\n"+dependent+ready)
 	engine, codex, _ := simulatedEngine(store)
-	must(t, engine.Settings(ctx, Settings{MaxConcurrent: 5, DispatchEnabled: true}))
+	must(t, engine.Settings(ctx, Settings{MaxConcurrent: 5}))
 	preview, err := store.Preview(ctx, project.ID)
 	must(t, err)
 	if len(preview.Issues) != 0 || len(preview.Changes) != 3 || preview.Changes[0].Ready || preview.Changes[0].Reason != reason ||

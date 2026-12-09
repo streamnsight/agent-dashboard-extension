@@ -1,3 +1,6 @@
+// Copyright (c) 2020-2022 Oracle and/or its affiliates. All rights reserved.
+// Licensed under the Universal Permissive License v 1.0 as shown at http://oss.oracle.com/licenses/upl.
+
 package dashboard
 
 import (
@@ -34,7 +37,7 @@ func TestProjectAgentLimitsShareCapacityAndFollowSettings(t *testing.T) {
 	applyLimits(&firstLimit)
 	saveCoordinationPlan(t, store, first, "ONE-01", "ONE-02", "ONE-03", "ONE-04")
 	saveCoordinationPlan(t, store, second, "TWO-01", "TWO-02")
-	must(t, engine.Settings(ctx, Settings{MaxConcurrent: 3, DispatchEnabled: true}))
+	must(t, engine.Settings(ctx, Settings{MaxConcurrent: 3}))
 
 	board := func() Board {
 		t.Helper()
@@ -193,7 +196,7 @@ func TestProjectAgentLimitRecheckedBeforeRepair(t *testing.T) {
 		taskMarkdown("FIX-01", "none", CodexAgent)+taskMarkdown("FIX-02", "FIX-01", CodexAgent)+taskMarkdown("FIX-03", "none", CodexAgent))
 	publishTestPlan(t, engine.store, project)
 	syncAgentLimits(t, engine, 2)
-	must(t, engine.Settings(ctx, Settings{MaxConcurrent: 3, DispatchEnabled: true}))
+	must(t, engine.Settings(ctx, Settings{MaxConcurrent: 3}))
 	runCycle(t, engine)
 	_, _, review := conflictFixture(t, agent, engine, project, run)
 	requestRepair(t, engine, run, review)

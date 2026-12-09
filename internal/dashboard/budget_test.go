@@ -1,3 +1,6 @@
+// Copyright (c) 2020-2022 Oracle and/or its affiliates. All rights reserved.
+// Licensed under the Universal Permissive License v 1.0 as shown at http://oss.oracle.com/licenses/upl.
+
 package dashboard
 
 import (
@@ -12,7 +15,7 @@ func TestTokenBudgetHoldsWorkUntilReset(t *testing.T) {
 	store, root := testStore(t)
 	engine, _, _ := simulatedEngine(store)
 	limit := int64(100)
-	must(t, engine.Settings(ctx, Settings{MaxConcurrent: 2, DispatchEnabled: true, TokenLimit: &limit}))
+	must(t, engine.Settings(ctx, Settings{MaxConcurrent: 2, TokenLimit: &limit}))
 
 	first := registerTestProject(t, store, filepath.Join(root, "first"), CodexAgent)
 	write(t, filepath.Join(first.Path, "PLAN.md"), "## Tasks\n"+taskMarkdown("APP-01", "none", "codex"))
@@ -52,7 +55,7 @@ func TestTokenBudgetHoldsWorkUntilReset(t *testing.T) {
 	write(t, filepath.Join(second.Path, "PLAN.md"), plan+taskMarkdown("APP-02", "none", "codex"))
 	publishTestPlan(t, store, second)
 	queued := projectTaskKey(second.ID, "APP-02")
-	must(t, engine.Settings(ctx, Settings{MaxConcurrent: 3, DispatchEnabled: true}))
+	must(t, engine.Settings(ctx, Settings{MaxConcurrent: 3}))
 	runCycle(t, engine)
 	board, err := engine.Board(ctx, second.ID)
 	must(t, err)

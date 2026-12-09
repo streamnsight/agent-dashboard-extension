@@ -180,7 +180,7 @@ test('a live upgrade keeps the worktree, run, session and pending question acros
   await previous.call('publish', { projectId: project.id, revision });
   await previous.call('reviewPolicy', { reviewDefault: true, reviewFolders: [{ path: projectPath, folder: false, agentLimitFolder: 2 }] });
   await previous.call('projectRunState', { projectId: project.id, paused: false });
-  await previous.call('settings', { settings: { maxConcurrent: 1, dispatchEnabled: true } });
+  await previous.call('settings', { settings: { maxConcurrent: 1 } });
   const question = async () => {
     const details = await updated.call('details', { taskKey }, 2500);
     return details.requests?.find(request => request.questions?.[0]?.text === 'Which desktop should the test app use?');
@@ -256,7 +256,7 @@ test('a live upgrade keeps the worktree, run, session and pending question acros
       const retry = host(source, version, failedState);
       try {
         const old = await before.start();
-        const expected = { maxConcurrent: 7, dispatchEnabled: false, tokenLimit: 12345, allowCodexWorkspaceCredits: false };
+        const expected = { maxConcurrent: 7, tokenLimit: 12345, allowCodexWorkspaceCredits: false };
         await before.call('settings', { settings: expected });
         const database = path.join(failedState, 'dashboard.sqlite');
         await fs.chmod(database, 0o400);

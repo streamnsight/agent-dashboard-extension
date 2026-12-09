@@ -1,3 +1,6 @@
+// Copyright (c) 2020-2022 Oracle and/or its affiliates. All rights reserved.
+// Licensed under the Universal Permissive License v 1.0 as shown at http://oss.oracle.com/licenses/upl.
+
 package dashboard
 
 import (
@@ -15,7 +18,7 @@ func TestApproveIntegratesParallelWorktrees(t *testing.T) {
 		taskMarkdown("APP-01", "none", "codex")+taskMarkdown("APP-02", "none", "codex"))
 	publishTestPlan(t, store, project)
 	engine, codex, _ := simulatedEngine(store)
-	must(t, engine.Settings(ctx, Settings{MaxConcurrent: 3, DispatchEnabled: true}))
+	must(t, engine.Settings(ctx, Settings{MaxConcurrent: 3}))
 	runCycle(t, engine)
 	state := readState(t, store)
 	key := func(id string) string { return projectTaskKey(project.ID, id) }
@@ -61,7 +64,7 @@ func TestIntegratedWorkStillRequiresManualApprovalByDefault(t *testing.T) {
 		taskMarkdown("APP-01", "none", "codex")+taskMarkdown("APP-02", "APP-01", "codex"))
 	publishTestPlan(t, store, project)
 	engine, codex, _ := simulatedEngine(store)
-	must(t, engine.Settings(ctx, Settings{MaxConcurrent: 2, DispatchEnabled: true}))
+	must(t, engine.Settings(ctx, Settings{MaxConcurrent: 2}))
 	runCycle(t, engine)
 	key := projectTaskKey(project.ID, "APP-01")
 	dependent := projectTaskKey(project.ID, "APP-02")

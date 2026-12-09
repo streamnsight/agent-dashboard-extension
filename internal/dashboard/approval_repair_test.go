@@ -1,3 +1,6 @@
+// Copyright (c) 2020-2022 Oracle and/or its affiliates. All rights reserved.
+// Licensed under the Universal Permissive License v 1.0 as shown at http://oss.oracle.com/licenses/upl.
+
 package dashboard
 
 import (
@@ -61,7 +64,7 @@ func approvalRepairFixture(t *testing.T) (*Engine, *repairFixtureAgent, *simulat
 	engine, codex, claude := simulatedEngine(store)
 	agent := &repairFixtureAgent{simulator: codex}
 	engine.providers[CodexAgent] = agent
-	must(t, engine.Settings(ctx, Settings{MaxConcurrent: 1, DispatchEnabled: true}))
+	must(t, engine.Settings(ctx, Settings{MaxConcurrent: 1}))
 	runCycle(t, engine)
 	state := readState(t, store)
 	run := state.Runs[state.Tasks[projectTaskKey(project.ID, "FIX-01")].RunID]
@@ -119,11 +122,11 @@ func TestApprovalRepairConflict(t *testing.T) {
 	}
 
 	settings := Settings{MaxConcurrent: 1}
-	must(t, engine.Settings(ctx, settings))
+	must(t, engine.SetProjectPaused(ctx, project.ID, true))
 	outcome := requestRepair(t, engine, run, review)
 	repairID := outcome.RepairID
-	if !strings.Contains(outcome.Reason, "Dispatch is paused") || !strings.Contains(outcome.Reason, "merge conflict in tracked.txt") {
-		t.Fatalf("approval omitted the conflict or dispatch hold: %+v", outcome)
+	if !strings.Contains(outcome.Reason, projectPausedReason) || !strings.Contains(outcome.Reason, "merge conflict in tracked.txt") {
+		t.Fatalf("approval omitted the conflict or project pause: %+v", outcome)
 	}
 	for range 3 {
 		must(t, engine.Retry(ctx, run.TaskKey))
@@ -151,8 +154,7 @@ func TestApprovalRepairConflict(t *testing.T) {
 		state.Sessions[sessionKey(occupied.Agent, occupied.ID)] = &occupied
 		return nil
 	}))
-	settings.DispatchEnabled = true
-	must(t, engine.Settings(ctx, settings))
+	must(t, engine.SetProjectPaused(ctx, project.ID, false))
 	checkHeld := func(reason string) {
 		t.Helper()
 		runCycle(t, engine)
@@ -336,29 +338,23 @@ func TestApprovalRepairDoesNotResendUnconfirmedTurn(t *testing.T) {
 	}
 }
 
-func TestApprovalRepairRechecksDispatchBeforeTurn(t *testing.T) {
+func TestApprovalRepairRechecksProjectPauseBeforeTurn(t *testing.T) {
 	ctx := context.Background()
 	engine, agent, _, project, run, _ := approvalRepairFixture(t)
 	_, _, review := conflictFixture(t, agent, engine, project, run)
 	repairID := requestRepair(t, engine, run, review).RepairID
-	for _, pause := range []func(){
-		func() { _ = engine.Settings(ctx, Settings{MaxConcurrent: 1, DispatchEnabled: false}) },
-		func() { _ = engine.SetProjectPaused(ctx, project.ID, true) },
-	} {
-		agent.beforeSend = pause
-		runCycle(t, engine)
-		state := readState(t, engine.store)
-		if repair := state.Runs[run.ID].currentRepair(); agent.textTurns != 0 || repair.State != repairQueued || repair.ID != repairID {
-			t.Fatalf("dispatch was paused before the native request: %+v", repair)
-		}
-		must(t, engine.Settings(ctx, Settings{MaxConcurrent: 1, DispatchEnabled: true}))
-		must(t, engine.SetProjectPaused(ctx, project.ID, false))
+	agent.beforeSend = func() { _ = engine.SetProjectPaused(ctx, project.ID, true) }
+	runCycle(t, engine)
+	state := readState(t, engine.store)
+	if repair := state.Runs[run.ID].currentRepair(); agent.textTurns != 0 || repair.State != repairQueued || repair.ID != repairID {
+		t.Fatalf("the project was paused before the native request: %+v", repair)
 	}
 	agent.beforeSend = nil
+	must(t, engine.SetProjectPaused(ctx, project.ID, false))
 	must(t, engine.Retry(ctx, run.TaskKey))
 	runCycle(t, engine)
 	if agent.textTurns != 1 || agent.replied != run.SessionID {
-		t.Fatal("the queued repair did not resume after dispatch was enabled")
+		t.Fatal("the queued repair did not resume after the project was run")
 	}
 }
 
