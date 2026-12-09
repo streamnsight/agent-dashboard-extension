@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -50,17 +51,28 @@ type approvalRepairRequested struct {
 
 func (r *approvalRepairRequested) Error() string { return r.Reason }
 
+var reviewCheckObjectID = regexp.MustCompile(`\b[[:xdigit:]]{4,64}\b`)
+
 func (review *projectReview) failedChecks(run *Run, directory string) []string {
 	var checks []string
-	inputs := nonempty(review.Report.Commit, review.Commit, review.TargetCommit, directory, run.Worktree)
+	commits := nonempty(review.Report.Commit, review.Commit, review.TargetCommit)
+	inputs := append(nonempty(directory, run.Worktree), commits...)
 	for _, check := range review.Report.Checks {
 		command := strings.Join(strings.Fields(check.Command), " ")
 		if check.Status == "passed" || command == "" {
 			continue
 		}
-		for _, value := range inputs {
-			command = strings.ReplaceAll(command, value, "<review input>")
+		for _, input := range inputs {
+			command = strings.ReplaceAll(command, input, "<review input>")
 		}
+		command = reviewCheckObjectID.ReplaceAllStringFunc(command, func(objectID string) string {
+			for _, commit := range commits {
+				if len(objectID) <= len(commit) && strings.EqualFold(commit[:len(objectID)], objectID) {
+					return "<review input>"
+				}
+			}
+			return objectID
+		})
 		checks = append(checks, "command "+command)
 	}
 	if len(checks) == 0 {

@@ -385,7 +385,11 @@ func TestFinishedReviewLimitsRepeatedCheckRepairs(t *testing.T) {
 		engine.dispatch(ctx)
 		engine.running.Wait()
 		reviewer := requireReviewTurn(t, engine, project, run)
-		failed := failingCandidateReview(t, reviewer, commit)
+		revision := commit
+		if attempt > 0 {
+			revision = gitMust(t, reviewer.Turn.Directory, "rev-parse", fmt.Sprintf("--short=%d", 4+attempt), commit)
+		}
+		failed := failingCandidateReview(t, reviewer, revision)
 		if attempt == maxReviewRepairs {
 			failed.Criteria[0] = completionCheck{Status: "passed", Detail: "Independent acceptance evidence is now present."}
 			failed.Checks = append(failed.Checks, completionCheck{Command: "git grep -q '^secondary value$' " + commit + " -- tracked.txt",
@@ -406,6 +410,27 @@ func TestFinishedReviewLimitsRepeatedCheckRepairs(t *testing.T) {
 			board.Projects[project.ID].ReviewTurn != nil || gitMust(t, project.Path, "rev-parse", "HEAD") != run.Base {
 			t.Fatal("an unchanged failed check retried or continued blocking the reviewer slot")
 		}
+	}
+}
+
+func TestFinishedReviewMatchesFailedChecksAcrossCommitAbbreviations(t *testing.T) {
+	candidate := strings.Repeat("abcd", 16)
+	source := strings.Repeat("e012", 16)
+	target := strings.Repeat("f345", 16)
+	review := projectReview{Commit: source, TargetCommit: target, Report: &projectReviewReport{
+		Commit: candidate,
+		Checks: []completionCheck{
+			{Status: "failed", Command: "git diff " + target + ".." + candidate + " -- tracked.txt"},
+			{Status: "failed", Command: "git diff F345F3..abcd -- tracked.txt"},
+			{Status: "failed", Command: "git grep deadbeef e012e01 -- file_abcd.txt"},
+		},
+	}}
+	want := []string{
+		"command git diff <review input>..<review input> -- tracked.txt",
+		"command git grep deadbeef <review input> -- file_abcd.txt",
+	}
+	if got := review.failedChecks(&Run{}, ""); !slices.Equal(got, want) {
+		t.Fatalf("failed check identities = %q, want %q", got, want)
 	}
 }
 
@@ -434,12 +459,13 @@ func resolveCandidate(t *testing.T, reviewer *finishedReviewTurn, contents strin
 	return gitMust(t, directory, "rev-parse", "HEAD")
 }
 
-func failingCandidateReview(t *testing.T, reviewer *finishedReviewTurn, commit string) projectReviewReport {
+func failingCandidateReview(t *testing.T, reviewer *finishedReviewTurn, revision string) projectReviewReport {
 	t.Helper()
-	if _, err := gitText(context.Background(), reviewer.Turn.Directory, "grep", "-q", "^passing worker$", commit, "--", "tracked.txt"); err == nil {
+	if _, err := gitText(context.Background(), reviewer.Turn.Directory, "grep", "-q", "^passing worker$", revision, "--", "tracked.txt"); err == nil {
 		t.Fatal("the bad candidate unexpectedly passed the implementation check")
 	}
+	commit := gitMust(t, reviewer.Turn.Directory, "rev-parse", "--verify", revision)
 	return projectReviewReport{Decision: "revise", Commit: commit, Summary: "The implementation check could not find the required worker value.",
-		Checks:   []completionCheck{{Command: "git grep -q '^passing worker$' " + commit + " -- tracked.txt", Status: "failed", Detail: "Required value is missing."}},
+		Checks:   []completionCheck{{Command: "git grep -q '^passing worker$' " + revision + " -- tracked.txt", Status: "failed", Detail: "Required value is missing."}},
 		Criteria: []completionCheck{{Status: "failed", Detail: "The fixture file should contain the required worker value."}}}
 }
