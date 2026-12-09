@@ -292,6 +292,11 @@ class Dashboard {
     if (!folder) return;
     const directory = await fs.realpath(folder);
     const registered = await this.runner.call('resolveProject', { path: directory });
+    if (registered?.path === directory && registered.completed) {
+      const project = await this.runner.call('restoreProject', { projectId: registered.id });
+      await this.refresh(await this.open(''));
+      return project;
+    }
     const selection = await this.choosePlanning(registered?.path === directory ? registered : { path: directory }, {
       confirm: true, title: `Confirm a planning chat for ${fromChat ? directory : path.basename(directory)}`, preferredSession
     });
@@ -372,7 +377,7 @@ class Dashboard {
     const runtime = await this.requireRunner();
     if (!runtime) return null;
     const scope = await this.defaultScope();
-    const state = await this.runner.call('board');
+    const state = await this.runner.call('board', { projectId: scope });
     if (state.projects[scope]) return state.projects[scope];
     const items = Object.values(state.projects).map(project => ({ label: project.name, description: project.path, project }));
     if (!items.length) throw new Error('Register a project with New Project Plan or Adopt Existing Project.');
@@ -1007,6 +1012,9 @@ class Dashboard {
         if (project && typeof msg.paused === 'boolean') {
           await this.runner.call('projectRunState', { projectId: project.id, paused: msg.paused });
         }
+        break;
+      case 'completeProject':
+        if (project && !connection.projectId) await this.runner.call('completeProject', { projectId: project.id });
         break;
       case 'projectPreference':
         if (project && projectPreferenceSettings.includes(msg.setting)) await this.openProjectPreference(project, msg.setting);

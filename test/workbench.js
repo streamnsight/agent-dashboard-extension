@@ -37,6 +37,102 @@ async function openBoardPreference(frame, project, setting) {
   await settings.getByRole('button', { name: setting, exact: true }).click();
 }
 
+async function verifyProjectCompletion(runner, first, second) {
+  const browser = await connectWorkbench();
+  try {
+    await vscode.commands.executeCommand('agentDashboard.startRunner');
+    const site = await runner.call('register', { path: first, agent: 'claude' });
+    const tool = await runner.call('register', { path: second, agent: 'claude' });
+    const { id: projectId } = site;
+    const choices = await runner.call('planningChoices', { projectId });
+    const chat = choices.find(session => session.title === 'Existing planning chat');
+    assert.ok(chat);
+    await runner.call('planning', { projectId, agent: chat.agent, sessionId: chat.id });
+    await runner.call('projectCodexApprovals', { projectId, codexApprovalReviewer: 'user' });
+    const plan = path.join(site.path, 'PLAN.md');
+    await fs.writeFile(plan, draft);
+    const { revision } = await runner.call('preview', { projectId });
+    await runner.call('publish', { projectId, revision, start: true });
+    const key = `${projectId}:TEST-01`;
+    const getBoard = () => runner.call('board');
+    await until(async () => (await getBoard()).tasks[key]?.reviewKind === 'final', 'the completed fixture run was not ready for review');
+    const runId = (await getBoard()).tasks[key].runId;
+    const handoff = 'Accepted the fixture result and saved its history.';
+    await runner.call('accept', { taskKey: key, runId, handoff, approve: true });
+    const saved = await getBoard();
+    assert.equal(saved.tasks[key].status, 'done');
+    assert.ok(saved.runs[runId].integration);
+
+    const inventoryFile = process.env.AGENT_DASHBOARD_TEST_CLAUDE_STATE;
+    const inventory = JSON.parse(await fs.readFile(inventoryFile, 'utf8'));
+    const activeSession = (id, name, cwd) => ({ id, name, cwd, kind: 'background', state: 'working', startedAt: Date.now() });
+    inventory.push(activeSession('tool-active', 'Tool active session', tool.path));
+    await fs.writeFile(inventoryFile, JSON.stringify(inventory));
+    await runner.call('projectRunState', { projectId: tool.id, paused: false });
+
+    const connection = await vscode.commands.executeCommand('agentDashboard.openGlobalBoard');
+    let { page, frame } = await findBoard(browser, undefined, '');
+    const siteLane = () => lane(frame, site.name);
+    const toolCard = () => lane(frame, tool.name).locator('.column.in_progress').getByRole('button', { name: 'Tool active session', exact: true });
+    const complete = async () => {
+      await siteLane().getByText('More', { exact: true }).click();
+      await siteLane().getByRole('button', { name: 'Mark Project Complete', exact: true }).click();
+      const dialog = frame.getByRole('dialog', { name: `Mark "${site.name}" complete?`, exact: true });
+      await dialog.getByText(/hide it from the Global Board/).waitFor();
+      await dialog.getByText(/restore its cards and history, choose Adopt Existing Project and select the same folder/).waitFor();
+      return dialog;
+    };
+    await toolCard().waitFor();
+    let confirmation = await complete();
+    await confirmation.getByRole('button', { name: 'Cancel', exact: true }).click();
+    await confirmation.waitFor({ state: 'hidden' });
+    await siteLane().locator('.column.done').getByRole('button', { name: 'Sample task', exact: true }).waitFor();
+    assert.deepEqual((await getBoard()).projects[projectId], saved.projects[projectId]);
+
+    confirmation = await complete();
+    await confirmation.getByRole('button', { name: 'Mark Project Complete', exact: true }).click();
+    await siteLane().waitFor({ state: 'detached' });
+    await toolCard().waitFor();
+    connection.panel.dispose();
+    await vscode.commands.executeCommand('agentDashboard.openGlobalBoard');
+    ({ frame } = await findBoard(browser, page, ''));
+    await toolCard().waitFor();
+    assert.equal(await siteLane().count(), 0, 'reopening the board kept the lane hidden');
+
+    const previous = await runner.health();
+    await runner.stop();
+    inventory.push(activeSession('site-rediscovered', 'Session in completed folder', site.path));
+    await fs.writeFile(inventoryFile, JSON.stringify(inventory));
+    await frame.getByRole('button', { name: 'Start Runner', exact: true }).click();
+    await until(async () => await runner.health() && (await getBoard()).sessions['claude:site-rediscovered'], 'discovery did not run after restart');
+    assert.notEqual((await runner.health()).pid, previous.pid);
+    await toolCard().waitFor();
+    assert.equal(await siteLane().count(), 0);
+    assert.equal(await frame.getByRole('button', { name: 'Session in completed folder', exact: true }).count(), 0);
+
+    await frame.getByRole('button', { name: 'Adopt Existing Project', exact: true }).click();
+    const input = page.locator('.quick-input-widget input:visible');
+    await input.fill(site.path + path.sep);
+    await input.press('Enter');
+    await siteLane().getByRole('button', { name: 'Run', exact: true }).waitFor();
+    assert.equal(await siteLane().count(), 1);
+    await toolCard().waitFor();
+    await siteLane().locator('.column.done').getByRole('button', { name: 'Details', exact: true }).click();
+    const details = frame.getByRole('dialog', { name: 'Sample task', exact: true });
+    await details.getByText(handoff, { exact: true }).waitFor();
+    await details.getByText(`Integrated at ${saved.runs[runId].integration}`, { exact: true }).waitFor();
+    const restored = await getBoard();
+    assert.deepEqual(restored.projects[projectId], { ...saved.projects[projectId], paused: true });
+    assert.equal(restored.projects[tool.id].paused, false);
+    assert.deepEqual(restored.tasks[key], saved.tasks[key]);
+    assert.deepEqual(restored.runs[runId], saved.runs[runId]);
+    assert.equal(await fs.readFile(plan, 'utf8'), draft);
+    console.log('Project completion confirmation, cancellation, board reopening, runner restart, discovery, and paused re-adoption passed with both projects.');
+  } finally {
+    await browser.close();
+  }
+}
+
 async function verifyProjectAgentLimit(runner, first, second) {
   const browser = await connectWorkbench();
   try {
@@ -437,7 +533,7 @@ async function verifyBoardRouting(runner, first, second, worktree) {
     await siteLane.getByRole('button', { name: 'Sample task', exact: true }).waitFor();
     await capture(master, 'board-routing-global.png');
     assert.equal(await siteLane.getByRole('button', { name: 'Open Project Window', exact: true }).count(), 0);
-    assert.deepEqual(await siteLane.locator('.more-options button').allTextContents(), ['Open Plan', 'Planning Instructions']);
+    assert.deepEqual(await siteLane.locator('.more-options button').allTextContents(), ['Open Plan', 'Planning Instructions', 'Mark Project Complete']);
     await siteLane.getByText('More', { exact: true }).click();
     await siteLane.getByRole('button', { name: 'Open Plan', exact: true }).click();
     await until(async () => {
@@ -2068,7 +2164,7 @@ async function until(condition, message = 'the real VS Code webview did not load
 
 module.exports = {
   verifyBoardRouting, verifyChatIntakeWorkbench, verifyPackageSmoke, verifyWorkerInputWorkbench,
-  verifyProjectRunWorkbench, verifyProjectAgentLimit, verifyProjectActivityWorkbench,
+  verifyProjectRunWorkbench, verifyProjectCompletion, verifyProjectAgentLimit, verifyProjectActivityWorkbench,
   verifyPlanReviewWorkbench, verifyWorkbench, verifyPlanningReopen,
   verifyPlanningChatFailure, verifyReviewPolicy, verifyReviewWorktree, until, importedFixtureId
 };

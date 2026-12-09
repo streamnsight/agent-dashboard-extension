@@ -14,13 +14,19 @@ import (
 
 const projectPausedReason = "Project paused"
 
-var errProjectPaused = errors.New(projectPausedReason)
+var (
+	errProjectPaused    = errors.New(projectPausedReason)
+	errProjectCompleted = errors.New("use Adopt Existing Project to restore this completed project")
+)
 
 func (e *Engine) SetProjectPaused(ctx context.Context, id string, paused bool) error {
 	err := e.store.Change(ctx, func(state *State) error {
 		project := state.Projects[id]
 		if project == nil {
 			return errors.New("project is unavailable")
+		}
+		if !paused && project.Completed {
+			return errProjectCompleted
 		}
 		project.setPaused(paused)
 		return nil
@@ -29,6 +35,26 @@ func (e *Engine) SetProjectPaused(ctx context.Context, id string, paused bool) e
 		e.Signal()
 	}
 	return err
+}
+
+func (e *Engine) SetProjectCompleted(ctx context.Context, id string, completed bool) (Project, error) {
+	var updated Project
+	err := e.store.Change(ctx, func(state *State) error {
+		project := state.Projects[id]
+		if project == nil {
+			return errors.New("project is unavailable")
+		}
+		if project.Completed != completed {
+			project.setPaused(true)
+			project.Completed = completed
+		}
+		updated = *project
+		return nil
+	})
+	if err == nil {
+		e.Signal()
+	}
+	return updated, err
 }
 
 func (p *Project) setPaused(paused bool) {
