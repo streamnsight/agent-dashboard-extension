@@ -646,40 +646,81 @@ async function verifyProjectRunWorkbench(runner, first, second, reopened) {
       }, 'the expected board did not open');
       return view;
     }
-    const action = (view, project, name) => lane(view.frame, project.name).getByRole('button', { name, exact: true });
+    async function checkAction(view, project, paused) {
+      const projectLane = lane(view.frame, project.name);
+      const control = projectLane.getByRole('button', { name: paused ? 'Run' : 'Pause', exact: true });
+      await control.waitFor();
+      assert.equal(await projectLane.getByRole('button', { name: /^(Run|Pause)$/ }).count(), 1);
+      assert.equal(await control.textContent(), '', 'the run control is icon-only');
+      assert.equal(await control.getAttribute('title'), paused ? 'Start running the plan for this project' : 'Pause this project');
+      const icon = await control.evaluate(element => {
+        const style = getComputedStyle(element, '::before');
+        return {
+          color: style.color.match(/\d+/g).map(Number),
+          triangle: style.clipPath.startsWith('polygon('),
+          bars: style.borderLeftWidth === '3px' && style.borderRightWidth === '3px'
+        };
+      });
+      const [red, green, blue] = icon.color;
+      assert.ok(paused ? red > Math.max(green, blue) : green > Math.max(red, blue), 'the run icon has its state color');
+      assert.equal(icon.triangle, paused);
+      assert.equal(icon.bars, !paused);
+      return control;
+    }
+    async function activateWithKey(view, project, control, key) {
+      await lane(view.frame, project.name).getByRole('button', { name: 'Planning Chat', exact: true }).press('Shift+Tab');
+      assert.equal(await control.evaluate(element => element === document.activeElement), true, 'the icon is reachable by Tab');
+      await view.page.keyboard.press(key);
+    }
     const status = (view, project, name) => lane(view.frame, project.name).locator('.project-run-state').filter({ hasText: name });
     const board = () => runner.call('board');
     let projectView = await show(false);
     await status(projectView, site, 'Paused').waitFor();
-    await action(projectView, site, 'Run').waitFor();
+    const start = await checkAction(projectView, site, true);
     if (reopened) {
       const global = await show(true);
       await status(global, site, 'Paused').waitFor();
       await status(global, tool, 'Running').waitFor();
+      await checkAction(global, site, true);
+      await checkAction(global, tool, false);
       assert.equal((await board()).tasks[siteKey].status, 'review');
       console.log('Project Run state persisted across VS Code restart in both boards');
       return;
     }
 
     await runner.call('settings', { settings: { maxConcurrent: 1, dispatchEnabled: true } });
-    await action(projectView, site, 'Run').click();
+    await activateWithKey(projectView, site, start, 'Enter');
     await status(projectView, site, 'Running').waitFor();
+    const projectPause = await checkAction(projectView, site, false);
+    assert.equal(await projectPause.evaluate(element => element === document.activeElement), true, 'focus stays on the project control');
     await until(async () => (await board()).tasks[siteKey].status === 'in_progress');
-    const original = (await board()).tasks[siteKey].runId;
+    const running = await board();
+    assert.equal(running.projects[site.id].paused, false);
+    const original = running.tasks[siteKey].runId;
+    await capture(projectView.page, 'project-running.png');
 
     let global = await show(true);
-    await action(global, tool, 'Run').click();
+    await (await checkAction(global, tool, true)).click();
     await lane(global.frame, tool.name).getByText('Ready · waiting for a slot', { exact: true }).waitFor();
-    await action(global, site, 'Pause').click();
+    const globalPause = await checkAction(global, site, false);
+    await activateWithKey(global, site, globalPause, 'Space');
     await status(global, site, /Pausing.*finishing its current turn/).waitFor();
-    assert.equal((await board()).available, 0);
+    const globalStart = await checkAction(global, site, true);
+    assert.equal(await globalStart.evaluate(element => element === document.activeElement), true, 'focus stays on the global control');
+    const pausing = await board();
+    assert.equal(pausing.projects[site.id].paused, true);
+    assert.equal(pausing.projects[tool.id].paused, false);
+    assert.equal(pausing.available, 0);
     await capture(global.page, 'project-pausing-global.png');
 
     projectView = await show(false);
-    await action(projectView, site, 'Run').click();
-    await status(projectView, site, 'Running').waitFor();
-    await action(projectView, site, 'Pause').click();
     await status(projectView, site, /Pausing.*finishing its current turn/).waitFor();
+    await (await checkAction(projectView, site, true)).click();
+    await status(projectView, site, 'Running').waitFor();
+    await (await checkAction(projectView, site, false)).click();
+    await status(projectView, site, /Pausing.*finishing its current turn/).waitFor();
+    await checkAction(projectView, site, true);
+    assert.equal((await board()).projects[site.id].paused, true);
     const inventory = process.env.AGENT_DASHBOARD_TEST_CLAUDE_STATE;
     const workers = JSON.parse(await fs.readFile(inventory, 'utf8'));
     assert.equal(workers.length, 1);
@@ -702,7 +743,7 @@ async function verifyProjectRunWorkbench(runner, first, second, reopened) {
     assert.equal(restored.tasks[toolKey].status, 'in_progress');
     assert.equal(restored.settings.maxConcurrent, 1);
     await capture(global.page, 'project-paused-global.png');
-    console.log('Run and Pause passed in both VS Code boards with a shared slot and runner restart');
+    console.log('Run and Pause icons, tooltips, click and keyboard activation passed on both boards with a shared slot and runner restart');
   } finally {
     await browser.close();
   }

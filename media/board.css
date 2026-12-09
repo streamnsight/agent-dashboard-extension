@@ -1,3 +1,8 @@
+/*
+ * Copyright (c) 2020-2022 Oracle and/or its affiliates. All rights reserved.
+ * Licensed under the Universal Permissive License v 1.0 as shown at http://oss.oracle.com/licenses/upl.
+ */
+
 :root {
   color-scheme: light dark;
   --surface: var(--vscode-sideBar-background, #20232b);
@@ -63,6 +68,10 @@ textarea { min-height: 78px; resize: vertical; }
 .planning-activity { font-size: 11px; color: var(--accent); padding-left: 3px; }
 .project-run-state { font-size: 11px; color: var(--green); }
 .project-run-state.held { color: var(--amber); }
+.project-run-control { display: grid; place-items: center; width: 28px; height: 28px; padding: 0; color: var(--green); }
+.project-run-control::before { content: ''; width: 11px; height: 12px; border-inline: 3px solid currentColor; }
+.project-run-control.held { color: var(--error); }
+.project-run-control.held::before { border: 0; background: currentColor; clip-path: polygon(0 0, 100% 50%, 0 100%); }
 .collapsed-counts { display: flex; flex-wrap: wrap; gap: 4px; margin-left: 3px; }
 .count { font-size: 11px; color: var(--muted); padding: 2px 5px; background: var(--inset); border-radius: 3px; }
 .count.in_progress { color: var(--accent); }
