@@ -4,6 +4,7 @@
 'use strict';
 
 const assert = require('node:assert/strict');
+const { existsSync, readFileSync } = require('node:fs');
 const fs = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
@@ -263,8 +264,17 @@ async function main() {
         execFileSync(resolveCliPathFromVSCodeExecutablePath(vscodeExecutablePath), args, { stdio: 'inherit' });
         return;
       }
+      const executableDir = path.dirname(vscodeExecutablePath);
       const resources = process.platform === 'darwin' ? '../Resources' : 'resources';
-      const cli = path.join(path.dirname(vscodeExecutablePath), resources, 'app', 'out', 'cli.js');
+      let cli = path.join(executableDir, resources, 'app', 'out', 'cli.js');
+      if (windows) {
+        const launcher = resolveCliPathFromVSCodeExecutablePath(vscodeExecutablePath);
+        if (existsSync(launcher)) {
+          // The Windows launcher identifies the active CLI in a versioned installation.
+          const entry = /"%~dp0\.\.\\([^"\r\n]*resources\\app\\out\\cli\.js)"/i.exec(readFileSync(launcher, 'utf8'));
+          if (entry) cli = path.join(executableDir, entry[1]);
+        }
+      }
       const env = { ...process.env, ELECTRON_RUN_AS_NODE: '1' };
       if (smoke) env.PATH = runtimePath;
       execFileSync(vscodeExecutablePath, [cli, ...args], { stdio: 'inherit', env });
