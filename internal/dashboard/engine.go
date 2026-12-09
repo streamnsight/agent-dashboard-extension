@@ -574,9 +574,18 @@ func (e *Engine) Board(ctx context.Context, projectID string) (Board, error) {
 	var occupied int
 	board.Running, board.Waiting, occupied = countActivity(state, includes)
 	board.Available = max(0, state.Settings.MaxConcurrent-occupied)
+	if projectID == "" {
+		board.Projects = make(map[string]*Project, len(state.Projects))
+	}
 	board.Tasks = make(map[string]*Task)
 	workers := countProjectWorkers(state)
 	for id, project := range state.Projects {
+		if projectID == "" {
+			if project.Completed {
+				continue
+			}
+			board.Projects[id] = project
+		}
 		if projectID == "" || projectID == id {
 			if draft, err := readDraft(project); err == nil {
 				preview := previewPlan(state, project, draft)
@@ -592,9 +601,12 @@ func (e *Engine) Board(ctx context.Context, projectID string) (Board, error) {
 		if (projectID != "" && task.ProjectID != projectID) || (!task.Published && task.Source != "imported" && task.Status != InProgress && task.Status != Review) {
 			continue
 		}
+		project := state.Projects[task.ProjectID]
+		if projectID == "" && project != nil && project.Completed {
+			continue
+		}
 		board.Tasks[key] = task
 		run := state.Runs[task.RunID]
-		project := state.Projects[task.ProjectID]
 		slots := workers[task.ProjectID]
 		if managedFinishedReview(task, run) && project != nil && !requiresFinishedWorkReview(state, project) &&
 			!strings.HasPrefix(run.CompletionIssue, humanSignOffPrefix) {
