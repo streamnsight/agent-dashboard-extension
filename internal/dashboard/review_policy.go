@@ -1,3 +1,6 @@
+// Copyright (c) 2020-2022 Oracle and/or its affiliates. All rights reserved.
+// Licensed under the Universal Permissive License v 1.0 as shown at http://oss.oracle.com/licenses/upl.
+
 package dashboard
 
 import (
@@ -70,7 +73,9 @@ func (e *Engine) syncReviewPolicy(ctx context.Context, update reviewPolicyUpdate
 			}
 		}
 	}
+	reviewChanged := false
 	err := e.store.Change(ctx, func(state *State) error {
+		reviewChanged = requiresFinishedWorkReview(*state, nil) != *update.ReviewDefault
 		state.ReviewDefault = update.ReviewDefault
 		if update.ProjectAgentLimitDefault != nil {
 			state.ProjectAgentLimitDefault = *update.ProjectAgentLimitDefault
@@ -82,7 +87,9 @@ func (e *Engine) syncReviewPolicy(ctx context.Context, update reviewPolicyUpdate
 				if project.Path != folder.Path {
 					continue
 				}
+				wasRequired := requiresFinishedWorkReview(*state, project)
 				project.ReviewPolicy.sync(update.ReviewWorkspace, folder.Folder, folder.Workspace)
+				reviewChanged = reviewChanged || wasRequired != requiresFinishedWorkReview(*state, project)
 				if update.ProjectAgentLimitDefault != nil {
 					project.AgentLimit.sync(update.ReviewWorkspace, folder.AgentLimitFolder, folder.AgentLimitWorkspace)
 				}
@@ -91,7 +98,10 @@ func (e *Engine) syncReviewPolicy(ctx context.Context, update reviewPolicyUpdate
 		}
 		return nil
 	})
-	if err == nil && update.ProjectAgentLimitDefault != nil {
+	if err == nil && (reviewChanged || update.ProjectAgentLimitDefault != nil) {
+		if reviewChanged {
+			e.reviewPolicyChanged.Store(true)
+		}
 		e.Signal()
 	}
 	return err

@@ -1,3 +1,6 @@
+// Copyright (c) 2020-2022 Oracle and/or its affiliates. All rights reserved.
+// Licensed under the Universal Permissive License v 1.0 as shown at http://oss.oracle.com/licenses/upl.
+
 'use strict';
 
 const vscode = require('vscode');
@@ -13,6 +16,7 @@ const panelType = 'agentDashboard.board';
 const planningGuideScheme = 'agent-dashboard-planning';
 const reviewedPatchScheme = 'agent-dashboard-review';
 const reviewSetting = 'agentDashboard.requireReviewOfFinishedWork';
+const reviewSettingsSearch = { query: '@ext:local-agent-tools.agent-dashboard' };
 const agentLimitSetting = 'agentDashboard.maximumConcurrentProjectAgents';
 const windowOpenKinds = ['review-settings', 'planning', 'board'];
 const agents = [{ label: 'Codex', id: 'codex' }, { label: 'Claude Code', id: 'claude' }];
@@ -470,7 +474,7 @@ class Dashboard {
     const request = await this.runner.takeWindowOpen(kind, root);
     if (!request) return;
     if (kind === 'review-settings') {
-      return vscode.commands.executeCommand('workbench.action.openWorkspaceSettings', { query: `@id:${reviewSetting}` });
+      return vscode.commands.executeCommand('workbench.action.openWorkspaceSettings', reviewSettingsSearch);
     }
     if (kind === 'board') {
       const project = await this.resolveRegisteredProject(root, request.projectId);
@@ -493,49 +497,67 @@ class Dashboard {
     sync();
   }
 
-  async syncProjectPreferences() {
-    if (this.projectPreferencesSync) return this.projectPreferencesSync;
-    this.projectPreferencesSync = (async () => {
-      const runtime = await this.runner.health();
-      if (!runtime) {
-        this.syncedProjectPreferences = undefined;
-        return;
+  syncProjectPreferences() {
+    this.projectPreferencesPending = true;
+    return this.projectPreferencesSync ??= this.flushProjectPreferences();
+  }
+
+  async flushProjectPreferences() {
+    try {
+      // Configuration can change while health checks and previous writes are in flight.
+      while (this.projectPreferencesPending) {
+        this.projectPreferencesPending = false;
+        try {
+          await this.syncCurrentProjectPreferences();
+        } catch {
+          this.syncedProjectPreferences = undefined;
+        }
       }
-      const config = vscode.workspace.getConfiguration();
-      const review = config.inspect(reviewSetting);
-      const agentLimit = config.inspect(agentLimitSetting);
-      // VS Code exposes invalid JSON setting values to extensions as well as flagging them in the editor.
-      const validLimit = value => Number.isSafeInteger(value) && value >= 0 ? value : null;
-      const reviewWorkspace = vscode.workspace.workspaceFile?.toString() || '';
-      const reviewFolders = await Promise.all((vscode.workspace.workspaceFolders || []).filter(folder => folder.uri.scheme === 'file').map(async folder => {
-        const directory = await fs.realpath(folder.uri.fsPath).catch(() => folder.uri.fsPath);
-        const scoped = vscode.workspace.getConfiguration(undefined, folder.uri);
-        const review = scoped.inspect(reviewSetting);
-        const limit = scoped.inspect(agentLimitSetting);
-        return { path: directory, folder: (reviewWorkspace ? review.workspaceFolderValue : review.workspaceValue) ?? null,
-          workspace: reviewWorkspace ? review.workspaceValue ?? null : null,
-          agentLimitFolder: validLimit(reviewWorkspace ? limit.workspaceFolderValue : limit.workspaceValue),
-          agentLimitWorkspace: reviewWorkspace ? validLimit(limit.workspaceValue) : null };
-      }));
-      const preferences = { reviewDefault: review.globalValue ?? review.defaultValue, reviewWorkspace, reviewFolders,
-        projectAgentLimitDefault: validLimit(agentLimit.globalValue) ?? agentLimit.defaultValue };
-      const signature = JSON.stringify([runtime.pid, runtime.version, preferences]);
-      if (signature !== this.syncedProjectPreferences) {
-        await this.runner.call('reviewPolicy', preferences, 4000);
-        this.syncedProjectPreferences = signature;
-      }
-    })().catch(() => { this.syncedProjectPreferences = undefined; });
-    try { await this.projectPreferencesSync; } finally { this.projectPreferencesSync = undefined; }
+    } finally {
+      this.projectPreferencesSync = undefined;
+    }
+  }
+
+  async syncCurrentProjectPreferences() {
+    const runtime = await this.runner.health();
+    if (!runtime) {
+      this.syncedProjectPreferences = undefined;
+      return;
+    }
+    const config = vscode.workspace.getConfiguration();
+    const review = config.inspect(reviewSetting);
+    const agentLimit = config.inspect(agentLimitSetting);
+    // VS Code exposes invalid JSON setting values to extensions as well as flagging them in the editor.
+    const validReview = value => typeof value === 'boolean' ? value : null;
+    const validLimit = value => Number.isSafeInteger(value) && value >= 0 ? value : null;
+    const reviewWorkspace = vscode.workspace.workspaceFile?.toString() || '';
+    const reviewFolders = await Promise.all((vscode.workspace.workspaceFolders || []).filter(folder => folder.uri.scheme === 'file').map(async folder => {
+      const scoped = vscode.workspace.getConfiguration(undefined, folder.uri);
+      const review = scoped.inspect(reviewSetting);
+      const limit = scoped.inspect(agentLimitSetting);
+      const directory = await fs.realpath(folder.uri.fsPath).catch(() => folder.uri.fsPath);
+      return { path: directory, folder: validReview(reviewWorkspace ? review.workspaceFolderValue : review.workspaceValue),
+        workspace: reviewWorkspace ? validReview(review.workspaceValue) : null,
+        agentLimitFolder: validLimit(reviewWorkspace ? limit.workspaceFolderValue : limit.workspaceValue),
+        agentLimitWorkspace: reviewWorkspace ? validLimit(limit.workspaceValue) : null };
+    }));
+    const preferences = { reviewDefault: validReview(review.globalValue) ?? review.defaultValue, reviewWorkspace, reviewFolders,
+      projectAgentLimitDefault: validLimit(agentLimit.globalValue) ?? agentLimit.defaultValue };
+    if (this.projectPreferencesPending) return;
+    const signature = JSON.stringify([runtime.pid, runtime.version, preferences]);
+    if (signature !== this.syncedProjectPreferences) {
+      await this.runner.call('reviewPolicy', preferences, 4000);
+      this.syncedProjectPreferences = signature;
+    }
   }
 
   async openReviewSettings(project) {
-    const options = { query: `@id:${reviewSetting}` };
-    if (!project) return vscode.commands.executeCommand('workbench.action.openSettings2', options);
+    if (!project) return vscode.commands.executeCommand('workbench.action.openSettings2', reviewSettingsSearch);
     for (const folder of vscode.workspace.workspaceFolders || []) {
       if (folder.uri.scheme !== 'file' || await fs.realpath(folder.uri.fsPath).catch(() => folder.uri.fsPath) !== project.path) continue;
-      if (!vscode.workspace.workspaceFile) return vscode.commands.executeCommand('workbench.action.openWorkspaceSettings', options);
+      if (!vscode.workspace.workspaceFile) return vscode.commands.executeCommand('workbench.action.openWorkspaceSettings', reviewSettingsSearch);
       // The native folder command selects a resource and keeps the Settings search in the same editor.
-      await vscode.commands.executeCommand('workbench.action.openSettings2', options);
+      await vscode.commands.executeCommand('workbench.action.openSettings2', reviewSettingsSearch);
       return vscode.commands.executeCommand('_workbench.action.openFolderSettings', folder.uri);
     }
     return this.openProjectFolder(project, 'review-settings');

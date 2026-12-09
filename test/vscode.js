@@ -1,3 +1,6 @@
+// Copyright (c) 2020-2022 Oracle and/or its affiliates. All rights reserved.
+// Licensed under the Universal Permissive License v 1.0 as shown at http://oss.oracle.com/licenses/upl.
+
 'use strict';
 
 const assert = require('node:assert/strict');
@@ -25,7 +28,10 @@ async function run() {
   const scope = process.env.AGENT_DASHBOARD_TEST_SCOPE;
   const first = process.env.AGENT_DASHBOARD_TEST_FIRST;
   const second = process.env.AGENT_DASHBOARD_TEST_SECOND;
-  const runner = dashboard?.runner || new Runner(extension.extensionPath, () => ({}));
+  const runner = dashboard?.runner || new Runner(extension.extensionPath, () => {
+    const config = vscode.workspace.getConfiguration('agentDashboard');
+    return { codex: config.get('codexExecutable'), claude: config.get('claudeExecutable') };
+  });
   if (scope === 'launcher') {
     await verifyBoardRouting(runner, first, second, process.env.AGENT_DASHBOARD_TEST_WORKTREE);
     console.log('Agent Dashboard board routing passed');

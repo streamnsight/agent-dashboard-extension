@@ -1,3 +1,6 @@
+// Copyright (c) 2020-2022 Oracle and/or its affiliates. All rights reserved.
+// Licensed under the Universal Permissive License v 1.0 as shown at http://oss.oracle.com/licenses/upl.
+
 'use strict';
 
 const assert = require('node:assert/strict');
@@ -17,6 +20,14 @@ const reviewShortcut = 'Require Review of Finished Work';
 
 function reviewSettingControl(page) {
   return page.locator(`.settings-editor [data-key="${reviewSetting}"]`).getByRole('checkbox');
+}
+
+async function openBoardReviewSetting(page, frame) {
+  await frame.getByRole('button', { name: 'Settings', exact: true }).click();
+  await frame.getByRole('button', { name: reviewShortcut, exact: true }).click();
+  const checkbox = reviewSettingControl(page);
+  await checkbox.waitFor();
+  return checkbox;
 }
 
 async function verifyProjectAgentLimit(runner, first, second) {
@@ -88,13 +99,13 @@ async function verifyReviewPolicy(runner, first, second) {
     assert.equal(config().inspect(reviewSetting).defaultValue, true);
     await vscode.commands.executeCommand('agentDashboard.openGlobalBoard');
     const { page, frame } = await findBoard(browser);
-    await frame.getByRole('button', { name: 'Settings', exact: true }).click();
-    await frame.getByRole('button', { name: reviewShortcut }).click();
-    const toggle = reviewSettingControl(page);
-    await toggle.waitFor();
+    const toggle = await openBoardReviewSetting(page, frame);
+    const settingsTabs = page.locator('.settings-tabs-widget');
+    await settingsTabs.getByRole('tab', { name: /^User\b/, selected: true }).waitFor();
     assert.equal(await toggle.getAttribute('aria-checked'), 'true');
     await toggle.click();
     await until(() => policy(false, undefined, undefined), 'the native User setting did not synchronize');
+    console.log('Global Board opened native User Settings and the runner applied the checkbox change');
 
     await config().update(reviewSetting, false, vscode.ConfigurationTarget.WorkspaceFolder);
     await until(() => policy(false, false, undefined), 'the runner did not receive the folder setting');
@@ -108,6 +119,7 @@ async function verifyReviewPolicy(runner, first, second) {
     await toggle.click();
     await until(() => policy(false, true, undefined), 'the project override did not take precedence over User settings');
     assert.equal(config().inspect(reviewSetting).workspaceFolderValue, true);
+    console.log('Global Board opened native Folder Settings and the runner applied the project override');
 
     await config().update(reviewSetting, false, vscode.ConfigurationTarget.Workspace);
     await until(() => policy(false, true, false), 'the Workspace setting did not apply to both folders');
@@ -116,20 +128,49 @@ async function verifyReviewPolicy(runner, first, second) {
     await config().update(reviewSetting, undefined, vscode.ConfigurationTarget.Workspace);
     await until(() => policy(false, undefined, undefined), 'clearing project overrides did not restore the User default');
 
+    await vscode.commands.executeCommand('agentDashboard.openGlobalBoard');
+    const global = (await findBoard(browser, page, '')).frame;
+    await lane(global, site.name).getByRole('button', { name: site.name, exact: true }).click();
+    const projectPage = await projectWindow(browser, site.path, page);
+    const projectBoard = async () => {
+      await projectPage.getByRole('tab', { name: new RegExp(`^${site.name} Board`) }).click();
+      return (await findBoard(browser, projectPage, site.id)).frame;
+    };
+    await findBoard(browser, projectPage, site.id);
+    const setProjectReview = async (required, user) => {
+      const checkbox = await openBoardReviewSetting(projectPage, await projectBoard());
+      await projectPage.locator('.settings-tabs-widget').getByRole('tab', { name: /^(Workspace|site)\b/, selected: true }).waitFor();
+      assert.equal(await checkbox.getAttribute('aria-checked'), String(!required));
+      await checkbox.click();
+      await until(() => policy(user, required, undefined), 'the native single-folder Workspace setting did not synchronize');
+    };
+    await setProjectReview(false, false);
+    await setProjectReview(true, false);
+    await until(() => config().inspect(reviewSetting).workspaceFolderValue === true, 'the multi-root window did not see the project setting');
+    console.log('Project Board opened native Workspace Settings and both windows observed the project override');
+
+    // A second open window sees the User change and the same file-backed folder override.
     await runner.stop();
     await config().update(reviewSetting, true, vscode.ConfigurationTarget.Global);
-    await config().update(reviewSetting, false, vscode.ConfigurationTarget.WorkspaceFolder);
     const restarted = await runner.start();
     assert.notEqual(restarted.pid, runtime.pid);
-    await until(() => policy(true, false, undefined), 'the extension did not synchronize changes on runner reconnect');
+    await until(() => policy(true, true, undefined), 'the connected windows did not synchronize changes on runner reconnect');
     await vscode.commands.executeCommand('agentDashboard.openGlobalBoard');
-    await verifyReviewCompletion((await findBoard(browser, page)).frame, runner, site, tool);
+    const userCheckbox = await openBoardReviewSetting(page, (await findBoard(browser, page, '')).frame);
+    await settingsTabs.getByRole('tab', { name: /^User\b/, selected: true }).waitFor();
+    await userCheckbox.click();
+    await until(() => policy(false, true, undefined), 'the User change did not preserve the connected project override');
+    await userCheckbox.click();
+    await until(() => policy(true, true, undefined), 'the User default did not return to required review');
+    await setProjectReview(false, true);
+    await vscode.commands.executeCommand('agentDashboard.openGlobalBoard');
+    await verifyReviewCompletion((await findBoard(browser, page, '')).frame, runner, site, tool, setProjectReview);
   } finally {
     await browser.close();
   }
 }
 
-async function verifyReviewCompletion(frame, runner, site, tool) {
+async function verifyReviewCompletion(frame, runner, site, tool, setProjectReview) {
   const gitHead = repo => execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repo, encoding: 'utf8' }).trim();
   const autoBase = gitHead(site.path);
   const manualBase = gitHead(tool.path);
@@ -138,7 +179,8 @@ async function verifyReviewCompletion(frame, runner, site, tool) {
   const manual = `${tool.id}:MAN-01`;
   const task = (id, title, depends = 'none') => `\n### ${id} ${title}\n\n- Depends on: ${depends}\n\nVerify the fixture.\n\n#### Acceptance criteria\n- The expected contents of verified.txt were checked.\n`;
   const runControl = (project, name) => lane(frame, project.name).getByRole('button', { name, exact: true });
-  await fs.writeFile(path.join(site.path, 'PLAN.md'), '## Tasks\n' + task('AUTO-01', 'Automatic fixture') + task('AUTO-02', 'Verify the prerequisite', 'AUTO-01'));
+  await fs.writeFile(path.join(site.path, 'PLAN.md'), '## Tasks\n' + task('AUTO-01', 'Automatic fixture') +
+    task('AUTO-02', 'Verify the prerequisite', 'AUTO-01') + task('HUM-01', 'Needs a decision'));
   await publishPlan(frame, site.name);
   await runControl(site, 'Run').click();
   // The workflow fixture keeps one outside session active.
@@ -155,6 +197,8 @@ async function verifyReviewCompletion(frame, runner, site, tool) {
   assert.equal(board.tasks[successor].runId, undefined);
   assert.equal(gitHead(site.path), autoBase);
   const run = board.runs[board.tasks[key].runId];
+  const humanCard = card(site, 'review', 'Needs a decision');
+  await humanCard.waitFor();
 
   await fs.writeFile(path.join(tool.path, 'PLAN.md'), '## Tasks\n' + task('MAN-01', 'Manual fixture'));
   await review.getByRole('button', { name: 'Close details' }).click();
@@ -164,6 +208,7 @@ async function verifyReviewCompletion(frame, runner, site, tool) {
   const manualReview = frame.getByRole('dialog', { name: 'Manual fixture' });
   const approve = manualReview.getByRole('button', { name: 'Approve', exact: true });
   await approve.waitFor();
+  await manualReview.getByText('Final review is required by the VS Code setting', { exact: true }).waitFor();
   assert.equal(gitHead(tool.path), manualBase);
   await approve.click();
   await card(tool, 'done', 'Manual fixture').waitFor();
@@ -211,7 +256,14 @@ async function verifyReviewCompletion(frame, runner, site, tool) {
   await autoCard.waitFor();
   assert.equal(gitHead(site.path), autoBase);
   assert.equal((await runner.call('board')).tasks[successor].runId, undefined);
+  await autoCard.getByRole('button', { name: 'Review', exact: true }).click();
+  await review.getByText('Project paused', { exact: true }).waitFor();
+  await review.getByRole('button', { name: 'Close details' }).click();
+  await setProjectReview(true, true);
   await runControl(site, 'Run').click();
+  await autoCard.getByText('Final review is required by the VS Code setting', { exact: true }).waitFor();
+  assert.equal(gitHead(site.path), autoBase);
+  await setProjectReview(false, true);
   const autoDone = card(site, 'done', 'Automatic fixture');
   await autoDone.waitFor();
   await card(site, 'done', 'Verify the prerequisite').waitFor();
@@ -228,6 +280,12 @@ async function verifyReviewCompletion(frame, runner, site, tool) {
   await autoDone.getByRole('button', { name: 'Details', exact: true }).click();
   await review.getByText('Accepted verification', { exact: true }).click();
   await review.getByText(`Verified commit ${accepted.integration}`, { exact: true }).waitFor();
+  await review.getByRole('button', { name: 'Close details' }).click();
+  await humanCard.getByRole('button', { name: 'Review', exact: true }).click();
+  const humanReview = frame.getByRole('dialog', { name: 'Needs a decision' });
+  await humanReview.getByText('Which fixture result should be integrated?', { exact: true }).waitFor();
+  assert.equal(await humanReview.getByRole('button', { name: 'Approve', exact: true }).count(), 0);
+  assert.equal(board.tasks[`${site.id}:HUM-01`].reviewKind, 'input');
 }
 
 async function verifyReviewWorktree(runner, projectPath) {
@@ -251,6 +309,7 @@ async function verifyReviewWorktree(runner, projectPath) {
       return false;
     }, 'the Project Board did not open the registered project’s native settings');
     assert.match(await projectPage.title(), /\/site$/);
+    await projectPage.locator('.settings-tabs-widget').getByRole('tab', { name: /^(Workspace|site)\b/, selected: true }).waitFor();
     assert.equal(await reviewSettingControl(projectPage).getAttribute('aria-checked'), 'false');
     const state = await runner.call('board');
     assert.equal(state.projects[project.id].reviewPolicy.folder, false);

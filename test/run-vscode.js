@@ -1,3 +1,6 @@
+// Copyright (c) 2020-2022 Oracle and/or its affiliates. All rights reserved.
+// Licensed under the Universal Permissive License v 1.0 as shown at http://oss.oracle.com/licenses/upl.
+
 'use strict';
 
 const assert = require('node:assert/strict');
@@ -20,8 +23,8 @@ async function main() {
     allowPositionals: true
   });
   if ([launcher, chatIntake, smoke, reviewPolicy, workerInput, projectRun, projectAgentLimit].filter(Boolean).length > 1 ||
-      positionals.length > (launcher || chatIntake ? 1 : 2) ||
-      (smoke && !positionals.length) || ((reviewPolicy || workerInput || projectRun || projectAgentLimit) && positionals.length)) {
+      positionals.length > (launcher || chatIntake || reviewPolicy ? 1 : 2) ||
+      (smoke && !positionals.length) || ((workerInput || projectRun || projectAgentLimit) && positionals.length)) {
     throw new Error(`Usage: test/run-vscode.js [--${flags.join(' | --')}] [initial.vsix] [update.vsix]`);
   }
   const useCodexFixture = launcher || workerInput;
@@ -48,7 +51,7 @@ async function main() {
   delete process.env.ELECTRON_RUN_AS_NODE;
   process.env.AGENT_DASHBOARD_DATA_DIR = dataDir;
   const codexExecutable = useCodexFixture ? codex : path.join(root, 'no-codex');
-  const runner = new Runner(sourcePath, () => ({ codex: codexExecutable, claude }));
+  let runner = new Runner(sourcePath, () => ({ codex: codexExecutable, claude }));
   let fixture, fixtureExited;
   try {
     const vscodeExecutablePath = process.env.VSCODE_EXECUTABLE_PATH || (smoke
@@ -65,6 +68,11 @@ async function main() {
       }));
       await fs.writeFile(path.join(extensionDevelopmentPath, 'index.js'), 'exports.activate = () => {};\n');
       install(initialPackage, smoke ? smokeProfile : undefined);
+      if (reviewPolicy) {
+        const installed = (await fs.readdir(extensions)).find(entry => entry.startsWith('local-agent-tools.agent-dashboard-'));
+        assert.ok(installed, 'the review policy test must use the installed Dashboard extension');
+        runner = new Runner(path.join(extensions, installed), () => ({ codex: codexExecutable, claude }));
+      }
     }
     if (launcher) {
       await fs.mkdir(first);
@@ -168,8 +176,8 @@ async function main() {
           'workbench.startupEditor': 'none', 'telemetry.telemetryLevel': 'off', 'window.restoreWindows': 'none', 'window.title': '${rootPath}',
           'files.simpleDialog.enable': true,
           'git.openRepositoryInParentFolders': 'never',
-          ...(launcher && { 'chat.disableAIFeatures': true, 'extensions.autoUpdate': false, 'extensions.autoCheckUpdates': false,
-            'extensions.confirmedUriHandlerExtensionIds': ['openai.chatgpt'] }),
+          ...((launcher || reviewPolicy) && { 'chat.disableAIFeatures': true, 'extensions.autoUpdate': false, 'extensions.autoCheckUpdates': false }),
+          ...(launcher && { 'extensions.confirmedUriHandlerExtensionIds': ['openai.chatgpt'] }),
           ...(chatIntake && { 'extensions.confirmedUriHandlerExtensionIds': ['local-agent-tools.agent-dashboard'] })
         }));
       }

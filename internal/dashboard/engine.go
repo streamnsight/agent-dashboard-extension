@@ -1,3 +1,6 @@
+// Copyright (c) 2020-2022 Oracle and/or its affiliates. All rights reserved.
+// Licensed under the Universal Permissive License v 1.0 as shown at http://oss.oracle.com/licenses/upl.
+
 package dashboard
 
 import (
@@ -10,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -29,13 +33,14 @@ const (
 )
 
 type Engine struct {
-	store      *Store
-	providers  map[string]Provider
-	notify     chan struct{}
-	running    sync.WaitGroup
-	planningMu sync.Mutex
-	approvalMu sync.Mutex
-	executable string
+	store               *Store
+	providers           map[string]Provider
+	notify              chan struct{}
+	running             sync.WaitGroup
+	planningMu          sync.Mutex
+	approvalMu          sync.Mutex
+	executable          string
+	reviewPolicyChanged atomic.Bool
 }
 
 func NewEngine(store *Store, paths ProviderConfig) *Engine {
@@ -68,6 +73,9 @@ func (e *Engine) Loop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-e.notify:
+			if e.reviewPolicyChanged.Swap(false) {
+				e.reviewFinishedWork(ctx)
+			}
 			e.dispatch(ctx)
 		case <-ticker.C:
 			e.reconcile(ctx)
@@ -117,6 +125,10 @@ func (e *Engine) reconcile(ctx context.Context) {
 	}
 	e.confirmApprovalRepairs(ctx)
 	e.confirmCoordination(ctx)
+	e.reviewFinishedWork(ctx)
+}
+
+func (e *Engine) reviewFinishedWork(ctx context.Context) {
 	e.resolveProjectReviews(ctx)
 	e.acceptFinishedWork(ctx)
 }
@@ -622,6 +634,14 @@ func (e *Engine) Board(ctx context.Context, projectID string) (Board, error) {
 				board.Ready++
 			}
 		}
+		if task.Status == Review && task.ReviewKind == "final" && run != nil && !run.Imported && board.Blocked[key] == "" {
+			switch {
+			case run.CompletionIssue != "":
+				board.Blocked[key] = run.CompletionIssue
+			case project != nil && !project.Paused && requiresFinishedWorkReview(state, project):
+				board.Blocked[key] = finishedWorkReviewHold
+			}
+		}
 		if project != nil && project.Paused && task.Status != Done && (run == nil || !run.Imported) {
 			if activity := projectPauseActivity(state, run); activity != "" {
 				// The lane carries the overall state. Keep the turn-specific reason on its own card.
@@ -631,9 +651,6 @@ func (e *Engine) Board(ctx context.Context, projectID string) (Board, error) {
 				board.Blocked[key] = projectPausedReason + " · " + activity
 			} else if task.ReviewKind != "input" && board.Blocked[key] == "" {
 				board.Blocked[key] = projectPausedReason
-				if task.ReviewKind == "final" && run != nil && run.CompletionIssue != "" {
-					board.Blocked[key] = run.CompletionIssue
-				}
 			}
 		} else if run != nil && run.Phase == phasePaused {
 			reason := pausedWorkerHold(state, task, run, slots)
@@ -748,8 +765,11 @@ func (e *Engine) accept(ctx context.Context, key string, review acceptance) erro
 		if !automaticReviewCandidate(state, task, run) {
 			return errCompletionChanged
 		}
+		if task.Spec.Hold != "" {
+			return errors.New(task.Spec.Hold)
+		}
 		if !currentPrerequisites(state, task, run) {
-			return errors.New("The task is held or its accepted prerequisites changed. Review this run against the current plan.")
+			return errors.New("The accepted prerequisites changed. Review this run against the current plan.")
 		}
 	}
 	proof, err := e.approvalProjectReview(ctx, state, task, run, project, review)
