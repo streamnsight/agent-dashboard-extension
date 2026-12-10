@@ -5,6 +5,10 @@
   "publisher": "local-agent-tools",
   "version": "0.1.28",
   "license": "UPL-1.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/streamnsight/agent-dashboard-extension.git"
+  },
   "private": true,
   "engines": { "vscode": "^1.96.0" },
   "categories": ["Other"],
