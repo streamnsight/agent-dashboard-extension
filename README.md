@@ -7,7 +7,7 @@ Agent Dashboard tracks local Codex and Claude Code work in VS Code. The Global B
 
 ## Install Agent Dashboard
 
-1. In VS Code, run **Extensions: Install from VSIX** and choose the package for your VS Code platform and architecture. The desktop targets are `darwin-arm64`, `darwin-x64`, `win32-x64`, and `linux-x64`. Each includes the runner and SQLite. Go and a C compiler are only needed to build the package.
+1. Download the VSIX for your VS Code platform and architecture from [GitHub Releases](https://github.com/streamnsight/agent-dashboard-extension/releases), then run **Extensions: Install from VSIX** in VS Code. The desktop targets are `darwin-arm64`, `darwin-x64`, `win32-x64`, and `linux-x64`. Each includes the runner and SQLite. Go and a C compiler are only needed to build the package.
 2. Install Git and sign in to Codex with ChatGPT or to Claude Code with your Claude subscription. Set the executable path in VS Code Settings if the runner can't find your agent. On Windows, select the native `.exe` and use a Codex CLI version that supports native Windows Unix sockets for the managed App Server. [Codex CLI](https://learn.chatgpt.com/docs/cli) · [Claude Code setup](https://code.claude.com/docs/en/setup)
 3. Click the **Agent Dashboard** icon in the left Activity Bar to open the board in the center editor. With the runner active, a single-folder window for a registered project or its worktree opens the Project Board. The master workspace and unregistered windows open the Global Board. Click **Start Runner** if prompted. Run **Agent Dashboard: Open Master Workspace** for a separate window with all projects.
 4. On the Global Board, click **New Project Plan**, select a folder or create one, and choose your agent. Pick an existing chat from the project or its Git worktrees if suggested, or start a new chat in the project folder. The project window opens with its `PLAN.md` and planning guide. New chats receive the registered plan path, the bundled guide, and instructions to ask for your project goals. The master workspace can display any folders you add to its Explorer.
@@ -128,6 +128,16 @@ Pass two VSIXs in release order to the installed desktop test. It installs the n
 The VS Code tests use isolated profiles, disposable repositories, and simulated agents. Set `VSCODE_EXECUTABLE_PATH` to the test installation. The installed desktop smoke test can download VS Code when that variable is unset. Linux CI can run workbench checks offscreen under `xvfb-run -a`. Use focused runner and headless board tests and record any remaining native-window checks separately. The development plan tracks signed-in agent validation.
 
 For headless board tests, set `CHROMIUM_EXECUTABLE_PATH` to an installed Chromium executable or run `npx playwright-core install chromium` to install the pinned test browser. The publication check uses disposable repositories and local agent fixtures.
+
+### Publish a desktop release
+
+Use `npm version <version> --no-git-tag-version` to update the extension version and lockfile, then land the version commit on `main`. A push to `main` publishes `v<version>` after all four Desktop VSIX jobs pass packaging, archive verification, and the installed smoke test. The publishing job downloads the four VSIXs from that run, checks their names and uploaded checksums, and tags the tested commit. The release includes GitHub-generated notes and a link to the source run. Pull requests, other branches, and manual runs still provide downloads in Actions.
+
+If the build or publication fails, open the original `main` push under **Actions → Desktop VSIX** and choose **Re-run all jobs** to rebuild the four artifacts for the same commit. An interrupted upload leaves a draft that the publishing job can finish. Published versions are skipped on later runs. If a tag already points to another commit, use a new extension version for the next commit.
+
+If GitHub denies draft or tag creation for an older commit after workflow files on `main` change, have a maintainer authorized to tag that commit create the missing `v<version>` tag at the full commit SHA shown on the original Actions run. Rerun that push. The publisher checks the tag against the tested commit before publishing. Reruns use the publisher from the original commit, so use a fresh version on `main` if the historical run still fails with a workflow permission error. [GitHub release permissions](https://docs.github.com/en/rest/releases/releases#create-a-release) · [Rerunning workflows](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/re-run-workflows-and-jobs)
+
+Run `node --test test/unit/desktop-release.test.js` to check the workflow gate and release recovery with fixtures.
 
 ## License
 
