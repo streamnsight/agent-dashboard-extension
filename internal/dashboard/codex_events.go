@@ -222,7 +222,8 @@ func (c *Codex) event(client *rpcSocket, message rpcMessage) {
 			clear(entry.items)
 			entry.order = nil
 		case "thread/status/changed":
-			if event.Status.Type == "active" {
+			switch event.Status.Type {
+			case "active":
 				entry.status, entry.reason = SessionActive, ""
 				updateStatus = true
 				for _, flag := range event.Status.Flags {
@@ -230,12 +231,15 @@ func (c *Codex) event(client *rpcSocket, message rpcMessage) {
 						entry.status, entry.reason = SessionWaiting, "Waiting for Codex input"
 					}
 				}
-			} else if event.Status.Type == "idle" {
+			case "idle":
 				// Another client can own the turn and receive its completion.
 				if entry.status == SessionActive {
 					entry.status, entry.reason = "", ""
 				}
 				observed.status, updateStatus = SessionIdle, true
+			case "systemError":
+				entry.status, entry.reason = SessionFailed, codexSessionErrorReason
+				observed.status, updateStatus = SessionFailed, true
 			}
 		case "serverRequest/resolved":
 			id := string(event.Request)
@@ -280,7 +284,7 @@ func (c *Codex) event(client *rpcSocket, message rpcMessage) {
 		if observed.status == SessionIdle && status == "" {
 			status = SessionIdle
 		}
-		if requestStatus, requestReason, requestTurn := entry.requestStatus(true); requestStatus != "" {
+		if requestStatus, requestReason, requestTurn := entry.requestStatus(true); observed.status != SessionFailed && requestStatus != "" {
 			status, reason = requestStatus, requestReason
 			observed.waitTurn = requestTurn
 		}

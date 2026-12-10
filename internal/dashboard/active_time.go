@@ -228,15 +228,27 @@ func (run *Run) observeActiveTime(role string, session *Session, eligible bool) 
 		return
 	}
 	if log.Open == nil {
-		if obs.at == log.Observed {
+		sameSession := log.Session == key
+		sameTurn := sameSession && log.Turn == session.TurnID
+		newNativeTurn := native && sameSession && log.Turn != "" && !sameTurn
+		if obs.at == log.Observed && !newNativeTurn {
 			return
 		}
 		log.Open = &activeInterval{Start: obs.at}
-		// Waiting may be the first observation, before any role has an interval.
+		log.StartAfter = log.Observed
+		if newNativeTurn {
+			// A prior turn's receipt can come after this turn's saved start.
+			log.StartAfter = 0
+		}
 		events := session.activityEvents()
-		log.StartAfter = max(log.Observed, events.LastWaitAt)
-		if events.LastWaitTurn != "" && session.TurnID == events.LastWaitTurn {
-			log.StartAfter = max(log.StartAfter, obs.at)
+		if events.LastWaitAt > 0 && (events.LastWaitTurn == "" || session.TurnID == "" || events.LastWaitTurn == session.TurnID) {
+			// A wait can be the first observation of a turn. Its earlier work
+			// is unmeasured even when a saved start is available.
+			log.Incomplete = log.Incomplete || !sameTurn
+			log.StartAfter = max(log.StartAfter, events.LastWaitAt)
+			if events.LastWaitTurn != "" && session.TurnID == events.LastWaitTurn {
+				log.StartAfter = max(log.StartAfter, obs.at)
+			}
 		}
 	}
 	if obs.at > log.Observed {

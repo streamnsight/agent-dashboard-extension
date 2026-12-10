@@ -65,7 +65,10 @@ type Codex struct {
 	replyMu    sync.Mutex
 }
 
-const codexDaemonLauncher = "codex-daemon"
+const (
+	codexDaemonLauncher     = "codex-daemon"
+	codexSessionErrorReason = "Codex reported a session error"
+)
 
 func newCodex(config ProviderConfig) *Codex {
 	return &Codex{binary: runnerplatform.Executable(CodexAgent, config.Codex), socket: filepath.Join(config.SocketDir, "codex.sock"),
@@ -367,6 +370,7 @@ func (c *Codex) threadSession(thread codexThread, known Session) Session {
 		}
 	}
 	result.Status, result.Reason, result.FromHook = SessionUnknown, "", false
+	systemError := thread.Status.Type == "systemError"
 	switch thread.Status.Type {
 	case "active":
 		result.Status = SessionActive
@@ -379,8 +383,8 @@ func (c *Codex) threadSession(thread codexThread, known Session) Session {
 	case "idle":
 		result.Status = SessionIdle
 	case "systemError":
-		result.Status = SessionFailed
-		result.Reason = "Codex reported a session error"
+		result.Status, result.Reason = SessionFailed, codexSessionErrorReason
+		result.activeTime.status = SessionFailed
 	}
 	if result.Status == SessionUnknown && known.Input.pending() {
 		result.Status, result.Reason = known.Status, known.Reason
@@ -390,7 +394,7 @@ func (c *Codex) threadSession(thread codexThread, known Session) Session {
 		result.Reason = firstNonempty(known.Reason, result.Reason)
 	}
 	c.eventsMu.Lock()
-	if event := c.events[result.ID]; event != nil {
+	if event := c.events[result.ID]; event != nil && !systemError {
 		if thread.Status.Type != "active" && event.status != "" && (event.client == nil || !event.client.closed()) &&
 			(result.Status != SessionActive || event.status == SessionWaiting) {
 			result.Status, result.Reason = event.status, event.reason
@@ -403,17 +407,18 @@ func (c *Codex) threadSession(thread codexThread, known Session) Session {
 	c.eventsMu.Unlock()
 	if len(thread.Turns) > 0 {
 		last := thread.Turns[len(thread.Turns)-1]
-		if last.Status == "completed" || last.Status == "failed" || last.Status == "interrupted" {
+		finished := last.Status == "completed" || last.Status == "failed" || last.Status == "interrupted"
+		if result.Managed && result.Owned && last.ID != "" && (finished || (thread.Status.Type == "active" && last.Status == "inProgress")) {
+			result.activeTime.nativeTurn = last.ID
+			result.activeTime.start = last.StartedAt * 1000
+			result.activeTime.end = last.CompletedAt * 1000
+		}
+		if finished {
 			if result.Managed && result.Owned && thread.Status.Type != "active" && result.taskStatus() != SessionWaiting &&
 				!known.turnFinished(last.ID) && last.ID != "" {
 				result.rememberActivityEvent(last.ID, "")
 			}
-			if result.Managed && result.Owned && last.ID != "" {
-				result.activeTime.nativeTurn = last.ID
-				result.activeTime.start = last.StartedAt * 1000
-				result.activeTime.end = last.CompletedAt * 1000
-			}
-			if thread.Status.Type != "active" && result.taskStatus() != SessionWaiting {
+			if result.activeTime.status == "" && thread.Status.Type != "active" && result.taskStatus() != SessionWaiting {
 				result.activeTime.status, result.activeTime.end = SessionDone, last.CompletedAt*1000
 			}
 		}
@@ -429,8 +434,12 @@ func (c *Codex) threadSession(thread codexThread, known Session) Session {
 			}
 		}
 		if result.Managed && result.Owned {
-			result.TurnID, result.TurnInterrupted = last.ID, last.Status == "interrupted"
-			result.Input = replayCodexInput(known.Input, last)
+			// A thread failure applies to the live turn even if its saved
+			// transcript still ends with an earlier turn.
+			if !systemError || known.TurnID == "" || last.ID == known.TurnID {
+				result.TurnID, result.TurnInterrupted = last.ID, last.Status == "interrupted"
+				result.Input = replayCodexInput(known.Input, last)
+			}
 		} else if known.Input.pending() && result.Owned {
 			result.Input = replayCodexInput(known.Input, last)
 		} else if result.Status == SessionDone {

@@ -375,8 +375,8 @@ func TestActiveTimeDoesNotBackfillFirstObservedWait(t *testing.T) {
 			observe("idle", nil, turn, start+12)
 			log := readState(t, store).Runs["attempt"].ActiveTime[workerTime]
 			want := []activeInterval{{(start + 7) * 1_000, (start + 10) * 1_000}}
-			if log == nil || log.Open != nil || !reflect.DeepEqual(log.Intervals, want) {
-				t.Fatalf("saved completion changed a wait-first interval: got %+v, want 3000 ms from %v", log, want)
+			if log == nil || log.Open != nil || !log.Incomplete || !reflect.DeepEqual(log.Intervals, want) {
+				t.Fatalf("wait-first timing = %+v, want 3000 ms from %v with earlier history unavailable", log, want)
 			}
 			if !scenario.legacy {
 				next := codexTurn{ID: "next", Status: "inProgress", StartedAt: start + 14}
@@ -385,9 +385,120 @@ func TestActiveTimeDoesNotBackfillFirstObservedWait(t *testing.T) {
 				observe("idle", nil, next, start+20)
 				log = readState(t, store).Runs["attempt"].ActiveTime[workerTime]
 				want = append(want, activeInterval{(start + 14) * 1_000, (start + 18) * 1_000})
-				if log == nil || log.Open != nil || !reflect.DeepEqual(log.Intervals, want) {
+				if log == nil || log.Open != nil || !log.Incomplete || !reflect.DeepEqual(log.Intervals, want) {
 					t.Fatalf("the next turn should still use its own saved start: got %+v, want %v", log, want)
 				}
+			}
+		})
+	}
+}
+
+func TestActiveTimeStopsOnSystemError(t *testing.T) {
+	for _, source := range []string{"notification", "inventory", "inventory with earlier turn"} {
+		t.Run(source, func(t *testing.T) {
+			store, createProvider, client := activeTimeCodexFixture(t)
+			codex := createProvider()
+			ctx := context.Background()
+			if source == "inventory with earlier turn" {
+				must(t, store.Change(ctx, func(state *State) error {
+					state.Sessions["codex:thread"].rememberActivityEvent("prior", "")
+					return nil
+				}))
+			}
+			codex.event(client, rpcMessage{Method: "turn/started", Params: json.RawMessage(`{"threadId":"thread","turn":{"id":"work","status":"inProgress"}}`)})
+			first := readState(t, store).Runs["attempt"].ActiveTime[workerTime]
+			if first == nil || first.Open == nil {
+				t.Fatal("the native start should open an interval")
+			}
+			engine := NewEngine(store, ProviderConfig{})
+			reportError := func(at int64) {
+				t.Helper()
+				if source == "notification" {
+					codex.event(client, rpcMessage{Method: "thread/status/changed", Params: json.RawMessage(`{"threadId":"thread","status":{"type":"systemError"}}`)})
+					return
+				}
+				known := *readState(t, store).Sessions["codex:thread"]
+				thread := codexThread{ID: known.ID}
+				thread.Status.Type = "systemError"
+				if source == "inventory with earlier turn" {
+					thread.Turns = []codexTurn{{ID: "prior", Status: "completed"}}
+				}
+				session := codex.threadSession(thread, known)
+				session.activeTime.at, session.Updated = at, at
+				must(t, engine.applySnapshot(ctx, providerSnapshot{agent: CodexAgent, sessions: []Session{session}}))
+			}
+			errorAt := first.Open.Start + 1_000
+			reportError(errorAt)
+			failed := readState(t, store)
+			session, log := failed.Sessions["codex:thread"], failed.Runs["attempt"].ActiveTime[workerTime]
+			if session.taskStatus() != SessionFailed || session.TurnID != "work" || log.Open != nil || len(log.Intervals) != 1 {
+				t.Fatalf("the error should stop the active turn: session=%+v timing=%+v", session, log)
+			}
+			if source != "notification" && log.Intervals[0].End != errorAt {
+				t.Fatalf("the interval ended at %d, want the first error receipt at %d", log.Intervals[0].End, errorAt)
+			}
+			reportError(errorAt + 10_000)
+			if after := readState(t, store).Runs["attempt"].ActiveTime[workerTime]; !reflect.DeepEqual(after, log) {
+				t.Fatalf("repeated failure changed the closed interval: before %+v, after %+v", log, after)
+			}
+		})
+	}
+}
+
+func TestActiveTimeDistinctTurnsUseIndependentSavedBoundaries(t *testing.T) {
+	for _, scenario := range []struct {
+		name           string
+		secondStart    int64
+		secondReceipt  int64
+		lateCompletion bool
+	}{
+		{name: "first completion receipt overlaps second turn", secondStart: 6_000, secondReceipt: 9_000},
+		{name: "first completion follows second start", secondStart: 5_000, secondReceipt: 9_000, lateCompletion: true},
+		{name: "both receipts in the same millisecond", secondStart: 6_000, secondReceipt: 8_000},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			store, createProvider, _ := activeTimeCodexFixture(t)
+			codex := createProvider()
+			ctx := context.Background()
+			base := (time.Now().Unix() - 60) * 1_000
+			observe := func(turn, status string, receipt, start, end int64) {
+				t.Helper()
+				must(t, codex.recordWorkerObservation(ctx, "thread", activeTimeObservation{
+					at: base + receipt, start: start, end: end, nativeTurn: turn,
+				}, func(session *Session) {
+					session.TurnID, session.Status = turn, status
+					if status == SessionDone {
+						session.rememberActivityEvent(turn, "")
+					}
+				}))
+			}
+			observe("first", SessionActive, 1_000, base, 0)
+			if scenario.lateCompletion {
+				observe("first", SessionIdle, 8_000, 0, 0)
+			} else {
+				observe("first", SessionDone, 8_000, base, base+5_000)
+			}
+			known := *readState(t, store).Sessions["codex:thread"]
+			thread := codexThread{ID: known.ID, Turns: []codexTurn{{
+				ID: "second", Status: "inProgress", StartedAt: (base + scenario.secondStart) / 1_000,
+			}}}
+			thread.Status.Type = "active"
+			second := codex.threadSession(thread, known)
+			second.Updated, second.activeTime.at = base+scenario.secondReceipt, base+scenario.secondReceipt
+			must(t, NewEngine(store, ProviderConfig{}).applySnapshot(ctx, providerSnapshot{agent: CodexAgent, sessions: []Session{second}}))
+			if open := readState(t, store).Runs["attempt"].ActiveTime[workerTime].Open; open == nil || open.Start != base+scenario.secondStart {
+				t.Fatalf("live timing should use the second turn's saved start: %+v", open)
+			}
+			if scenario.lateCompletion {
+				must(t, codex.recordWorkerObservation(ctx, "thread", activeTimeObservation{
+					at: base + 10_000, start: base, end: base + 5_000, nativeTurn: "first", timestampsOnly: true,
+				}, nil))
+			}
+			observe("second", SessionDone, 12_000, base+scenario.secondStart, base+scenario.secondStart+5_000)
+			log := readState(t, store).Runs["attempt"].ActiveTime[workerTime]
+			want := []activeInterval{{base, base + 5_000}, {base + scenario.secondStart, base + scenario.secondStart + 5_000}}
+			if log == nil || log.Open != nil || log.Incomplete || !reflect.DeepEqual(log.Intervals, want) {
+				t.Fatalf("distinct turns should retain their own saved boundaries: got %+v, want %v (10000 ms)", log, want)
 			}
 		})
 	}
