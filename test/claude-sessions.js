@@ -244,11 +244,10 @@ async function verifyLiveEditor(runner, project, browser, page, stateFile) {
   await fs.mkdir(directory, { recursive: true });
   await fs.writeFile(path.join(directory, `${pid}.json`), JSON.stringify({ sessionId, pid, entrypoint: 'claude-vscode' }));
   await changeInventory(stateFile, rows => rows.push({
-    sessionId, cwd, name, kind: 'interactive', status: 'waiting', waitingFor, pid
+    sessionId, cwd, name, kind: 'interactive', status: 'waiting', waitingFor, pid, startedAt: Date.now()
   }));
   const session = async () => (await runner.call('board')).sessions[`claude:${sessionId}`];
   await until(async () => (await session())?.launcher === 'claude-vscode', 'the live Claude editor was not discovered');
-  await runner.call('planning', { projectId: project.id, sessionId, agent: 'claude', replace: true });
 
   await page.bringToFront();
   const uri = vscode.Uri.parse(`${vscode.env.uriScheme}://anthropic.claude-code/open?session=${sessionId}`);
@@ -258,6 +257,7 @@ async function verifyLiveEditor(runner, project, browser, page, stateFile) {
   assert.ok(tab?.input instanceof vscode.TabInputWebview && tab.input.viewType.endsWith('claudeVSCodePanel'));
   const windowCount = page.context().pages().length;
   for (const action of ['Open Session', 'Planning Chat']) {
+    if (action === 'Planning Chat') await runner.call('planning', { projectId: project.id, sessionId, agent: 'claude', replace: true });
     await vscode.commands.executeCommand('agentDashboard.openGlobalBoard');
     const { frame } = await findBoard(browser, page, '');
     const projectLane = lane(frame, project.name);
