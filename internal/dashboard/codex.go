@@ -483,10 +483,7 @@ func (c *Codex) threadSession(thread codexThread, known Session) Session {
 			case result.Managed && result.Owned && last.ID != "" && last.ID == result.TurnID:
 				// The thread is active, but its identified turn has ended.
 				// Timing can start again when the next turn is identified.
-				if !result.turnFinished(last.ID) {
-					result.rememberActivityEvent(last.ID, "")
-				}
-				result.activeTime.status = SessionDone
+				result.finishInventoryTurn()
 			}
 		}
 	}
@@ -560,7 +557,7 @@ func (c *Codex) Inventory(ctx context.Context, tracked []Session) ([]Session, er
 			}
 		}
 	}
-	c.readInventoryTiming(ctx, client, result, timingReads)
+	c.readInventoryTiming(ctx, client, result, timingReads, known)
 	return result, nil
 }
 
@@ -577,8 +574,10 @@ func (c *Codex) pendingActiveTimeReads(ctx context.Context, observed []Session) 
 	for _, session := range observed {
 		key := sessionKey(session.Agent, session.ID)
 		previous := state.Sessions[key]
-		if session.Managed && session.Owned && session.taskStatus() == SessionActive && session.TurnID != "" &&
-			previous != nil && session.TurnID == previous.TurnID && session.Updated > previous.Updated {
+		waiting := session.Status == SessionWaiting
+		if session.Managed && session.Owned && (session.taskStatus() == SessionActive || waiting) && session.TurnID != "" &&
+			previous != nil && session.TurnID == previous.TurnID &&
+			(session.Updated > previous.Updated || (waiting && previous.Status != SessionWaiting)) {
 			advanced[key] = session.TurnID
 		}
 	}
@@ -598,7 +597,7 @@ func (c *Codex) pendingActiveTimeReads(ctx context.Context, observed []Session) 
 	return pending
 }
 
-func (c *Codex) readInventoryTiming(ctx context.Context, client *rpcSocket, sessions []Session, pending map[string]bool) {
+func (c *Codex) readInventoryTiming(ctx context.Context, client *rpcSocket, sessions []Session, pending map[string]bool, known map[string]Session) {
 	if len(pending) == 0 {
 		return
 	}
@@ -614,7 +613,9 @@ func (c *Codex) readInventoryTiming(ctx context.Context, client *rpcSocket, sess
 		}
 		c.connectMu.Lock()
 		now := time.Now()
-		due := c.client == client && !now.Before(c.timingReadAfter[session.ID])
+		// Check a newly reported wait promptly when the poll lacks its turn ID.
+		newWait := session.Status == SessionWaiting && session.activeTime.waitTurn == "" && known[session.ID].Status != SessionWaiting
+		due := c.client == client && (newWait || !now.Before(c.timingReadAfter[session.ID]))
 		if due {
 			if c.timingReadAfter == nil {
 				c.timingReadAfter = make(map[string]time.Time)
@@ -633,24 +634,39 @@ func (c *Codex) readInventoryTiming(ctx context.Context, client *rpcSocket, sess
 
 func (session *Session) applyInventoryTiming(turns []codexTurn) {
 	session.activeTime.addSavedTurnTimes(turns)
-	if session.taskStatus() != SessionActive || session.activeTime.savedNativeEnd(session.TurnID) <= 0 {
+	if session.TurnID == "" || (session.taskStatus() != SessionActive && session.Status != SessionWaiting) {
 		return
 	}
-	// The live poll confirms activity. A saved completion and a later
-	// in-progress turn can identify which turn the activity belongs to.
+	// The transcript identifies the turn. The live poll supplies its status.
 	current := slices.IndexFunc(turns, func(turn codexTurn) bool { return turn.ID == session.TurnID })
-	if current < 0 || !turns[current].finished() {
+	if current < 0 || !turns[current].finished() || turns[current].CompletedAt*1000 > session.activeTime.at {
 		return
 	}
 	last := turns[len(turns)-1]
-	if current < len(turns)-1 && last.Status == "inProgress" && last.ID != "" && last.ID != session.TurnID && !session.supersededTurn(last.ID) {
+	if waitTurn := session.activeTime.waitTurn; waitTurn != "" && (waitTurn != last.ID || last.Status != "inProgress") {
+		return
+	}
+	if current < len(turns)-1 && last.Status == "inProgress" && last.ID != "" && last.ID != session.TurnID &&
+		!session.supersededTurn(last.ID) && last.StartedAt*1000 <= session.activeTime.at {
 		session.TurnID, session.TurnInterrupted = last.ID, false
 		session.Input = replayCodexInput(session.Input, last)
 		session.activeTime.status = ""
 		return
 	}
-	session.rememberActivityEvent(session.TurnID, "")
-	session.activeTime.status = SessionDone
+	session.finishInventoryTurn()
+}
+
+func (session *Session) finishInventoryTurn() {
+	if !session.turnFinished(session.TurnID) {
+		session.rememberActivityEvent(session.TurnID, "")
+	}
+	if session.taskStatus() == SessionWaiting {
+		return
+	}
+	session.activeTime.status = SessionUnknown
+	if session.activeTime.savedNativeEnd(session.TurnID) > 0 {
+		session.activeTime.status = SessionDone
+	}
 }
 
 func (c *Codex) Start(ctx context.Context, launch Launch, bind func(Session) error) error {

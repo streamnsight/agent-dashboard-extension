@@ -740,8 +740,21 @@ func TestActiveTimeRecoversSavedTranscriptDuringPollingAndDetails(t *testing.T) 
 }
 
 func TestActiveTimePollingMovesToSavedLiveTurn(t *testing.T) {
-	for _, scenario := range []string{"provisional first start", "saved first start"} {
-		t.Run(scenario, func(t *testing.T) {
+	for _, scenario := range []struct {
+		name             string
+		waitFlag         string
+		savedStart       bool
+		missingEnd       bool
+		unidentifiedWait bool
+	}{
+		{name: "provisional first start"},
+		{name: "saved first start", savedStart: true},
+		{name: "missing completion time", savedStart: true, missingEnd: true},
+		{name: "input wait during read cooldown", waitFlag: "waitingOnUserInput", savedStart: true},
+		{name: "approval wait with missing completion time", waitFlag: "waitingOnApproval", savedStart: true, missingEnd: true},
+		{name: "wait before history names the new turn", waitFlag: "waitingOnUserInput", missingEnd: true, unidentifiedWait: true},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
 			store, createProvider, _ := activeTimeCodexFixture(t)
@@ -755,7 +768,7 @@ func TestActiveTimePollingMovesToSavedLiveTurn(t *testing.T) {
 				must(t, engine.applySnapshot(ctx, providerSnapshot{agent: CodexAgent, sessions: []Session{session}}))
 			}
 			first := codexTurn{ID: "first", Status: "inProgress"}
-			if scenario == "saved first start" {
+			if scenario.savedStart {
 				first.StartedAt = base + 1
 			}
 			header := codexThread{ID: "thread", UpdatedAt: base + 2, Turns: []codexTurn{first}}
@@ -764,12 +777,28 @@ func TestActiveTimePollingMovesToSavedLiveTurn(t *testing.T) {
 			session := codex.threadSession(header, known)
 			session.activeTime.at = at(2)
 			apply(session)
+			header.UpdatedAt = base + 4
+			session = codex.threadSession(header, *readState(t, store).Sessions[key])
+			session.activeTime.at = at(4)
+			apply(session)
 
 			header.UpdatedAt, header.Turns = base+15, nil
+			if scenario.waitFlag != "" {
+				// A wait can arrive without the thread's saved metadata advancing.
+				header.UpdatedAt = base + 4
+				header.Status.Flags = []string{scenario.waitFlag}
+			}
 			history := header
 			first.Status, first.StartedAt, first.CompletedAt = "completed", base+1, base+5
+			firstEnd := at(5)
+			if scenario.missingEnd {
+				first.CompletedAt, firstEnd = 0, at(4)
+			}
 			next := codexTurn{ID: "second", Status: "inProgress", StartedAt: base + 12}
-			history.Turns = []codexTurn{first, next}
+			history.Turns = []codexTurn{first}
+			if !scenario.unidentifiedWait {
+				history.Turns = append(history.Turns, next)
+			}
 			listReply, err := json.Marshal(map[string]any{"data": []codexThread{header}})
 			must(t, err)
 			historyReply, err := json.Marshal(map[string]any{"thread": history})
@@ -792,21 +821,81 @@ func TestActiveTimePollingMovesToSavedLiveTurn(t *testing.T) {
 			must(t, err)
 			defer client.conn.Close()
 			codex.recordSubscription(client, "thread")
+			wantStatus, wantTurn := SessionActive, next.ID
+			if scenario.waitFlag != "" {
+				wantStatus = SessionWaiting
+				codex.connectMu.Lock()
+				codex.timingReadAfter = map[string]time.Time{"thread": time.Now().Add(time.Minute)}
+				codex.connectMu.Unlock()
+			}
+			if scenario.unidentifiedWait {
+				wantTurn = first.ID
+			}
 			for range 2 {
 				known = *readState(t, store).Sessions[key]
 				sessions, err := codex.Inventory(ctx, []Session{known})
 				must(t, err)
-				if len(sessions) != 1 || sessions[0].TurnID != next.ID || sessions[0].taskStatus() != SessionActive {
-					t.Fatalf("inventory should identify the live second turn: %+v", sessions)
+				if len(sessions) != 1 || sessions[0].TurnID != wantTurn || sessions[0].taskStatus() != wantStatus {
+					t.Fatalf("inventory = %+v, want turn %q with status %q", sessions, wantTurn, wantStatus)
 				}
 				sessions[0].activeTime.at = at(15)
 				apply(sessions[0])
 			}
-			log := readState(t, store).Runs["attempt"].ActiveTime[workerTime]
-			want := []activeInterval{{at(1), at(5)}}
-			wantOpen := activeInterval{at(12), at(15)}
-			if log == nil || log.Incomplete || !reflect.DeepEqual(log.Intervals, want) || log.Open == nil || *log.Open != wantOpen {
-				t.Fatalf("polled timing = %+v, want %v and open %v", log, want, wantOpen)
+			state := readState(t, store)
+			log := state.Runs["attempt"].ActiveTime[workerTime]
+			want := []activeInterval{{at(1), firstEnd}}
+			var wantOpen *activeInterval
+			wantIncomplete := scenario.missingEnd || scenario.waitFlag != ""
+			if wantStatus == SessionActive {
+				wantOpen = &activeInterval{at(12), at(15)}
+			} else {
+				waitTurn := next.ID
+				if scenario.unidentifiedWait {
+					waitTurn = ""
+				}
+				if events := state.Sessions[key].activityEvents(); events.LastWaitTurn != waitTurn || events.LastWaitAt != at(15) {
+					t.Fatalf("saved wait = %+v, want turn %q at %d", events, waitTurn, at(15))
+				}
+			}
+			if log == nil || log.Incomplete != wantIncomplete || !reflect.DeepEqual(log.Intervals, want) || !reflect.DeepEqual(log.Open, wantOpen) {
+				t.Fatalf("polled timing = %+v, want %v and open %v, incomplete=%t", log, want, wantOpen, wantIncomplete)
+			}
+			if !wantIncomplete {
+				return
+			}
+
+			must(t, store.Close())
+			reopened, err := OpenStore(store.dataDir)
+			must(t, err)
+			t.Cleanup(func() { _ = reopened.Close() })
+			store, codex.store, engine = reopened, reopened, NewEngine(reopened, ProviderConfig{})
+			if wantOpen != nil {
+				want = append(want, *wantOpen)
+			} else {
+				delayedStart := rpcMessage{Method: "turn/started", Params: json.RawMessage(fmt.Sprintf(
+					`{"threadId":"thread","turn":{"id":"second","status":"inProgress","startedAt":%d}}`, next.StartedAt))}
+				codex.event(client, delayedStart)
+				codex.event(client, delayedStart)
+				if waiting := readState(t, store).Sessions[key]; waiting.taskStatus() != SessionWaiting || waiting.TurnID != next.ID {
+					t.Fatalf("delayed starts changed the waiting turn: %+v", waiting)
+				}
+			}
+			log = readState(t, store).Runs["attempt"].ActiveTime[workerTime]
+			if log.Open != nil || !log.Incomplete || !reflect.DeepEqual(log.Intervals, want) {
+				t.Fatalf("timing after restart and replay = %+v, want closed intervals %v and incomplete history", log, want)
+			}
+			if wantStatus == SessionWaiting {
+				// An explicit live resume starts timing at its observation.
+				header.Status.Flags, header.Turns = nil, []codexTurn{next}
+				resumeAt := nowMillis() + 1_000
+				header.UpdatedAt = resumeAt / 1_000
+				observed := codex.threadSession(header, *readState(t, store).Sessions[key])
+				observed.activeTime.at = resumeAt
+				apply(observed)
+				log = readState(t, store).Runs["attempt"].ActiveTime[workerTime]
+				if log.Open == nil || log.Open.Start != resumeAt || !reflect.DeepEqual(log.Intervals, want) {
+					t.Fatalf("resume should open a fresh span at %d: %+v", resumeAt, log)
+				}
 			}
 		})
 	}

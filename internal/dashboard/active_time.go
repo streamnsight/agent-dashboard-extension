@@ -253,7 +253,7 @@ func (run *Run) noteUnmeasuredWait(role, key string, session *Session) {
 	}
 	if log := run.ActiveTime[role]; log != nil {
 		measured := log.Session == key && (log.Turn == waitTurn ||
-			(log.Open != nil && (log.Turn == "" || waitTurn == "")))
+			(log.Open != nil && (log.Turn == "" || waitTurn == "") && !session.turnFinished(log.Turn)))
 		log.Incomplete = log.Incomplete || !measured
 		return
 	}
@@ -297,10 +297,11 @@ func (run *Run) observeActiveTime(role string, session *Session, eligible bool) 
 		staleTurn := log.Turn != "" && session.TurnID != "" && log.Turn != session.TurnID
 		newHookTurn := obs.at > log.Observed && obs.hookEvent == "UserPromptSubmit"
 		hookContinuityLost := log.AwaitingHook && obs.at > log.Observed && obs.hookEvent == ""
+		waitAfterTurn := status == SessionWaiting && session.Status == SessionWaiting && obs.waitTurn == "" && session.turnFinished(log.Turn)
 		switch {
 		case log.Session != key || obs.missingBefore >= log.Observed || status == SessionUnknown || newHookTurn || hookContinuityLost:
 			log.loseConfirmation()
-		case staleTurn:
+		case staleTurn || waitAfterTurn:
 			if end := obs.savedNativeEnd(log.Turn); native && end > 0 {
 				// The saved completion establishes how far this still-open turn ran.
 				log.close(end)
