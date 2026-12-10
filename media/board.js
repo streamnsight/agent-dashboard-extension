@@ -119,7 +119,7 @@ function taskActiveTime(task, attempts) {
         (key === 'repair' && run.approvalRepairs?.some(repair => repair.nativeTurn)) ||
         (key === 'reviewer' && run.projectReviews?.some(review => review.nativeTurn));
       if (!log && !historyMissing) return [];
-      return [{ label, intervals: [...(log?.intervals || []), ...(log?.open ? [log.open] : [])], incomplete: !log || !!log.incomplete }];
+      return [{ label, intervals: [...(log?.intervals || []), ...(log?.open ? [log.open] : [])], incomplete: !log || !!(log.incomplete || log.awaitingHook) }];
     });
     const measured = roles.flatMap(role => role.intervals);
     const missing = roles.some(role => role.incomplete);

@@ -50,7 +50,7 @@ func (e *Engine) applySnapshot(ctx context.Context, snapshot providerSnapshot) e
 			if !current {
 				continue
 			}
-			if session.FromHook {
+			if session.FromHook && session.activeTime.hookEvent == "" {
 				session.activeTime = activeTimeObservation{at: session.Updated}
 			} else if session.activeTime.at == 0 {
 				session.activeTime.at = nowMillis()
@@ -282,6 +282,7 @@ func recordObservation(state *State, session Session, projectID string) error {
 	}
 	run := &Run{ID: id, TaskKey: task.Key, SessionID: session.ID, Worktree: session.CWD, Agent: session.Agent,
 		Spec: task.Spec, Revision: task.Revision, Imported: true, ExplicitAssociation: explicit, Created: nowMillis(), Updated: nowMillis()}
+	session.activeTime.runID = id
 	state.Runs[id], state.Sessions[key], task.RunID = run, &session, id
 	updateRunFromSession(state, task, run, session)
 	return nil
@@ -318,6 +319,7 @@ func observeRun(state *State, task *Task, run *Run, session Session, projectID s
 			return nil
 		}
 	}
+	session.activeTime.runID = run.ID
 	state.Sessions[key] = &session
 	updateRunFromSession(state, task, run, session)
 	return nil
@@ -534,6 +536,7 @@ func (e *Engine) readHooks(ctx context.Context) {
 		}
 		session.ID, session.Agent, session.CWD = hook.SessionID, CodexAgent, firstNonempty(hook.CWD, session.CWD)
 		session.Updated, session.Title, session.FromHook = hook.Timestamp, firstNonempty(session.Title, hook.Prompt), true
+		session.activeTime = activeTimeObservation{at: hook.Timestamp, hookEvent: hook.Event}
 		session.Launcher = firstNonempty(session.Launcher, "codex-cli")
 		session.TaskID = strings.TrimSpace(hook.TaskID)
 		if prompt, marked := strings.CutPrefix(hook.Prompt, "Dashboard task "); session.TaskID == "" && hook.Event == "UserPromptSubmit" && marked {

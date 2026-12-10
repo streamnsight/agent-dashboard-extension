@@ -420,6 +420,7 @@ func (e *Engine) launch(ctx context.Context, run Run) {
 			if previous := state.Sessions[key]; previous != nil && session.ActivityEvents == nil {
 				session.ActivityEvents = previous.ActivityEvents
 			}
+			session.activeTime.runID = stored.ID
 			state.Sessions[key] = &session
 			if session.Status == SessionActive {
 				stored.Phase, task.Status, task.Reason, task.ReviewKind = phaseActive, InProgress, "", ""

@@ -96,10 +96,15 @@ func (c *Codex) event(client *rpcSocket, message rpcMessage) {
 		return
 	}
 	observed := activeTimeObservation{at: nowMillis()}
+	request := len(message.ID) != 0
 	started := len(message.ID) == 0 && message.Method == "turn/started"
 	completed := len(message.ID) == 0 && message.Method == "turn/completed"
-	if (started || completed || (len(message.ID) != 0 && event.ItemID != "")) &&
-		c.replayedActivityEvent(event.ThreadID, event.Turn.ID, event.ItemID, started, completed) {
+	eventTurn := event.Turn.ID
+	if request {
+		eventTurn = event.TurnID
+	}
+	if (started || completed || (request && (eventTurn != "" || event.ItemID != ""))) &&
+		c.replayedActivityEvent(event.ThreadID, eventTurn, event.ItemID, started, completed || request) {
 		return
 	}
 	c.eventsMu.Lock()
@@ -110,7 +115,7 @@ func (c *Codex) event(client *rpcSocket, message rpcMessage) {
 	var resolvedItem string
 	var interrupted bool
 	var updateInput func(*codexInput) *codexInput
-	if len(message.ID) != 0 {
+	if request {
 		request := requestFrom(message, client)
 		request.itemID = event.ItemID
 		for id, pending := range entry.requests {
@@ -140,6 +145,7 @@ func (c *Codex) event(client *rpcSocket, message rpcMessage) {
 			entry.status, entry.reason = SessionDone, ""
 			updateStatus = true
 			turnID, interrupted = event.Turn.ID, event.Turn.Status == "interrupted"
+			observed.start = event.Turn.StartedAt * 1000
 			observed.end = event.Turn.CompletedAt * 1000
 			if event.Turn.Status == "failed" || event.Turn.Status == "interrupted" {
 				entry.status, entry.reason = SessionFailed, "Codex turn "+event.Turn.Status
@@ -262,7 +268,7 @@ func (c *Codex) recordWorkerState(ctx context.Context, threadID string, update f
 	return c.recordWorkerObservation(ctx, threadID, activeTimeObservation{at: nowMillis()}, update)
 }
 
-func (c *Codex) replayedActivityEvent(threadID, turnID, itemID string, started, completed bool) bool {
+func (c *Codex) replayedActivityEvent(threadID, turnID, itemID string, started, requireCurrentTurn bool) bool {
 	if c.store == nil {
 		return false
 	}
@@ -279,7 +285,7 @@ func (c *Codex) replayedActivityEvent(threadID, turnID, itemID string, started, 
 	live := session.Status == SessionActive || session.Status == SessionWaiting
 	return session.turnFinished(turnID) || session.activityEvents().ResolvedItems[itemID] ||
 		(started && turnID != "" && session.TurnID == turnID && live) ||
-		(completed && turnID != "" && session.TurnID != "" && session.TurnID != turnID && live && !session.turnFinished(session.TurnID))
+		(requireCurrentTurn && turnID != "" && session.TurnID != "" && session.TurnID != turnID && live && !session.turnFinished(session.TurnID))
 }
 
 func (c *Codex) recordWorkerObservation(ctx context.Context, threadID string, timing activeTimeObservation, update func(*Session)) error {

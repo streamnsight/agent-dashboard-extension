@@ -331,7 +331,7 @@ func (e *Engine) replyForRun(ctx context.Context, state State, task *Task, run *
 				current.Status = SessionActive
 				if nativeTurn != "" && !current.turnFinished(nativeTurn) {
 					current.TurnID, current.TurnInterrupted = nativeTurn, false
-					current.activeTime.at = nowMillis()
+					current.activeTime = activeTimeObservation{at: nowMillis(), runID: currentRun.ID}
 				}
 			}
 		}

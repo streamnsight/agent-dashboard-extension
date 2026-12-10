@@ -15,12 +15,14 @@ type activeInterval struct {
 }
 
 type activeTimeLog struct {
-	Intervals  []activeInterval `json:"intervals,omitempty"`
-	Open       *activeInterval  `json:"open,omitempty"`
-	Incomplete bool             `json:"incomplete,omitempty"`
-	Session    string           `json:"session,omitempty"`
-	Turn       string           `json:"turn,omitempty"`
-	Observed   int64            `json:"observed,omitempty"`
+	Intervals    []activeInterval `json:"intervals,omitempty"`
+	Open         *activeInterval  `json:"open,omitempty"`
+	Incomplete   bool             `json:"incomplete,omitempty"`
+	Session      string           `json:"session,omitempty"`
+	Turn         string           `json:"turn,omitempty"`
+	Observed     int64            `json:"observed,omitempty"`
+	StartAfter   int64            `json:"startAfter,omitempty"`
+	AwaitingHook bool             `json:"awaitingHook,omitempty"`
 }
 
 // An observation belongs to a single store update. Updated on a Session can
@@ -29,6 +31,8 @@ type activeTimeObservation struct {
 	at, start, end int64
 	missingBefore  int64
 	status         string
+	runID          string
+	hookEvent      string
 }
 
 func (log *activeTimeLog) close(end int64) {
@@ -36,11 +40,20 @@ func (log *activeTimeLog) close(end int64) {
 	interval.End = max(interval.Start, end)
 	log.Intervals = append(log.Intervals, interval)
 	log.Open = nil
+	log.StartAfter, log.AwaitingHook = 0, false
 }
 
 func (log *activeTimeLog) loseConfirmation() {
 	log.close(log.Open.End)
 	log.Incomplete = true
+}
+
+func (log *activeTimeLog) useSavedStart(obs activeTimeObservation) {
+	// An earlier observation may have ended a span of this same turn for a
+	// wait or an interruption. Its boundary still applies when the start arrives late.
+	if obs.start > log.StartAfter && obs.start <= obs.at {
+		log.Open.Start = obs.start
+	}
 }
 
 func (run *Run) timeLog(role string) *activeTimeLog {
@@ -79,10 +92,13 @@ func (run *Run) observeActiveTime(role string, session *Session, eligible bool) 
 	}
 	if log.Open != nil {
 		staleTurn := log.Turn != "" && session.TurnID != "" && log.Turn != session.TurnID
+		newHookTurn := obs.at > log.Observed && obs.hookEvent == "UserPromptSubmit"
+		hookContinuityLost := log.AwaitingHook && obs.at > log.Observed && obs.hookEvent == ""
 		switch {
-		case log.Session != key || obs.missingBefore >= log.Observed || status == SessionUnknown || staleTurn:
+		case log.Session != key || obs.missingBefore >= log.Observed || status == SessionUnknown || staleTurn || newHookTurn || hookContinuityLost:
 			log.loseConfirmation()
-		case status != SessionActive && obs.at >= log.Observed && obs.at != 0:
+		case status != SessionActive && obs.at != 0:
+			log.useSavedStart(obs)
 			end := obs.at
 			if obs.end > 0 && obs.end <= end {
 				end = obs.end
@@ -93,16 +109,20 @@ func (run *Run) observeActiveTime(role string, session *Session, eligible bool) 
 			log.loseConfirmation()
 		}
 	}
-	if !active || obs.at <= log.Observed || obs.missingBefore != 0 {
+	if !active || obs.at == 0 || obs.missingBefore != 0 {
 		return
 	}
 	if log.Open == nil {
-		start := obs.at
-		if obs.start > 0 && obs.start <= start {
-			start = max(log.Observed, obs.start)
+		if obs.at == log.Observed {
+			return
 		}
-		log.Open = &activeInterval{Start: start}
+		log.Open = &activeInterval{Start: obs.at}
+		log.StartAfter = log.Observed
 	}
+	if obs.at > log.Observed {
+		log.AwaitingHook = false
+	}
+	log.useSavedStart(obs)
 	log.Open.End = obs.at
 	log.Session, log.Turn = key, session.TurnID
 	log.Observed = obs.at
@@ -152,6 +172,11 @@ func (state *State) recordActiveTime() {
 		task := state.Tasks[run.TaskKey]
 		key := sessionKey(run.Agent, run.SessionID)
 		session := state.Sessions[key]
+		if session != nil && session.activeTime.runID != "" && session.activeTime.runID != run.ID {
+			// Discovery can attach the same chat to several cards over time.
+			// Its observation belongs to the attempt selected for this turn.
+			session = nil
+		}
 		owned := task != nil && (task.RunID == run.ID || (!run.Imported && !currentSessions[key] && len(run.ActiveTime) > 0))
 		repairing := owned && repairIsWorking(run, session)
 		run.observeActiveTime(workerTime, session, owned && run.Phase == phaseActive && !repairing)
@@ -169,8 +194,13 @@ func (state *State) restoreActiveTime() {
 	for _, run := range state.Runs {
 		for _, log := range run.ActiveTime {
 			if log.Open != nil {
-				// Only the last confirmed instant is known before a restart.
-				log.loseConfirmation()
+				session := state.Sessions[log.Session]
+				if session != nil && session.FromHook && session.Updated == log.Observed && session.taskStatus() == SessionActive {
+					// Hooks can save the rest of this turn while the runner is offline.
+					log.AwaitingHook = true
+				} else {
+					log.loseConfirmation()
+				}
 			}
 		}
 		if run.ActiveTime[workerTime] == nil && run.SessionID != "" {

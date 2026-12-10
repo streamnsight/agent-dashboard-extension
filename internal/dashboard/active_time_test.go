@@ -6,6 +6,7 @@ package dashboard
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -13,18 +14,23 @@ import (
 	"time"
 )
 
+func writeActiveTimeHook(t *testing.T, store *Store, hook HookEvent) {
+	t.Helper()
+	inbox := filepath.Join(store.dataDir, "hooks", "inbox")
+	must(t, os.MkdirAll(inbox, 0o700))
+	payload, err := json.Marshal(hook)
+	must(t, err)
+	must(t, os.WriteFile(filepath.Join(inbox, "event.json"), payload, 0o600))
+}
+
 func TestActiveTimeUsesSavedHookBoundaries(t *testing.T) {
 	ctx := context.Background()
 	store, root := testStore(t)
 	engine := NewEngine(store, ProviderConfig{})
-	inbox := filepath.Join(store.dataDir, "hooks", "inbox")
-	must(t, os.MkdirAll(inbox, 0o700))
 	start := nowMillis() - 10_000
 	hook := func(name string, at int64) {
 		t.Helper()
-		payload, err := json.Marshal(HookEvent{Event: name, SessionID: "hook-thread", CWD: root, Timestamp: at, Prompt: "Observed work"})
-		must(t, err)
-		must(t, os.WriteFile(filepath.Join(inbox, "event.json"), payload, 0o600))
+		writeActiveTimeHook(t, store, HookEvent{Event: name, SessionID: "hook-thread", CWD: root, Timestamp: at, Prompt: "Observed work"})
 		engine.readHooks(ctx)
 	}
 	hook("UserPromptSubmit", start)
@@ -44,6 +50,85 @@ func TestActiveTimeUsesSavedHookBoundaries(t *testing.T) {
 	want := []activeInterval{{start, start + 3_000}, {start + 6_000, start + 8_000}}
 	if log == nil || log.Open != nil || log.Incomplete || !reflect.DeepEqual(log.Intervals, want) {
 		t.Fatalf("saved hook activity = %+v, want %v", log, want)
+	}
+}
+
+func TestActiveTimeSharedChatUsesSelectedAttempt(t *testing.T) {
+	ctx := context.Background()
+	store, root := testStore(t)
+	project := registerTestProject(t, store, filepath.Join(root, "app"), CodexAgent)
+	engine := NewEngine(store, ProviderConfig{})
+	key := projectTaskKey(project.ID, "APP-01")
+	const chat = "shared-chat"
+	base := nowMillis() - 10_000
+	must(t, store.Change(ctx, func(state *State) error {
+		spec := TaskSpec{ID: "APP-01", Title: "Accepted work"}
+		state.Tasks[key] = &Task{Key: key, ProjectID: project.ID, Source: "plan", RunID: "accepted", Published: true, Status: Done, Spec: spec}
+		state.Runs["accepted"] = &Run{ID: "accepted", TaskKey: key, Agent: CodexAgent, SessionID: chat, Imported: true, Phase: phaseDone, AcceptedAt: base, Spec: spec}
+		return nil
+	}))
+	hook := func(event, prompt string, offset int64) {
+		t.Helper()
+		writeActiveTimeHook(t, store, HookEvent{Event: event, Prompt: prompt, SessionID: chat, CWD: project.Path, Timestamp: base + offset})
+		engine.readHooks(ctx)
+	}
+	hook("UserPromptSubmit", "Work unrelated to the plan", 1_000)
+	hook("PreToolUse", "", 2_000)
+	hook("UserPromptSubmit", "Dashboard task APP-01\nRecheck the accepted work", 5_000)
+	hook("PostToolUse", "", 6_000)
+	hook("Stop", "", 9_000)
+	for _, scope := range []string{"", project.ID} {
+		board, err := engine.Board(ctx, scope)
+		must(t, err)
+		for _, check := range []struct {
+			task       string
+			interval   activeInterval
+			incomplete bool
+		}{
+			{key, activeInterval{base + 5_000, base + 9_000}, false},
+			{"external:" + sessionKey(CodexAgent, chat), activeInterval{base + 1_000, base + 2_000}, true},
+		} {
+			run := board.Runs[board.Tasks[check.task].RunID]
+			log := run.ActiveTime[workerTime]
+			if run.SessionID != chat || log == nil || log.Open != nil || log.Incomplete != check.incomplete ||
+				!reflect.DeepEqual(log.Intervals, []activeInterval{check.interval}) {
+				t.Fatalf("board %q, task %q: activity = %+v, want %v", scope, check.task, log, check.interval)
+			}
+		}
+	}
+}
+
+func TestActiveTimeRecoversSavedHookStopAfterRestart(t *testing.T) {
+	store, root := testStore(t)
+	engine := NewEngine(store, ProviderConfig{})
+	const chat = "offline-hook"
+	start := nowMillis() - 10_000
+	hook := HookEvent{Event: "UserPromptSubmit", Prompt: "Work in the original session", SessionID: chat, CWD: root, Timestamp: start}
+	writeActiveTimeHook(t, store, hook)
+	engine.readHooks(context.Background())
+	hook.Event, hook.Timestamp = "PreToolUse", start+1_000
+	writeActiveTimeHook(t, store, hook)
+	engine.readHooks(context.Background())
+	runID := readState(t, store).Tasks["external:"+sessionKey(CodexAgent, chat)].RunID
+	must(t, store.Close())
+	hook.Event, hook.Timestamp = "Stop", start+5_000
+	writeActiveTimeHook(t, store, hook)
+
+	reopened, err := OpenStore(store.dataDir)
+	must(t, err)
+	defer reopened.Close()
+	log := readState(t, reopened).Runs[runID].ActiveTime[workerTime]
+	if !log.AwaitingHook || log.Open == nil || log.Open.End != start+1_000 {
+		t.Fatalf("restart should retain only confirmed timing until the saved hook is read: %+v", log)
+	}
+	engine = NewEngine(reopened, ProviderConfig{})
+	engine.readHooks(context.Background())
+	writeActiveTimeHook(t, reopened, hook)
+	engine.readHooks(context.Background())
+	log = readState(t, reopened).Runs[runID].ActiveTime[workerTime]
+	want := []activeInterval{{start, start + 5_000}}
+	if log.Open != nil || log.AwaitingHook || log.Incomplete || !reflect.DeepEqual(log.Intervals, want) {
+		t.Fatalf("activity after the delayed and replayed Stop = %+v, want %v", log, want)
 	}
 }
 
@@ -113,7 +198,7 @@ func TestActiveTimeWaitResumeRestartAndProjectScope(t *testing.T) {
 	observe(CodexAgent, "thread", "first", SessionActive, 15_000, 0, 0)
 	check(readLog("worker"), beforeRestart, nil, true)
 	observe(CodexAgent, "thread", "first", SessionActive, 50_000, 0, 0)
-	observe(CodexAgent, "thread", "first", SessionDone, 60_000, 0, 53_750)
+	observe(CodexAgent, "thread", "first", SessionDone, 60_000, 1_000, 53_750)
 	observe(CodexAgent, "thread", "first", SessionDone, 65_000, 0, 53_750)
 	check(readLog("worker"), append(beforeRestart, span(50_000, 53_750)), nil, true)
 	check(readLog("other"), []activeInterval{span(10_000, 14_000)}, nil, false)
@@ -209,7 +294,8 @@ func TestActiveTimeSeparatesWorkerRepairAndReviewer(t *testing.T) {
 	}
 }
 
-func TestActiveTimeIgnoresReplayedNativeEvents(t *testing.T) {
+func activeTimeCodexFixture(t *testing.T) (*Store, func() *Codex, *rpcSocket) {
+	t.Helper()
 	ctx := context.Background()
 	store, _ := testStore(t)
 	must(t, store.Change(ctx, func(state *State) error {
@@ -223,8 +309,58 @@ func TestActiveTimeIgnoresReplayedNativeEvents(t *testing.T) {
 		c.store = store
 		return c
 	}
+	return store, createProvider, &rpcSocket{done: make(chan struct{})}
+}
+
+func TestActiveTimeUsesNativeStartAfterActiveStatus(t *testing.T) {
+	store, createProvider, client := activeTimeCodexFixture(t)
 	codex := createProvider()
-	client := &rpcSocket{done: make(chan struct{})}
+	event := func(method, raw string) {
+		codex.event(client, rpcMessage{Method: method, Params: json.RawMessage(raw)})
+	}
+	start := time.Now().Unix() - 60
+	event("thread/status/changed", `{"threadId":"thread","status":{"type":"active","activeFlags":[]}}`)
+	event("turn/started", fmt.Sprintf(`{"threadId":"thread","turn":{"id":"work","status":"inProgress","startedAt":%d}}`, start))
+	open := readState(t, store).Runs["attempt"].ActiveTime[workerTime].Open
+	if open == nil || open.Start != start*1_000 {
+		t.Fatalf("the live timer did not adopt the saved start: %+v", open)
+	}
+	event("turn/completed", fmt.Sprintf(`{"threadId":"thread","turn":{"id":"work","status":"completed","completedAt":%d}}`, start+5))
+	log := readState(t, store).Runs["attempt"].ActiveTime[workerTime]
+	want := []activeInterval{{start * 1_000, (start + 5) * 1_000}}
+	if log.Open != nil || !reflect.DeepEqual(log.Intervals, want) {
+		t.Fatalf("activity from saved native boundaries = %+v, want %v", log, want)
+	}
+}
+
+func TestActiveTimeIgnoresRequestFromInterruptedTurn(t *testing.T) {
+	store, createProvider, client := activeTimeCodexFixture(t)
+	codex := createProvider()
+	event := func(method, id, raw string) {
+		codex.event(client, rpcMessage{Method: method, ID: json.RawMessage(id), Params: json.RawMessage(raw)})
+	}
+	const question = `{"threadId":"thread","turnId":"old","itemId":"decision","questions":[{"id":"input","question":"Proceed?"}]}`
+	event("turn/started", "", `{"threadId":"thread","turn":{"id":"old","status":"inProgress"}}`)
+	event("item/tool/requestUserInput", `"original"`, question)
+	event("turn/completed", "", `{"threadId":"thread","turn":{"id":"old","status":"interrupted"}}`)
+	codex = createProvider()
+	time.Sleep(2 * time.Millisecond)
+	event("turn/started", "", `{"threadId":"thread","turn":{"id":"new","status":"inProgress"}}`)
+	before := readState(t, store).Runs["attempt"].ActiveTime[workerTime]
+	if before == nil || before.Open == nil || before.Turn != "new" {
+		t.Fatalf("the new turn did not start its own interval: %+v", before)
+	}
+	event("item/tool/requestUserInput", `"replayed"`, question)
+	event("item/tool/requestUserInput", `"turn-only"`, `{"threadId":"thread","turnId":"old","questions":[{"id":"input","question":"Proceed?"}]}`)
+	state := readState(t, store)
+	if after := state.Runs["attempt"].ActiveTime[workerTime]; !reflect.DeepEqual(before, after) || state.Sessions["codex:thread"].taskStatus() != SessionActive {
+		t.Fatalf("an old request changed the new turn's timing or status: before %+v, after %+v", before, after)
+	}
+}
+
+func TestActiveTimeIgnoresReplayedNativeEvents(t *testing.T) {
+	store, createProvider, client := activeTimeCodexFixture(t)
+	codex := createProvider()
 	event := func(method, id, raw string) {
 		codex.event(client, rpcMessage{Method: method, ID: json.RawMessage(id), Params: json.RawMessage(raw)})
 	}
