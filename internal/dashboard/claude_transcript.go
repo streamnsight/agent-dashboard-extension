@@ -4,9 +4,7 @@
 package dashboard
 
 import (
-	"bufio"
 	"bytes"
-	"context"
 	"encoding/json"
 	"io"
 	"os"
@@ -74,33 +72,8 @@ type claudeTranscriptEntry struct {
 	APIError  bool            `json:"isApiErrorMessage"`
 	Error     json.RawMessage `json:"error"`
 	Message   struct {
-		ID      string          `json:"id"`
-		Model   string          `json:"model"`
 		Content json.RawMessage `json:"content"`
 	} `json:"message"`
-}
-
-// Look for the first real model reply. Local commands and synthetic errors also write transcripts.
-func claudeHasModelReply(ctx context.Context, path, id string) bool {
-	file, err := os.Open(path)
-	if err != nil {
-		return false
-	}
-	defer file.Close()
-	if info, err := file.Stat(); err != nil || !info.Mode().IsRegular() {
-		return false
-	}
-	lines := bufio.NewScanner(file)
-	lines.Buffer(make([]byte, 64<<10), 32<<20)
-	for ctx.Err() == nil && lines.Scan() {
-		var entry claudeTranscriptEntry
-		if json.Unmarshal(lines.Bytes(), &entry) == nil && strings.EqualFold(entry.SessionID, id) &&
-			entry.Type == "assistant" && !entry.Sidechain && !entry.APIError &&
-			entry.Message.ID != "" && entry.Message.Model != "" && entry.Message.Model != "<synthetic>" {
-			return true
-		}
-	}
-	return false
 }
 
 func readClaudeTranscript(path, id string) []claudeTranscriptEntry {

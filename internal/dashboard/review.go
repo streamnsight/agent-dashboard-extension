@@ -95,7 +95,7 @@ func (e *Engine) Planning(ctx context.Context, projectID, agent, id, instruction
 			return Session{}, err
 		}
 		session := Session{ID: id, Agent: agent, Title: project.Name + " planning", CWD: project.Path,
-			Status: SessionUnknown, Launcher: "claude-new", PlanningGuidePending: true}
+			Status: SessionUnknown, Launcher: "claude-new", ClaudePlanningGuide: true}
 		return pin(session)
 	}
 	launch := Launch{Title: project.Name + " planning", Directory: project.Path, project: project}
@@ -112,25 +112,21 @@ func (e *Engine) Planning(ctx context.Context, projectID, agent, id, instruction
 }
 
 func (e *Engine) planningLaunch(ctx context.Context, session Session) Session {
-	if session.Launcher == "claude-new" {
-		session.PlanningGuidePending = true
-		// The terminal may have started the session since the last inventory poll.
-		observed, _ := e.providers[ClaudeAgent].Inventory(ctx, nil)
-		for _, candidate := range observed {
-			if candidate.ID == session.ID {
-				session, _ = mergeObservation(candidate, &session)
-				break
-			}
+	if session.Launcher != "claude-new" {
+		return session
+	}
+	session.ClaudePlanningGuide = true
+	// The terminal may have started the session since the last inventory poll.
+	observed, _ := e.providers[ClaudeAgent].Inventory(ctx, nil)
+	for _, candidate := range observed {
+		if candidate.ID == session.ID {
+			current, _ := mergeObservation(candidate, &session)
+			return current
 		}
 	}
-	if session.PlanningGuidePending {
-		if path := claudeTranscriptPath(session); path != "" {
-			// A closed session may have saved a transcript before it appeared in Agent View.
-			if session.Launcher == "claude-new" {
-				session.Launcher, session.Status = "claude-interactive", SessionIdle
-			}
-			session.PlanningGuidePending = !claudeHasModelReply(ctx, path, session.ID)
-		}
+	// A closed session may have saved a transcript before it appeared in Agent View.
+	if claudeTranscriptPath(session) != "" {
+		session.Launcher, session.Status = "claude-interactive", SessionIdle
 	}
 	return session
 }

@@ -140,8 +140,8 @@ type Session struct {
 	FromHook     bool   `json:"fromHook,omitempty"`
 	QuotaLimited bool   `json:"quotaLimited,omitempty"`
 
-	// A Dashboard-created Claude chat may still need the guide when launched.
-	PlanningGuidePending bool `json:"planningGuidePending,omitempty"`
+	// Dashboard-created Claude chats use the guide on every launch. Keep the stored JSON key for existing pins.
+	ClaudePlanningGuide bool `json:"planningGuidePending,omitempty"`
 
 	Input           *codexInput `json:"input,omitempty"`
 	TurnID          string      `json:"turnId,omitempty"`

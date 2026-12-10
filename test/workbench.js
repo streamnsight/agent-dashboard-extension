@@ -1523,7 +1523,7 @@ async function verifyPlanReviewWorkbench(runner, first, second) {
     await verifyCard(global, site, 1);
     await verifyCard(projectBoard, site, 1);
     const continued = await verifyPlanningButton(projectBoard, runner, site, site.path, 'resumed', projectPage);
-    assert.equal(continued.instructions, undefined);
+    assert.equal(continued.instructions, guide, 'an established chat should keep the guide when Claude rebuilds its prompt');
     const inventory = JSON.parse(await fs.readFile(process.env.AGENT_DASHBOARD_TEST_CLAUDE_STATE, 'utf8'));
     const planning = inventory.filter(session => session.sessionId === site.planningSession);
     assert.deepEqual(planning.map(session => session.brief), [brief]);

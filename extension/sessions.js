@@ -112,6 +112,7 @@ class Sessions {
         return this.terminal({ ...session, id: jobId }, runtime.claude, ['attach', jobId]);
       }
       if (live && session.launcher !== 'claude-vscode') return false;
+      // Claude can rebuild its system prompt after compaction or when snapshots are disabled.
       const planningGuide = !live && options.planning && session.planningGuidePending && options.planningInstructions;
       const native = !planningGuide && !options.terminal && vscode.extensions.getExtension('anthropic.claude-code');
       const saved = ['done', 'idle'].includes(session.status);

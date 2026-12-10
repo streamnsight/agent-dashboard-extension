@@ -99,8 +99,8 @@ if (args[0] === '--version') {
   const cwd = fs.realpathSync(process.cwd());
   const append = args.indexOf('--append-system-prompt');
   const instructions = append < 0 ? undefined : args[append + 1];
-  if (instructions && (session.brief || session.name !== 'Test planning chat')) {
-    throw new Error('A saved model turn or an adopted chat should use its own instructions.');
+  if (instructions && session.name !== 'Test planning chat') {
+    throw new Error('An adopted chat should use its own instructions.');
   }
   fs.writeFileSync(stateFile + '.planning-resumed', JSON.stringify({ sessionId, cwd, instructions }));
   if (args.includes('--print')) {
