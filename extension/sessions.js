@@ -159,7 +159,12 @@ class Sessions {
         void vscode.window.showWarningMessage(`Continue Claude Code session ${session.id} in its original VS Code window to keep its pending requests.`);
         return;
       }
-      if (!live && !await workspaceContains(session.cwd)) return false;
+      if (!live) {
+        // A saved-session link resolves history in the receiving window's project context.
+        const folders = vscode.workspace.workspaceFolders;
+        const root = folders?.length === 1 ? folders[0].uri : undefined;
+        if (root?.scheme !== 'file' || await fs.realpath(root.fsPath).catch(() => undefined) !== session.cwd) return false;
+      }
     }
     const historyEnv = this.claudeHistoryEnvironment();
     const legacy = background && !claudeSessionId.test(session.id);

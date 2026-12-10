@@ -227,6 +227,7 @@ async function verifyClaudeSessions(runner, first, worktree) {
     await assert.rejects(fs.access(started), { code: 'ENOENT' });
     assert.equal((await runner.call('resolveProject', { path: first })).planningSession, latePin.id);
     console.log('The visible terminal action resumed the newly saved Planning Chat UUID with its original guide');
+    await verifySavedEditor(runner, browser, project, await projectBoard(), stateFile, resumed, native);
     if (native) {
       const child = spawn(process.execPath, ['-e', 'process.stdin.resume()'], {
         env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' }, stdio: ['pipe', 'ignore', 'ignore'], windowsHide: true
@@ -241,6 +242,47 @@ async function verifyClaudeSessions(runner, first, worktree) {
   } finally {
     await browser.close();
   }
+}
+
+async function verifySavedEditor(runner, browser, project, frame, stateFile, resumed, native) {
+  const nested = path.join(project.path, 'nested-editor');
+  await fs.mkdir(nested);
+  const cwd = await fs.realpath(nested);
+  const id = randomUUID();
+  const name = 'Saved Claude editor in a nested folder';
+  const prompt = 'Claude fixture saved the conversation in the nested editor folder';
+  const history = await saveHistory(id, cwd, prompt);
+  const original = await fs.readFile(history, 'utf8');
+  const pid = process.pid;
+  const directory = path.join(process.env.CLAUDE_CONFIG_DIR, 'sessions');
+  await fs.mkdir(directory, { recursive: true });
+  const record = path.join(directory, `${pid}.json`);
+  await fs.writeFile(record, JSON.stringify({ sessionId: id, pid, entrypoint: 'claude-vscode' }));
+  await changeInventory(stateFile, rows => rows.push({
+    sessionId: id, cwd, name, kind: 'interactive', status: 'busy', pid, updatedAt: Date.now()
+  }));
+  const session = async () => (await runner.call('board')).sessions[`claude:${id}`];
+  await until(async () => (await session())?.launcher === 'claude-vscode', 'the nested Claude editor was not discovered');
+  await changeInventory(stateFile, rows => { rows.find(row => row.sessionId === id).status = 'idle'; });
+  await until(async () => (await session())?.status === 'idle', 'the nested Claude editor did not settle');
+  await changeInventory(stateFile, rows => rows.splice(rows.findIndex(row => row.sessionId === id), 1));
+  await fs.rm(record);
+  await until(async () => (await session())?.pid === undefined, 'the runner did not observe the closed nested editor');
+  assert.equal((await session()).launcher, 'claude-vscode');
+
+  await fs.rm(resumed, { force: true });
+  const card = lane(frame, project.name).locator('article.card').filter({ hasText: name });
+  await card.getByRole('button', { name, exact: true }).click();
+  const owner = await projectWindow(browser, cwd, frame.page());
+  if (native) {
+    await expectChat(owner, prompt);
+    await assert.rejects(fs.access(resumed), { code: 'ENOENT' });
+  } else {
+    await chooseTerminal(owner, /Install or enable/, resumed);
+    assert.deepEqual(await closedTerminalReceipt(resumed, id), { sessionId: id, cwd });
+  }
+  assert.equal(await fs.readFile(history, 'utf8'), original);
+  console.log('Project Board reopened the closed Claude editor in its exact folder');
 }
 
 async function verifyLiveEditor(runner, project, browser, page, stateFile, pid, projectBoard) {

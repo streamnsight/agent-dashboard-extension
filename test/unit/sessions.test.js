@@ -238,6 +238,26 @@ test('Claude saved sessions and stopped managed jobs open by full ID in the nati
   assert.deepEqual(calls, Array(2).fill(['vscode.open', `vscode-insiders://anthropic.claude-code/open?session=${claudeId}&windowId=3`]));
 });
 
+test('a saved Claude editor opens only in the workspace rooted at its original folder', async t => {
+  const { launcher, chat, calls, config, vscode } = await claudeWindow(t, { history: false });
+  const cwd = path.join(chat.cwd, 'nested');
+  const bucket = path.join(config, 'projects', cwd.replace(/[^a-zA-Z0-9]/g, '-'));
+  await fs.mkdir(cwd);
+  await fs.mkdir(bucket, { recursive: true });
+  await fs.writeFile(path.join(bucket, `${claudeId}.jsonl`), `${claudeMessage(claudeId, cwd)}\n`);
+  const saved = { ...chat, cwd, launcher: 'claude-vscode' };
+  assert.equal(await launcher.open(saved, claudeRuntime), false);
+
+  const folder = { uri: { scheme: 'file', fsPath: cwd } };
+  vscode.workspace.workspaceFolders.push(folder);
+  assert.equal(await launcher.open(saved, claudeRuntime), false);
+  assert.deepEqual(calls, []);
+
+  vscode.workspace.workspaceFolders = [folder];
+  assert.equal(await launcher.open(saved, claudeRuntime), true);
+  assert.deepEqual(calls, [['vscode.open', `vscode-insiders://anthropic.claude-code/open?session=${claudeId}&windowId=3`]]);
+});
+
 test('a saved Claude session in a long worktree path opens with the original ID', async t => {
   const { launcher, chat, calls } = await claudeWindow(t, { longDirectory: true });
   assert.equal(await launcher.open(chat, claudeRuntime), true);
