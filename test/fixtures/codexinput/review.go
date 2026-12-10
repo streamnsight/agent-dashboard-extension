@@ -32,7 +32,7 @@ type reviewThread struct {
 	Turns     []row  `json:"turns"`
 	question  string
 	requestID string
-	client    *websocket.Conn
+	clients   map[*websocket.Conn]bool
 }
 
 func (s *ReviewServer) ServeHTTP(w http.ResponseWriter, req *http.Request) {
@@ -44,7 +44,14 @@ func (s *ReviewServer) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	if err != nil {
 		return
 	}
-	defer conn.Close()
+	defer func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		for _, thread := range s.threads {
+			delete(thread.clients, conn)
+		}
+		_ = conn.Close()
+	}()
 	for {
 		var rpc struct {
 			ID     json.RawMessage
@@ -77,7 +84,7 @@ func (s *ReviewServer) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 				s.threads = make(map[string]*reviewThread)
 			}
 			id := fmt.Sprintf("fixture-%d", len(s.threads)+1)
-			thread = &reviewThread{ID: id, CWD: rpc.Params.CWD, client: conn, Status: row{"type": "idle"},
+			thread = &reviewThread{ID: id, CWD: rpc.Params.CWD, clients: map[*websocket.Conn]bool{conn: true}, Status: row{"type": "idle"},
 				Path: filepath.Join(filepath.Dir(rpc.Params.CWD), "rollout-"+id+".jsonl")}
 			_ = os.WriteFile(thread.Path, nil, 0o600)
 			s.threads[id], result["thread"] = thread, thread
@@ -94,8 +101,8 @@ func (s *ReviewServer) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		case "thread/read", "thread/resume":
 			if thread != nil {
 				if rpc.Method == "thread/resume" {
-					thread.client = conn
-					thread.requestInput()
+					thread.clients[conn] = true
+					thread.requestInput(conn)
 				}
 				copy := *thread
 				if !rpc.Params.IncludeTurns {
@@ -104,7 +111,7 @@ func (s *ReviewServer) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 				result["thread"] = copy
 			}
 		case "turn/start":
-			thread.client = conn
+			thread.clients[conn] = true
 			id := fmt.Sprintf("%s-turn-%d", thread.ID, len(thread.Turns)+1)
 			turn := row{"id": id, "status": "inProgress", "items": []row{
 				{"type": "userMessage", "id": id + "-user", "content": rpc.Params.Input},
@@ -117,7 +124,7 @@ func (s *ReviewServer) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 				answers := rpc.Result.Answers["resolution"].Answers
 				if item.question != "" && string(rpc.ID) == fmt.Sprintf("%q", item.requestID) && len(answers) == 1 && answers[0] == "Use the proposed result" {
 					item.question, item.Status = "", row{"type": "active"}
-					_ = conn.WriteJSON(row{"method": "serverRequest/resolved", "params": row{"requestId": item.requestID, "threadId": item.ID}})
+					item.notify(row{"method": "serverRequest/resolved", "params": row{"requestId": item.requestID, "threadId": item.ID}})
 				}
 			}
 		}
@@ -149,7 +156,9 @@ func (s *ReviewServer) controlTurn(w http.ResponseWriter, req *http.Request) {
 	case control.Question != "":
 		thread.question, thread.requestID = control.Question, turn["id"].(string)+"-question"
 		thread.Status = row{"type": "active", "activeFlags": []string{"waitingOnUserInput"}}
-		thread.requestInput()
+		for client := range thread.clients {
+			thread.requestInput(client)
+		}
 	case control.Finish != "":
 		if thread.question != "" || turn["status"] != "inProgress" {
 			http.Error(w, "finish the pending native request first", http.StatusConflict)
@@ -157,14 +166,20 @@ func (s *ReviewServer) controlTurn(w http.ResponseWriter, req *http.Request) {
 		}
 		turn["items"] = append(turn["items"].([]row), row{"type": "agentMessage", "id": "result", "text": control.Finish})
 		turn["status"], thread.Status, thread.UpdatedAt = "completed", row{"type": "idle"}, time.Now().Unix()
-		_ = thread.client.WriteJSON(row{"method": "turn/completed", "params": row{"threadId": thread.ID, "turn": turn}})
+		thread.notify(row{"method": "turn/completed", "params": row{"threadId": thread.ID, "turn": turn}})
 	}
 	_ = json.NewEncoder(w).Encode(thread.Turns)
 }
 
-func (t *reviewThread) requestInput() {
+func (t *reviewThread) notify(message row) {
+	for client := range t.clients {
+		_ = client.WriteJSON(message)
+	}
+}
+
+func (t *reviewThread) requestInput(client *websocket.Conn) {
 	if t.question != "" {
-		_ = t.client.WriteJSON(row{"method": "item/tool/requestUserInput", "id": t.requestID, "params": row{
+		_ = client.WriteJSON(row{"method": "item/tool/requestUserInput", "id": t.requestID, "params": row{
 			"threadId": t.ID, "turnId": t.Turns[len(t.Turns)-1]["id"], "itemId": "choose-resolution",
 			"questions": []row{{"id": "resolution", "question": t.question,
 				"options": []row{{"label": "Use the proposed result"}, {"label": "Keep discussing"}}}},

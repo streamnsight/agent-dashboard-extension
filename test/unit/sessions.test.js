@@ -134,7 +134,7 @@ test('activating the Codex sidebar can establish the bridge before opening the p
     env: { uriScheme: 'vscode', asExternalUri: async uri => uri }
   });
   launcher.sharedCodex = async () => calls.some(([command]) => command === 'chatgpt.openSidebar');
-  assert.equal(await launcher.openManagedPlanningSidebar('pinned-thread', { dataDir: __dirname }), true);
+  assert.equal(await launcher.openManagedCodexSidebar('pinned-thread', { dataDir: __dirname }), true);
   assert.deepEqual(calls, [['chatgpt.openSidebar'], ['vscode.open', 'vscode://openai.chatgpt/local/pinned-thread']]);
 });
 

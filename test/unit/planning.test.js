@@ -73,7 +73,7 @@ function planningWindow({ sidebar = true, action, chat, available = true, worksp
   };
   dashboard.sessions = {
     configuredCodexSidebar: () => true,
-    openManagedPlanningSidebar: async id => { calls.push(['sidebar', id]); return false; },
+    openManagedCodexSidebar: async id => { calls.push(['sidebar', id]); return false; },
     open: async (selected, runtime, options) => { calls.push(['terminal', selected.id, options.terminal]); return true; }
   };
   return { dashboard, project, calls, saved };
@@ -113,7 +113,7 @@ test('board navigation and Planning Chat route to the same registered project an
   assert.deepEqual(calls.slice(-3), [['board', project.id], ['codexPlanningSession', 'pinned'], ['sidebar', 'pinned']]);
   // Navigation can reveal the board even when its optional sidebar is unavailable.
   assert.equal(calls.some(([name]) => name === 'warning' || name === 'terminal'), false);
-  dashboard.sessions.openManagedPlanningSidebar = async id => { calls.push(['ready sidebar', id]); return true; };
+  dashboard.sessions.openManagedCodexSidebar = async id => { calls.push(['ready sidebar', id]); return true; };
   await dashboard.resumeWindowOpen('planning', project.path);
   assert.deepEqual(calls.slice(-2), [['codexPlanningSession', 'pinned'], ['ready sidebar', 'pinned']]);
   assert.equal(requests.size, 0);
@@ -174,7 +174,7 @@ test('a selected window reload reopens the exact pin when the sidebar bridge is 
       await dashboard.planning(project);
       assert.deepEqual(calls.at(-1), ['command', 'workbench.action.reloadWindow']);
       assert.equal(saved.get('planningReload').request.session.id, 'pinned');
-      dashboard.sessions.openManagedPlanningSidebar = async id => { calls.push(['reloaded sidebar', id]); return true; };
+      dashboard.sessions.openManagedCodexSidebar = async id => { calls.push(['reloaded sidebar', id]); return true; };
       await dashboard.watchWindowOpens();
       assert.equal(saved.get('planningReload'), undefined);
       assert.equal(dashboard.context.subscriptions.length > 0, !workspaceFile);
@@ -210,6 +210,79 @@ test('the explicit terminal choice keeps the pinned runner-owned thread', async 
     ['codexPlanningSession', 'pinned'], ['codexPlanningSession', 'pinned'], ['terminal', 'pinned', true]
   ]);
   assert.equal(calls.some(([name]) => name === 'command' || name === 'planning'), false);
+});
+
+test('a failed reviewer sidebar command offers a retry and explicitly resumes the same reviewer in a terminal', async () => {
+  const { dashboard, project, calls } = planningWindow({ action: 'Open in Terminal' });
+  const taskKey = `${project.id}:TEST-01`;
+  const reviewer = { id: 'reviewer', cwd: path.dirname(project.path), agent: 'codex', owned: true };
+  const call = dashboard.runner.call;
+  dashboard.runner.call = async (name, params) => {
+    if (name !== 'watchCodex') return call(name, params);
+    assert.deepEqual(params, { taskKey, sessionId: reviewer.id });
+    calls.push([name, reviewer.id]);
+    return reviewer;
+  };
+  dashboard.sessions.openManagedCodexSidebar = async id => {
+    calls.push(['sidebar', id]);
+    throw new Error('The Codex sidebar command failed.');
+  };
+  dashboard.sessions.open = async (session, _, options) => {
+    assert.deepEqual(session, reviewer);
+    calls.push(['terminal', session.id, options.terminal]);
+    return true;
+  };
+  await dashboard.openReviewSession(project, taskKey, reviewer.id);
+  assert.deepEqual(calls.filter(([name]) => name !== 'resolveProject'), [
+    ['watchCodex', reviewer.id], ['sidebar', reviewer.id],
+    ['error', true, 'The Codex sidebar command failed.', 'Retry', 'Open in Terminal'],
+    ['watchCodex', reviewer.id], ['terminal', reviewer.id, true]
+  ]);
+});
+
+test('review session routing and reload keep the same reviewer in its project window', async () => {
+  const { dashboard, project, calls, saved } = planningWindow({ action: 'Reload Window' });
+  const taskKey = `${project.id}:TEST-01`;
+  const sessionId = 'reviewer';
+  let queued, root;
+  dashboard.projectWindowRoot = async () => root;
+  dashboard.runner.queueWindowOpen = async (kind, directory, request) => {
+    assert.equal(kind, 'review-session');
+    assert.equal(directory, project.path);
+    queued = request;
+  };
+  dashboard.openFolder = async directory => calls.push(['folder', directory]);
+  dashboard.runner.takeWindowOpen = async (kind, directory) => {
+    assert.equal(kind, 'review-session');
+    assert.equal(directory, project.path);
+    const request = queued;
+    queued = undefined;
+    return request;
+  };
+  dashboard.open = async id => calls.push(['board', id]);
+  const call = dashboard.runner.call;
+  dashboard.runner.call = async (name, params) => {
+    if (name !== 'watchCodex') return call(name, params);
+    assert.deepEqual(params, { taskKey, sessionId });
+    return { id: sessionId };
+  };
+  await dashboard.openReviewSession(project, taskKey, sessionId);
+  assert.deepEqual(calls, [['folder', project.path]]);
+  assert.deepEqual(queued, { projectId: project.id, taskKey, sessionId });
+
+  root = project.path;
+  await dashboard.resumeWindowOpen('review-session', root);
+  assert.deepEqual(saved.get('reviewSessionReload'), { path: root, request: { projectId: project.id, taskKey, sessionId } });
+  assert.deepEqual(calls.slice(-4), [
+    ['board', project.id], ['sidebar', sessionId], ['warning', true, 'Reload Window', 'Open in Terminal'],
+    ['command', 'workbench.action.reloadWindow']
+  ]);
+  dashboard.runner.takeWindowOpen = async () => null;
+  dashboard.sessions.openManagedCodexSidebar = async id => { calls.push(['connected sidebar', id]); return true; };
+  await dashboard.watchWindowOpens();
+  await dashboard.watchWindowOpens();
+  assert.equal(saved.get('reviewSessionReload'), undefined);
+  assert.deepEqual(calls.filter(([name]) => name === 'connected sidebar' || name === 'terminal'), [['connected sidebar', sessionId]]);
 });
 
 test('a connection failure offers a persistent retry of the same pinned thread', async () => {
