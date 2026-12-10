@@ -456,7 +456,8 @@ func (e *Engine) resumeApprovalRepair(ctx context.Context, claim Run) (string, e
 	if details.Session.Status == SessionActive || details.Session.Status == SessionWaiting || len(details.Requests) != 0 {
 		return "", &HoldError{Kind: "session", Reason: "Finish the current turn in the original session"}
 	}
-	if proof := run.currentProjectReview(); repair.Failure.ProjectReviewID != "" && run.Agent == CodexAgent &&
+	codex, native := provider.(*Codex)
+	if proof := run.currentProjectReview(); repair.Failure.ProjectReviewID != "" && native &&
 		proof != nil && proof.WorkerTurn != "" && details.Session.TurnID != proof.WorkerTurn {
 		return "", errRepairResultChanged
 	}
@@ -489,7 +490,7 @@ func (e *Engine) resumeApprovalRepair(ctx context.Context, claim Run) (string, e
 			return nil
 		})
 	}}
-	if codex, ok := provider.(*Codex); ok {
+	if native {
 		return codex.replyTurn(ctx, *session, reply)
 	}
 	return "", provider.Reply(ctx, *session, reply)
