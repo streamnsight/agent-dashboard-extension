@@ -54,8 +54,8 @@ test('a runner-owned Codex thread reuses its terminal on the original App Server
   const launcher = createLauncher(vscode);
   const session = { id: 'original-thread', agent: 'codex', launcher: 'codex-app-server', owned: true, status: 'waiting', cwd: '/task/worktree' };
   const runtime = { codex: '/bin/codex', codexSocket: '/runner/codex.sock' };
-  assert.equal(await launcher.open(session, runtime, { card: true }), false);
-  assert.equal(await launcher.open(session, runtime, { card: true, terminal: true }), true);
+  assert.equal(await launcher.open(session, runtime, { sidebar: true }), false);
+  assert.equal(await launcher.open(session, runtime, { terminal: true }), true);
   assert.equal(await createLauncher(vscode).open({ ...session, status: 'active' }, runtime), true);
   assert.equal(terminals.length, 1);
   const launch = terminals[0].creationOptions;
@@ -63,6 +63,11 @@ test('a runner-owned Codex thread reuses its terminal on the original App Server
   assert.equal(launch.shellPath, runtime.codex);
   assert.equal(launch.cwd, session.cwd);
   assert.equal(launch.location.viewColumn, -2);
+  launcher.openManagedCodexSidebar = async (id, server) => {
+    assert.deepEqual([id, server], [session.id, runtime]);
+    return true;
+  };
+  assert.equal(await launcher.open(session, runtime, { planning: true, sidebar: true }), true);
   assert.equal(reveals, 2);
 });
 
@@ -79,7 +84,8 @@ test('a saved Codex CLI planning chat resumes by ID in its original directory', 
   const runtime = { codex: process.execPath };
   const planning = { planning: true };
   assert.equal(await launcher.open({ ...session, status: 'active' }, runtime, planning), false);
-  assert.equal(await launcher.open(session, runtime, planning), true);
+  assert.equal(await launcher.open(session, runtime, { ...planning, sidebar: true }), false);
+  assert.equal(await launcher.open(session, runtime, { ...planning, terminal: true }), true);
   assert.deepEqual(launches.map(({ shellArgs, cwd }) => ({ shellArgs, cwd })), [{ shellArgs: ['resume', session.id], cwd: session.cwd }]);
 });
 
@@ -138,7 +144,7 @@ test('activating the Codex sidebar can establish the bridge before opening the p
   assert.deepEqual(calls, [['chatgpt.openSidebar'], ['vscode.open', 'vscode://openai.chatgpt/local/pinned-thread']]);
 });
 
-test('a runner-owned Codex review falls back to board details while native IDE chats open in the sidebar', async () => {
+test('managed sessions wait for the shared bridge while saved native IDE chats can open in the sidebar', async () => {
   const calls = [];
   const launcher = createLauncher({
     window: { onDidCloseTerminal: () => ({ dispose() {} }), createTerminal: () => assert.fail('opened a terminal') },
@@ -149,10 +155,10 @@ test('a runner-owned Codex review falls back to board details while native IDE c
   });
   const session = { id: 'original-thread', agent: 'codex' };
   for (const status of ['idle', 'done', 'failed', 'waiting']) {
-    assert.equal(await launcher.open({ ...session, owned: true, status }, {}, { card: true }), false);
+    assert.equal(await launcher.open({ ...session, owned: true, status }, {}, { sidebar: true }), false);
   }
   assert.deepEqual(calls, []);
-  assert.equal(await launcher.open({ ...session, launcher: 'codex-vscode', status: 'idle' }, {}, { card: true }), true);
+  assert.equal(await launcher.open({ ...session, launcher: 'codex-vscode', status: 'idle' }, {}, { sidebar: true }), true);
   assert.deepEqual(calls, [
     ['chatgpt.openSidebar'], ['vscode.open', 'vscode://openai.chatgpt/local/original-thread?windowId=2']
   ]);
@@ -167,13 +173,37 @@ test('managed task cards open the exact thread only when this window shares its 
     env: { uriScheme: 'vscode', asExternalUri: async uri => uri + '?windowId=3' }
   });
   const session = { id: 'managed-thread', agent: 'codex', owned: true, status: 'active' };
-  assert.equal(await launcher.open(session, {}, { card: true }), false);
+  assert.equal(await launcher.open(session, {}, { sidebar: true }), false);
   launcher.sharedCodex = async runtime => runtime.codexSocket === '/shared/codex.sock';
-  const watchCodex = async () => calls.push(['watch', session.id]);
-  assert.equal(await launcher.open(session, { codexSocket: '/shared/codex.sock' }, { card: true, watchCodex }), true);
+  assert.equal(await launcher.open(session, { codexSocket: '/shared/codex.sock' }, { sidebar: true }), true);
   assert.deepEqual(calls, [
-    ['watch', 'managed-thread'], ['chatgpt.openSidebar'], ['vscode.open', 'vscode://openai.chatgpt/local/managed-thread?windowId=3']
+    ['chatgpt.openSidebar'], ['vscode.open', 'vscode://openai.chatgpt/local/managed-thread?windowId=3']
   ]);
+});
+
+test('an outside live Codex IDE thread can only use its original context, and Terminal never starts a second client', async () => {
+  const calls = [];
+  const cwd = require('node:fs').realpathSync(__dirname);
+  const launcher = createLauncher({
+    window: { onDidCloseTerminal: () => ({ dispose() {} }), createTerminal: () => assert.fail('opened a competing terminal') },
+    workspace: { workspaceFolders: [{ uri: { fsPath: cwd, scheme: 'file' } }] },
+    extensions: { getExtension: () => true },
+    commands: { executeCommand: async (...args) => calls.push(args) },
+    Uri: { parse: uri => uri },
+    env: { uriScheme: 'vscode', asExternalUri: async uri => uri }
+  });
+  const session = { id: 'outside-thread', agent: 'codex', launcher: 'codex-vscode', status: 'active', cwd };
+  const runtime = { codex: process.execPath };
+  assert.equal(await launcher.open({ ...session, cwd: path.dirname(cwd) }, runtime, { sidebar: true }), false);
+  assert.equal(await launcher.open(session, runtime, { sidebar: true }), true);
+  for (const state of [{ status: 'active' }, { status: 'waiting' }, { status: 'unknown', fromHook: true },
+    { status: 'unknown', input: { question: 'Waiting for a reply' } }]) {
+    const live = { ...session, ...state };
+    assert.equal(launcher.canOpenCodexTerminal(live), false);
+    assert.equal(await launcher.open(live, runtime, { terminal: true }), false);
+    assert.equal(await launcher.open({ ...live, launcher: 'codex-cli' }, runtime, { sidebar: true }), false);
+  }
+  assert.deepEqual(calls, [['chatgpt.openSidebar'], ['vscode.open', 'vscode://openai.chatgpt/local/outside-thread']]);
 });
 
 test('the same Claude terminal stays open when inventory reports the full session ID', async () => {

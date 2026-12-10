@@ -23,6 +23,12 @@ function supportsClaudeWorktreeLinks(version) {
   return major > 2 || (major === 2 && (minor > 1 || (minor === 1 && patch >= 300)));
 }
 
+function outsideCodexMayBeLive(session, { planning } = {}) {
+  const savedPlanningChat = planning && !session.fromHook;
+  return ['active', 'waiting'].includes(session.status) || !!session.input?.question ||
+    (!savedPlanningChat && !['idle', 'done', 'failed'].includes(session.status));
+}
+
 class Sessions {
   constructor(context) {
     this.terminals = new Map();
@@ -46,9 +52,9 @@ class Sessions {
 
   async open(session, runtime, options = {}) {
     if (!session?.id) return false;
-    const live = ['active', 'waiting'].includes(session.status);
+    const live = session.agent === 'codex' ? outsideCodexMayBeLive(session, options) : ['active', 'waiting'].includes(session.status);
     let cwd = session.cwd;
-    if (options.planning) {
+    if (options.planning && !options.sidebar) {
       const key = `${session.agent}:${session.id}`;
       const terminal = this.terminals.get(key) || vscode.window.terminals?.find(candidate => {
         const launch = candidate.creationOptions;
@@ -59,47 +65,40 @@ class Sessions {
         terminal.show();
         return true;
       }
-      if (cwd && session.launcher?.endsWith('-vscode')) {
-        cwd = await fs.realpath(cwd).catch(() => cwd);
-        if (live && !workspaceContains(cwd)) return false;
-      }
+    }
+    if (session.launcher?.endsWith('-vscode') && (options.sidebar || (options.planning && cwd))) {
+      cwd = cwd && await fs.realpath(cwd).catch(() => cwd);
+      if (live && !workspaceContains(cwd)) return false;
     }
     if (session.agent === 'codex') {
       if (session.owned) {
-        if (!options.terminal) {
-          if (await this.sharedCodex(runtime)) {
-            await options.watchCodex?.();
-            return this.codexSidebar(session.id);
-          }
-          if (options.card) return false;
-        }
+        if (options.sidebar) return this.openManagedCodexSidebar(session.id, runtime);
+        if (!options.terminal && await this.sharedCodex(runtime)) return this.codexSidebar(session.id);
         return this.codexTerminal(session, runtime.codex, options, runtime.codexSocket);
       }
-      if (!options.terminal && vscode.extensions?.getExtension('openai.chatgpt') &&
-          (session.launcher === 'codex-vscode' || (options.planning && !live && !session.fromHook && session.launcher !== 'codex-daemon'))) {
+      const savedChat = !live && session.launcher !== 'codex-daemon' && (options.sidebar || (options.planning && !session.fromHook));
+      if (!options.terminal && vscode.extensions?.getExtension('openai.chatgpt') && (session.launcher === 'codex-vscode' || savedChat)) {
         try {
           return await this.codexSidebar(session.id);
         } catch (error) {
-          if (!options.planning || live) throw error;
+          if (options.sidebar || !options.planning || live) throw error;
         }
       }
       if (session.launcher === 'codex-daemon') {
+        if (options.sidebar) return false;
         const endpoint = runtime.codexDaemonSocket && await fs.realpath(runtime.codexDaemonSocket).catch(() => null);
         if (endpoint && await fs.stat(endpoint).then(info => info.isSocket(), () => false)) {
           return this.codexTerminal(session, runtime.codex, options, endpoint);
         }
-        if (options.planning) throw new Error('The Codex daemon connection is unavailable.');
+        if (options.planning || options.terminal) throw new Error('The Codex daemon connection is unavailable.');
       }
       if (!options.terminal && session.launcher === 'codex-desktop') {
         const uri = vscode.Uri.parse(`codex://threads/${encodeURIComponent(session.id)}`);
         if (await vscode.env.openExternal(uri)) return true;
       }
-      // Commencing a second client for an outside live Codex CLI thread can contend with the original.
-      if (live) return false;
-      if (options.terminal || ['done', 'failed', 'idle'].includes(session.status) || (options.planning && !session.fromHook)) {
-        return this.codexTerminal(session, runtime.codex, options);
-      }
-      return false;
+      // A second client can contend with an outside thread whose activity is live or unconfirmed.
+      if (live || options.sidebar) return false;
+      return this.codexTerminal(session, runtime.codex, options);
     }
     if (session.agent === 'claude') {
       if (session.launcher === 'claude-new') {
@@ -136,6 +135,10 @@ class Sessions {
       return this.terminal(session, runtime.claude, args);
     }
     return false;
+  }
+
+  canOpenCodexTerminal(session, options) {
+    return session.owned || session.launcher === 'codex-daemon' || !outsideCodexMayBeLive(session, options);
   }
 
   async sharedCodex(runtime) {
@@ -179,6 +182,7 @@ class Sessions {
 
   async codexTerminal(session, executable, options, endpoint) {
     const remote = session.owned || endpoint !== undefined;
+    if (remote && !endpoint) throw new Error('The Codex App Server socket is unavailable.');
     if (options.planning) {
       if (!session.cwd || !path.isAbsolute(session.cwd) ||
           !await fs.stat(session.cwd).then(info => info.isDirectory(), () => false) ||
@@ -189,7 +193,7 @@ class Sessions {
           !await fs.access(executable, constants.X_OK).then(() => true, () => false)) {
         throw new Error(`The configured Codex executable is unavailable${executable ? ` (${executable})` : ''}. Check Agent Dashboard settings.`);
       }
-      if (remote && (!endpoint || !await fs.stat(endpoint).then(info => info.isSocket(), () => false))) {
+      if (remote && !await fs.stat(endpoint).then(info => info.isSocket(), () => false)) {
         throw new Error('The Codex App Server socket is unavailable.');
       }
     }

@@ -11,30 +11,43 @@ const { compileFunction } = require('node:vm');
 
 const filename = require.resolve('../../extension/extension');
 const loadDashboard = compileFunction(fs.readFileSync(filename, 'utf8') + '\nreturn Dashboard;', ['require', 'module'], { filename });
+const sessionsFilename = require.resolve('../../extension/sessions');
+const loadSessions = compileFunction(fs.readFileSync(sessionsFilename, 'utf8'), ['require', 'module'], { filename: sessionsFilename });
 
-function planningWindow({ sidebar = true, action, chat, available = true, workspaceFile } = {}) {
+function planningWindow({ sidebar = true, action, chat, available = true, workspaceFile, preference } = {}) {
   const project = { id: 'project', name: 'Project', path: fs.realpathSync(__dirname), planningAgent: 'codex', planningSession: 'pinned' };
   const dataDirectory = path.join(project.path, 'dashboard-data');
   const session = id => ({ id, agent: 'codex', owned: true, cwd: project.path });
   const calls = [];
   const saved = new Map();
   const disposable = { dispose() {} };
+  const setting = { globalValue: preference, workspaceValue: 'terminal' };
+  const respond = actions => {
+    if (!actions.includes(action)) return;
+    const choice = action;
+    action = undefined;
+    return choice;
+  };
   const vscode = {
     extensions: { getExtension: () => sidebar },
     workspace: {
       workspaceFile: workspaceFile && { scheme: 'file', fsPath: path.join(dataDirectory, workspaceFile) },
       workspaceFolders: [{ uri: { scheme: 'file', fsPath: project.path } }],
+      getConfiguration(section) {
+        assert.equal(section, 'agentDashboard');
+        return { inspect: key => { assert.equal(key, 'openCodexSessionsIn'); return setting; } };
+      },
       createFileSystemWatcher: () => ({ onDidCreate: () => disposable, onDidChange: () => disposable })
     },
     RelativePattern: class {},
     window: {
       showWarningMessage: async (message, options, ...actions) => {
         calls.push(['warning', options.modal, ...actions]);
-        return action;
+        return respond(actions);
       },
       showErrorMessage: async (message, options, ...actions) => {
         calls.push(['error', options.modal, options.detail, ...actions]);
-        return action;
+        return respond(actions);
       },
       showQuickPick: async items => {
         calls.push(['picker', ...items.map(item => item.label)]);
@@ -73,12 +86,151 @@ function planningWindow({ sidebar = true, action, chat, available = true, worksp
     }
   };
   dashboard.sessions = {
+    canOpenCodexTerminal: session => session.owned,
     configuredCodexSidebar: () => true,
     openManagedCodexSidebar: async id => { calls.push(['sidebar', id]); return false; },
-    open: async (selected, runtime, options) => { calls.push(['terminal', selected.id, options.terminal]); return true; }
+    async open(selected, runtime, options) {
+      if (options.sidebar) return this.openManagedCodexSidebar(selected.id, runtime);
+      calls.push(['terminal', selected.id, options.terminal]);
+      return true;
+    }
   };
-  return { dashboard, project, calls, saved };
+  return { dashboard, project, calls, saved, setting, vscode };
 }
+
+test('session placement is a native User setting and is read when each action opens', async () => {
+  const contribution = require('../../package.json').contributes.configuration.properties['agentDashboard.openCodexSessionsIn'];
+  assert.equal(contribution.scope, 'application');
+  assert.equal(contribution.default, 'sidebar');
+  assert.deepEqual(contribution.enum, ['sidebar', 'terminal']);
+  assert.deepEqual(contribution.enumItemLabels, ['Codex Sidebar', 'Terminal']);
+
+  const { dashboard, project, setting } = planningWindow();
+  const worktree = path.dirname(project.path);
+  const worker = { id: 'saved-worker', agent: 'codex', owned: true, cwd: worktree };
+  const reviewer = { ...worker, id: 'saved-reviewer', cwd: project.path };
+  const task = { key: `${project.id}:TEST-01`, projectId: project.id, runId: 'run' };
+  const run = { id: task.runId, agent: 'codex', sessionId: worker.id, worktree };
+  const connection = { projectId: project.id, panel: {}, state: {
+    projects: { [project.id]: project }, tasks: { [task.key]: task }, runs: { [run.id]: run }, sessions: { [`codex:${worker.id}`]: worker }
+  } };
+  const rpc = dashboard.runner.call;
+  dashboard.runner.call = async (name, params) => {
+    if (name !== 'watchCodex') return rpc(name, params);
+    assert.equal(params.taskKey, task.key);
+    if (!params.sessionId) return worker;
+    assert.equal(params.sessionId, reviewer.id);
+    return reviewer;
+  };
+  dashboard.open = async id => assert.equal(id, project.id);
+  const launches = [];
+  dashboard.sessions.open = async (session, runtime, { terminal, sidebar }) => {
+    assert.equal(Boolean(terminal) !== Boolean(sidebar), true);
+    launches.push([session.id, session.cwd, terminal ? 'terminal' : 'sidebar']);
+    return true;
+  };
+
+  for (const placement of ['sidebar', 'terminal']) {
+    setting.globalValue = placement === 'sidebar' ? undefined : placement;
+    await dashboard.onMessage(connection, { type: 'session', taskKey: task.key });
+    await dashboard.onMessage(connection, { type: 'reviewSession', taskKey: task.key, sessionId: reviewer.id });
+    await dashboard.onMessage(connection, { type: 'planning', projectId: project.id });
+    await dashboard.showProjectBoard(project);
+    assert.deepEqual(launches.splice(0), [
+      [worker.id, worktree, placement], [reviewer.id, reviewer.cwd, placement],
+      ['pinned', project.path, placement], ['pinned', project.path, placement]
+    ]);
+  }
+  setting.globalValue = 'sidebar';
+  await dashboard.onMessage(connection, { type: 'session', taskKey: task.key, terminal: true });
+  assert.deepEqual(launches, [[worker.id, worktree, 'terminal']]);
+});
+
+function outsideCodexCard({ preference, sidebar = true, launcher = 'codex-cli', boardStatus = 'idle' } = {}) {
+  const { dashboard, project, setting, vscode } = planningWindow({ preference, sidebar });
+  const session = { id: 'outside-thread', agent: 'codex', launcher, status: boardStatus, cwd: project.path };
+  const sessionKey = `codex:${session.id}`;
+  const task = { key: `${project.id}:TEST-01`, projectId: project.id, runId: 'run' };
+  const run = { id: task.runId, agent: 'codex', sessionId: session.id, imported: true };
+  const connection = { projectId: project.id, panel: {}, state: {
+    projects: { [project.id]: project }, tasks: { [task.key]: task }, runs: { [run.id]: run }, sessions: { [sessionKey]: session }
+  } };
+  const result = { terminals: [], sidebar: [], drawers: [] };
+  const inventory = { sessions: connection.state.sessions, reads: 0 };
+  vscode.ViewColumn = { Beside: -2 };
+  vscode.Uri = { parse: uri => uri };
+  vscode.env = { uriScheme: 'vscode', asExternalUri: async uri => uri };
+  vscode.commands.executeCommand = async (command, uri) => {
+    if (command === 'vscode.open') result.sidebar.push(uri);
+  };
+  vscode.window.onDidCloseTerminal = () => ({ dispose() {} });
+  vscode.window.createTerminal = ({ shellArgs, cwd }) => {
+    result.terminals.push({ shellArgs, cwd });
+    return { show() {} };
+  };
+  dashboard.runner.call = async (action, params) => {
+    assert.equal(action, 'board');
+    assert.equal(params.projectId, project.id);
+    inventory.reads++;
+    return { sessions: inventory.sessions };
+  };
+  dashboard.runner.health = async () => ({ codex: '/fixture/codex' });
+  dashboard.showDetails = async (_connection, taskKey) => result.drawers.push(taskKey);
+  const module = { exports: {} };
+  loadSessions(name => name === 'vscode' ? vscode : require(name), module);
+  dashboard.sessions = new module.exports.Sessions({ subscriptions: [] });
+  const open = terminal => dashboard.onMessage(connection, { type: 'session', taskKey: task.key, terminal });
+  return { open, task, session, sessionKey, result, inventory, setting, vscode };
+}
+
+test('an outside Codex card checks the original thread before its first launch', async t => {
+  const cases = [
+    { name: 'Terminal preference with an IDE thread that became active', preference: 'terminal', launcher: 'codex-vscode', status: 'active', expect: 'details' },
+    { name: 'explicit terminal override with a CLI thread that became active', terminal: true, status: 'active', expect: 'details' },
+    { name: 'Sidebar with an unconfirmed CLI thread', boardStatus: 'unknown', status: 'unknown', expect: 'details' },
+    { name: 'Terminal with an unconfirmed CLI thread', preference: 'terminal', status: 'unknown', expect: 'details' },
+    { name: 'Sidebar with an active IDE thread in its original workspace', launcher: 'codex-vscode', status: 'active', expect: 'sidebar' },
+    { name: 'Terminal with a CLI thread confirmed idle', preference: 'terminal', boardStatus: 'unknown', status: 'idle', expect: 'terminal' },
+    { name: 'Sidebar with a CLI thread confirmed idle', boardStatus: 'unknown', status: 'idle', expect: 'sidebar' },
+    { name: 'Terminal with a removed thread', preference: 'terminal', expect: 'details' }
+  ];
+  for (const fixture of cases) {
+    await t.test(fixture.name, async () => {
+      const { open, task, session, sessionKey, result, inventory } = outsideCodexCard(fixture);
+      inventory.sessions = { 'codex:replacement': { ...session, id: 'replacement' } };
+      if (fixture.status) inventory.sessions[sessionKey] = { ...session, status: fixture.status };
+      await open(fixture.terminal);
+      assert.deepEqual(result, {
+        terminals: fixture.expect === 'terminal' ? [{ shellArgs: ['resume', session.id], cwd: session.cwd }] : [],
+        sidebar: fixture.expect === 'sidebar' ? [`vscode://openai.chatgpt/local/${session.id}`] : [],
+        drawers: fixture.expect === 'details' ? [task.key] : []
+      });
+      assert.equal(inventory.reads, 1);
+    });
+  }
+});
+
+test('outside Codex recovery rechecks the original thread after the owner chooses an action', async t => {
+  for (const [choice, status] of [['Open in Terminal', 'idle'], ['Open in Terminal', 'active'],
+    ['Retry', 'active'], ['Open in Terminal', undefined]]) {
+    await t.test(`${choice} with the thread ${status || 'missing'}`, async () => {
+      const { open, task, session, sessionKey, result, inventory, setting, vscode } = outsideCodexCard({ sidebar: false });
+      vscode.window.showErrorMessage = async (_message, { modal }, ...actions) => {
+        assert.equal(modal, true);
+        assert.deepEqual(actions, ['Retry', 'Open in Terminal']);
+        // The runner observes the change before the board's next periodic refresh.
+        inventory.sessions = { 'codex:replacement': { ...session, id: 'replacement' } };
+        if (status) inventory.sessions[sessionKey] = { ...session, status };
+        if (choice === 'Retry') setting.globalValue = 'terminal';
+        return choice;
+      };
+      await open();
+      assert.deepEqual(result.terminals, status === 'idle' ? [{ shellArgs: ['resume', session.id], cwd: session.cwd }] : []);
+      assert.deepEqual(result.drawers, status === 'idle' ? [] : [task.key]);
+      assert.equal(inventory.reads, 1);
+    });
+  }
+});
 
 test('a separate Codex server offers reload and an explicit terminal choice', async () => {
   const { dashboard, project, calls, saved } = planningWindow();
@@ -228,10 +380,10 @@ test('a failed reviewer sidebar command offers a retry and explicitly resumes th
     calls.push(['sidebar', id]);
     throw new Error('The Codex sidebar command failed.');
   };
-  dashboard.sessions.open = async (session, _, options) => {
+  const open = dashboard.sessions.open.bind(dashboard.sessions);
+  dashboard.sessions.open = async (session, runtime, options) => {
     assert.deepEqual(session, reviewer);
-    calls.push(['terminal', session.id, options.terminal]);
-    return true;
+    return open(session, runtime, options);
   };
   await dashboard.openReviewSession(project, taskKey, reviewer.id);
   assert.deepEqual(calls.filter(([name]) => name !== 'resolveProject'), [
@@ -265,7 +417,7 @@ test('review session routing and reload keep the same reviewer in its project wi
   dashboard.runner.call = async (name, params) => {
     if (name !== 'watchCodex') return call(name, params);
     assert.deepEqual(params, { taskKey, sessionId });
-    return { id: sessionId };
+    return { id: sessionId, agent: 'codex', owned: true, cwd: project.path };
   };
   await dashboard.openReviewSession(project, taskKey, sessionId);
   assert.deepEqual(calls, [['folder', project.path]]);
@@ -286,7 +438,62 @@ test('review session routing and reload keep the same reviewer in its project wi
   assert.deepEqual(calls.filter(([name]) => name === 'connected sidebar' || name === 'terminal'), [['connected sidebar', sessionId]]);
 });
 
-test('a connection failure offers a persistent retry of the same pinned thread', async () => {
+test('a Global Board worker link opens in the owning project and rejects a changed worker ID', async () => {
+  const { dashboard, project, calls } = planningWindow({ action: 'Open in Terminal' });
+  const task = { key: `${project.id}:TEST-01`, projectId: project.id, runId: 'run' };
+  const worker = { id: 'worker', agent: 'codex', owned: true, cwd: path.dirname(project.path) };
+  const run = { id: task.runId, agent: 'codex', sessionId: worker.id, worktree: worker.cwd };
+  const connection = { projectId: '', panel: {}, state: {
+    projects: { [project.id]: project }, tasks: { [task.key]: task }, runs: { [run.id]: run }, sessions: { [`codex:${worker.id}`]: worker }
+  } };
+  let queued, root;
+  dashboard.projectWindowRoot = async () => root;
+  dashboard.runner.queueWindowOpen = async (kind, directory, request) => {
+    assert.deepEqual([kind, directory], ['worker-session', project.path]);
+    queued = request;
+  };
+  dashboard.openFolder = async directory => calls.push(['folder', directory]);
+  await dashboard.onMessage(connection, { type: 'session', taskKey: task.key });
+  assert.deepEqual(calls, [['folder', project.path]]);
+  assert.deepEqual(queued, { taskKey: task.key, sessionId: worker.id, terminal: false, projectId: project.id });
+
+  let current = worker;
+  const rpc = dashboard.runner.call;
+  dashboard.runner.call = async (name, params) => {
+    if (name !== 'watchCodex') return rpc(name, params);
+    assert.deepEqual(params, { taskKey: task.key });
+    return current;
+  };
+  dashboard.runner.takeWindowOpen = async () => queued;
+  dashboard.open = async id => calls.push(['board', id]);
+  let sidebarReady = true;
+  dashboard.sessions.open = async (session, runtime, { sidebar, terminal }) => {
+    assert.deepEqual(session, worker);
+    assert.equal(Boolean(sidebar) !== Boolean(terminal), true);
+    calls.push([sidebar ? 'sidebar' : 'terminal', session.id]);
+    return terminal || sidebarReady;
+  };
+  root = project.path;
+  await dashboard.resumeWindowOpen('worker-session', root);
+  assert.deepEqual(calls.slice(-2), [['board', project.id], ['sidebar', worker.id]]);
+  current = { ...worker, id: 'replacement' };
+  await dashboard.resumeWindowOpen('worker-session', root);
+  assert.deepEqual(calls.at(-1), ['error', true, 'The saved worker session changed. Reopen the current session from the board.', 'Retry']);
+
+  current = worker;
+  root = run.worktree;
+  calls.length = 0;
+  await dashboard.onMessage(connection, { type: 'session', taskKey: task.key });
+  assert.deepEqual(calls, [['resolveProject', undefined], ['sidebar', worker.id]]);
+
+  sidebarReady = false;
+  dashboard.sessions.configuredCodexSidebar = () => false;
+  await dashboard.onMessage(connection, { type: 'session', taskKey: task.key });
+  assert.deepEqual(calls.slice(-3), [['warning', true, 'Connect Sidebar', 'Open in Terminal'],
+    ['resolveProject', undefined], ['terminal', worker.id]]);
+});
+
+test('a planning connection failure retries the same pin and a missing sidebar offers an explicit terminal', async () => {
   const { dashboard, project, calls } = planningWindow({ sidebar: false, action: 'Retry' });
   const call = dashboard.runner.call;
   let attempt = 0;
@@ -300,12 +507,12 @@ test('a connection failure offers a persistent retry of the same pinned thread',
   await dashboard.planning(project);
   assert.deepEqual(calls.filter(([name]) => name !== 'resolveProject'), [
     ['codexPlanningSession', 'pinned'], ['error', true, 'The Codex App Server could not start.', 'Retry'],
-    ['codexPlanningSession', 'pinned'], ['terminal', 'pinned', false]
+    ['codexPlanningSession', 'pinned'], ['error', true, 'The Codex extension is unavailable in this window.', 'Retry', 'Open in Terminal']
   ]);
 });
 
 test('the board sends the bundled guide and owner question once when a new Codex chat opens', async () => {
-  const { dashboard, project, calls } = planningWindow({ sidebar: false, action: 'Retry' });
+  const { dashboard, project, calls } = planningWindow({ sidebar: false, action: 'Retry', preference: 'terminal' });
   delete project.planningSession;
   delete dashboard.planningInstructions;
   dashboard.context.extensionPath = path.resolve(__dirname, '../..');
@@ -334,7 +541,7 @@ test('the board sends the bundled guide and owner question once when a new Codex
   assert.match(instructions, /What would you like this project to accomplish\?/);
   assert.equal(reads, 3);
   assert.deepEqual(calls.filter(([name]) => name === 'terminal'), [
-    ['terminal', 'new-planning-chat', false], ['terminal', 'new-planning-chat', false]
+    ['terminal', 'new-planning-chat', true], ['terminal', 'new-planning-chat', true]
   ]);
 });
 
@@ -346,12 +553,12 @@ test('opening Planning Chat continues a pending Codex setup', async () => {
 });
 
 test('a missing pin presents an explicit replacement choice before changing the pin', async () => {
-  const { dashboard, project, calls } = planningWindow({ sidebar: false, available: false, action: 'Choose Chat', chat: 'existing' });
+  const { dashboard, project, calls } = planningWindow({ sidebar: false, available: false, action: 'Choose Chat', chat: 'existing', preference: 'terminal' });
   await dashboard.planning(project);
   assert.deepEqual(calls.filter(([name]) => ['error', 'picker', 'planning', 'terminal'].includes(name)), [
     ['error', true, 'The pinned Codex chat pinned is unavailable.', 'Retry', 'Choose Chat'],
     ['picker', 'existing', 'Start a new planning chat'],
     ['planning', 'existing'],
-    ['terminal', 'existing', false]
+    ['terminal', 'existing', true]
   ]);
 });

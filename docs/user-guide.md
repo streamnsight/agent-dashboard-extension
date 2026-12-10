@@ -14,7 +14,7 @@ Licensed under the Universal Permissive License v 1.0 as shown at http://oss.ora
 
 **Planning Chat** opens the project folder in VS Code and returns to its pinned conversation. If the saved Codex chat is unavailable, **Choose Chat** lets you open an existing conversation or start a new one. For a live chat owned by another client, the dashboard opens that conversation where supported or shows its original client, working directory, and session ID.
 
-Click a project name on the Global Board to open or focus its folder window. Its Project Board opens in the editor alongside the pinned Codex Planning Chat when the Codex sidebar is available. On either board, use **More → Open Plan** to read the selected project's `PLAN.md` in VS Code's Markdown preview or **More → Edit Plan** to open the source. From the Project Board, click **View All Projects** or run **Agent Dashboard: View All Projects** from the Command Palette.
+Click a project name on the Global Board to open or focus its folder window. The Project Board opens in the editor. When available, the pinned Codex Planning Chat opens in your preferred destination. On either board, use **More → Open Plan** to read the selected project's `PLAN.md` in VS Code's Markdown preview or **More → Edit Plan** to open the source. From the Project Board, click **View All Projects** or run **Agent Dashboard: View All Projects** from the Command Palette.
 
 The runner starts as a separate local process and keeps dispatching while VS Code is closed and the computer is awake. All VS Code windows for the same user reconnect to the runner. Use **Agent Dashboard: Stop Runner** to stop the scheduler.
 
@@ -56,7 +56,9 @@ Managed Claude workers use the native login with optional user, project, and loc
 
 If a managed Claude session reports a usage limit, its card shows the reason in **Review** and new Claude tasks stay in **TODO**. You can retry in the original session. The runner starts queued Claude work again after it observes a new response from that session.
 
-On macOS and Linux, use **Agent Dashboard: Connect or Disconnect Codex Sidebar** to open managed Codex cards in the native sidebar beside the board. It uses the official extension's experimental CLI setting, which applies to VS Code windows as they reload. The runner and sidebar then share one Codex App Server. A reply in Codex continues the original thread, moves its card to **In Progress**, and counts toward its recorded usage. Run the same command to restore your previous Codex CLI setting. On Windows, use **Open in Terminal** or **Review** for managed Codex cards.
+In VS Code User settings, **Agent Dashboard: Open Codex Sessions In** controls where worker, reviewer, and Planning Chat sessions open. **Codex Sidebar** is the default. Select **Terminal** to resume them in the integrated terminal. If the sidebar cannot open a managed session, Agent Dashboard offers a connection or retry option and **Open in Terminal** for that session. On Windows, select **Terminal** for managed Codex sessions.
+
+On macOS and Linux, **Agent Dashboard: Connect or Disconnect Codex Sidebar** uses the official extension's experimental CLI setting to share a Codex App Server with the runner. VS Code windows pick up the setting as they reload. A reply continues the original thread, moves its card to **In Progress**, and counts toward its recorded usage. Run the same command to restore your previous Codex CLI setting.
 
 Use a card's **Review** action for history, changed files, tests, pending requests, and final acceptance. **Open in Terminal** connects to the same Codex thread and reuses the terminal in that window. Discovered Codex IDE conversations link to their Codex sidebar. Claude Code background jobs open through `claude attach`. For Claude Code worktree trust, use **Open Claude Code to Trust Worktree**, accept native workspace trust, and retry the task.
 
@@ -80,7 +82,7 @@ When publishing a plan that includes work completed earlier, open its queued car
 
 ## Local discovery and storage
 
-Claude Code discovery uses its Agent View inventory. The dashboard reads saved Codex threads and checks any running local Codex daemon for live sessions. A card discovered on that daemon opens the original session in the Codex terminal beside the board. **Agent Dashboard: Set Up Codex Discovery** generates optional lifecycle hooks for Codex clients that use another server. Merge the entries into your hooks configuration and review and trust the commands in Codex. In the VS Code window where a Codex chat started, clicking the card can reopen that live chat in the sidebar. Available history is shown with an unknown status when live activity cannot be confirmed. [Codex hooks configuration](https://learn.chatgpt.com/docs/hooks#where-codex-looks-for-hooks)
+Claude Code discovery uses its Agent View inventory. The dashboard reads saved Codex threads and checks any running local Codex daemon for live sessions. Terminal opens sessions discovered on that daemon through the original connection. **Agent Dashboard: Set Up Codex Discovery** generates optional lifecycle hooks for Codex clients that use another server. Merge the entries into your hooks configuration and review and trust the commands in Codex. In the VS Code window where a Codex chat started, clicking the card can reopen that live chat in the sidebar. Available history is shown with an unknown status when live activity cannot be confirmed. [Codex hooks configuration](https://learn.chatgpt.com/docs/hooks#where-codex-looks-for-hooks)
 
 When discovery hooks observe a chat from the Codex desktop app, clicking its card opens that chat in the app. [Codex desktop thread links](https://learn.chatgpt.com/docs/app/commands#chats)
 

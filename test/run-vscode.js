@@ -217,6 +217,7 @@ async function main() {
         await fs.writeFile(path.join(userData, 'User', 'settings.json'), JSON.stringify({
           'agentDashboard.codexExecutable': codexExecutable,
           'agentDashboard.claudeExecutable': claude,
+          ...(planningChat && { 'agentDashboard.openCodexSessionsIn': 'terminal' }),
           ...(reviewRecovery && { 'agentDashboard.requireReviewOfFinishedWork': false }),
           'workbench.startupEditor': 'none', 'telemetry.telemetryLevel': 'off', 'window.restoreWindows': 'none', 'window.title': '${rootPath}',
           'files.simpleDialog.enable': true,
