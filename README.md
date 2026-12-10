@@ -14,7 +14,7 @@ Agent Dashboard tracks local Codex and Claude Code work in VS Code. The Global B
 
 **Planning Chat** opens the project folder in VS Code and returns to its pinned conversation. If the saved Codex chat is unavailable, **Choose Chat** lets you open an existing conversation or start a new one. For a live chat owned by another client, the dashboard opens that conversation where supported or shows its original client, working directory, and session ID.
 
-Click a project name on the Global Board to open or focus its folder window. Its Project Board opens in the editor alongside the pinned Codex Planning Chat when the Codex sidebar is available. Use **More → Open Plan** to read its `PLAN.md`. From the Project Board, click **View All Projects** or run **Agent Dashboard: View All Projects** from the Command Palette.
+Click a project name on the Global Board to open or focus its folder window. Its Project Board opens in the editor alongside the pinned Codex Planning Chat when the Codex sidebar is available. On either board, use **More → Open Plan** to read the selected project's `PLAN.md` in VS Code's Markdown preview or **More → Edit Plan** to open the source. From the Project Board, click **View All Projects** or run **Agent Dashboard: View All Projects** from the Command Palette.
 
 The runner starts as a separate local process and keeps dispatching while VS Code is closed and the computer is awake. All VS Code windows for the same user reconnect to the runner. Use **Agent Dashboard: Stop Runner** to stop the scheduler.
 
@@ -24,9 +24,9 @@ After installing an updated VSIX, the extension verifies its bundled runner and 
 
 Save your planning draft in `PLAN.md`, then open **Review Plan** at the top of the project's Review column on either board. The preview shows which cards would change and reports validation issues by line. You can also open the preview with **Agent Dashboard: Check Plan** in the Command Palette. Open the planning guide with **More → Planning Instructions** or the **Agent Dashboard: Open Planning Instructions** command.
 
-Choose **Publish Plan** to publish the reviewed revision and hold new starts until you click **Run**. Active sessions can finish their current turns. Choose **Publish and Start Working** to let the runner start eligible work under its normal dispatch rules.
+Choose **Publish Plan** to save the reviewed revision and keep the project's Run or Pause state. Running projects continue work and review. Choose **Publish and Start Working** to save the revision and set the project to Run in one step. Both actions close the preview after publication.
 
-For a project already in progress, use **Adopt Existing Project** on the Global Board. Select its folder and confirm a matching planning chat. If the plan is missing or empty, use **Import with Planning Chat** in the preview. If validation finds errors, open **Review Plan** and use **Repair with Planning Chat** to include the affected lines in the request. Both actions open the selected chat through the project window and copy the drafting request. Paste it into the chat so the agent can draft from its history and the project's local planning documents. Once the draft is saved, open **Review Plan** from the project's Review column.
+For a project already in progress, use **Adopt Existing Project** on the Global Board. Select its folder and confirm a matching planning chat. If the plan is missing or empty, use **Import with Planning Chat** in the preview. If validation finds errors, open **Review Plan** and use **Repair with Planning Chat** to include the affected lines in the request. Both actions open the selected chat through the project window and copy the drafting request. Paste it into the chat so the agent can draft from its history and the project's local planning documents. Once the draft is saved, open **Review Plan** from the project's Review column. Use **Publish Plan** to keep the newly adopted project paused or **Publish and Start Working** to make its cards eligible for dispatch.
 
 An item that needs a decision can carry `- Hold: reason` above its acceptance criteria. The preview and the published card show the reason. Resolve the issue, complete the task definition, and publish it with the hold removed to make it eligible for dispatch.
 
@@ -108,10 +108,12 @@ Use Go 1.23 or newer, Node.js 22 or newer, and a native C compiler for SQLite. U
 | Extension utilities | `npm run test:extension` | Node unit tests without VS Code or a runner. |
 | Local runner portability | `npm run test:local-runner` | Independent extension clients, private endpoint access, Git and agent paths with spaces, and SQLite history after restart. Run on each target OS. |
 | Board routing | `npm run build`, then `npm run test:vscode:launcher` | Isolated VS Code windows check Activity Bar scope, window and tab reuse, and pinned-chat routing with a Codex sidebar fixture. |
+| Open and edit plans | `npm run build`, then `npm run test:vscode -- --open-plan` | Both boards open Markdown preview and save source edits for two registered projects. A missing file shows a board error. |
 | Codex chat intake | `npm run build`, then `npm run test:vscode -- --chat-intake` | An isolated macOS VS Code profile checks intake, card provenance, skill setup, and the adoption link. |
 | Project Run and Pause | `npm run build`, then `npm run test:vscode -- --project-run` | Both boards share project state and one worker slot across runner and editor restarts. |
 | Review recovery | `npm run package`, then `npm run test:vscode -- --review-recovery dist/agent-dashboard-<platform>.vsix` | The installed boards show reviewer activity and repairs across two projects. The fixture restarts the runner during review and after the Git update, and tests native input and required sign-off. |
-| Plan review and publication | `npm run package`, then `npm run test:vscode -- --plan-review dist/agent-dashboard-<platform>.vsix` | Both boards follow external saves for new and adopted plans. The installed extension checks stale previews, held starts, Run, and immediate publication. |
+| Plan review and publication | `npm run package`, then `npm run test:vscode -- --plan-review dist/agent-dashboard-<platform>.vsix` | Both boards follow external saves for new and adopted plans. The installed extension checks stale previews, publication while paused or running, and publication that sets the project to Run. |
+| Headless plan publication | `npm run test:publication-board` | Headless Chromium loads the Global and Project Boards and uses the real runner to verify both publish actions, stale previews, queued review, and eligible starts. |
 | Project agent limit | `npm run build`, then `npm run test:vscode -- --project-agent-limit` | Native User, Workspace, and folder settings, clearing an override, and persistence with VS Code closed. |
 | Installed desktop package | `npm run test:vscode:package -- dist/agent-dashboard-<platform>.vsix` | A clean VS Code profile installs the VSIX and opens the board with the packaged runner, Git, and a native Claude fixture. The runner has only Git on its search path. |
 | Board workflow or extension-to-runner integration | `npm run build`, then `npm run test:vscode` | The macOS pilot's two-window startup and publish, review, and reconnect workflow across master, project, and worktree windows. |
@@ -123,7 +125,9 @@ Run `npm run package` with Node.js and the toolchain for the target architecture
 
 Pass two VSIXs in release order to the installed desktop test. It installs the newer VSIX while the previous runner is active and checks that activation connects both windows to the same updated process with the saved project, task history, and runner settings. For the macOS pilot, `npm run test:vscode --` accepts the same paths and runs the full workflow. The launcher command also accepts one VSIX path.
 
-The VS Code tests use isolated profiles. The full workflow uses disposable repositories and a simulated worker. The installed desktop test downloads VS Code unless `VSCODE_EXECUTABLE_PATH` is set to a matching desktop installation. Use `xvfb-run -a` for Linux CI without a desktop session. The source repository's development plan tracks signed-in agent validation.
+The VS Code tests use isolated profiles, disposable repositories, and simulated agents. Set `VSCODE_EXECUTABLE_PATH` to the test installation. The installed desktop smoke test can download VS Code when that variable is unset. Linux CI can run workbench checks offscreen under `xvfb-run -a`. Use focused runner and headless board tests and record any remaining native-window checks separately. The development plan tracks signed-in agent validation.
+
+For headless board tests, set `CHROMIUM_EXECUTABLE_PATH` to an installed Chromium executable or run `npx playwright-core install chromium` to install the pinned test browser. The publication check uses disposable repositories and local agent fixtures.
 
 ## License
 

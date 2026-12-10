@@ -9,7 +9,7 @@ const path = require('node:path');
 const vscode = require('vscode');
 const { Runner } = require('../extension/runner');
 const {
-  verifyBoardRouting, verifyChatIntakeWorkbench, verifyPackageSmoke, verifyWorkerInputWorkbench,
+  verifyBoardRouting, verifyOpenPlanWorkbench, verifyChatIntakeWorkbench, verifyPackageSmoke, verifyWorkerInputWorkbench,
   verifyProjectRunWorkbench, verifyProjectCompletion, verifyProjectAgentLimit, verifyProjectActivityWorkbench,
   verifyPlanReviewWorkbench, verifyWorkbench, verifyPlanningReopen,
   verifyPlanningChatFailure, verifyReviewPolicy, verifyReviewWorktree, verifyReviewRecoveryWorkbench, until, importedFixtureId
@@ -36,6 +36,10 @@ async function run() {
   if (scope === 'launcher') {
     await verifyBoardRouting(runner, first, second, process.env.AGENT_DASHBOARD_TEST_WORKTREE);
     console.log('Agent Dashboard board routing passed');
+    return;
+  }
+  if (scope === 'openPlan') {
+    await verifyOpenPlanWorkbench(runner, first, second);
     return;
   }
   if (scope === 'workerInput') {

@@ -5,13 +5,15 @@
 
 const path = require('node:path');
 
-async function loadBoard(page, fixture, projectId = '') {
+async function loadBoard(page, fixture, projectId = '', onMessage) {
   await page.setContent(`<!doctype html><body data-project-id="${projectId}"><main id="board"></main><div id="drawer" hidden></div><div id="notice"></div></body>`);
   await page.addStyleTag({ path: path.join(__dirname, '../../media/board.css') });
-  await page.evaluate(state => {
+  if (onMessage) await page.exposeFunction('sendBoardMessage', onMessage);
+  await page.evaluate(({ state, live }) => {
     window.acquireVsCodeApi = () => ({
       getState() {}, setState() {},
       postMessage(message) {
+        if (live) return window.sendBoardMessage(message);
         if (message.type === 'ready') window.postMessage({ type: 'board', state }, '*');
         if (message.type === 'details') {
           const task = state.tasks[message.taskKey];
@@ -20,7 +22,7 @@ async function loadBoard(page, fixture, projectId = '') {
         }
       }
     });
-  }, fixture);
+  }, { state: fixture, live: !!onMessage });
   await page.addScriptTag({ path: path.join(__dirname, '../../media/board.js') });
 }
 

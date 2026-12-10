@@ -18,6 +18,7 @@
     "test:runner": "go test ./...",
     "test:extension": "node --test test/unit/*.test.js",
     "test:local-runner": "npm run build && node --test test/runner-integration.test.js",
+    "test:publication-board": "npm run build && node --test test/plan-publication-board.js",
     "test:vscode": "node test/run-vscode.js",
     "test:vscode:launcher": "node test/run-vscode.js --launcher",
     "test:vscode:package": "node test/run-vscode.js --package-smoke",

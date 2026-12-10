@@ -146,7 +146,7 @@ Add a CSV export action to the report screen.
 The runner's validator checks that each task has a unique project-scoped ID, a description, acceptance criteria, valid prerequisite IDs, and a supported agent override if one is set. It rejects cycles and reports errors by file line and task. **Plan Preview** and both publish actions call the same validator. Review the tasks, dependencies, and acceptance criteria before publishing.
 
 1. **Edit and review.** Refine `PLAN.md` in the Planning Chat, then open **Review Plan** in the project's Review column. The preview shows which cards would be added, changed, or removed and which tasks would be eligible to start. **Check Plan** in the Command Palette also opens the preview.
-2. **Publish the reviewed revision.** Choose **Publish Plan** to hold new starts until **Run**, or choose **Publish and Start Working** to make the project runnable immediately. The runner checks the exact saved revision and commits the snapshot and run choice in one transaction. If the file changed before submission, review the refreshed draft. Concurrent submissions of the same revision keep the first publication's run choice.
+2. **Publish the reviewed revision.** Choose **Publish Plan** to keep the project's current Run or Pause state, or **Publish and Start Working** to set the project to Run. The runner checks the exact saved revision and commits the snapshot and run choice in one transaction. If the file changed before submission, review the refreshed draft. Concurrent submissions of the same revision keep the first publication's run choice.
 3. **Dispatch automatically.** The runner picks up eligible tasks from the published snapshot when the project is runnable. You can keep editing the next draft while agents work from the published version.
 
 The pilot uses the VS Code preview for approval. A later chat integration can invoke the same action through a connected tool when you explicitly ask it to publish a specific plan. Ordinary feedback such as “looks good” is part of draft review. [Connecting tools to Codex](https://learn.chatgpt.com/docs/extend/mcp)
@@ -436,7 +436,7 @@ Each project's board fits the available editor height by default. Long card list
 
 Both boards use the runner's saved project run state. The runner checks that state and available project capacity when it claims work and before it starts the agent. Count worker occupancy once per scheduling pass using the current sessions and reservations. Store the effective agent limit from VS Code's extension settings so the runner can enforce it after the editor closes.
 
-A saved plan ready for approval appears as **Review Plan** at the top of the project's Review column. The card opens the existing revision preview. **Publish Plan** approves the revision and holds new starts. **Publish and Start Working** also makes the project runnable. The runner applies the revision and the chosen run state together.
+A saved plan ready for approval appears as **Review Plan** at the top of the project's Review column. The card opens the revision preview. **Publish Plan** keeps the project's current Run or Pause state. **Publish and Start Working** sets the project to Run when the revision is published. Both actions close the preview after publication.
 
 ### Phase 1. Project navigation and execution controls
 

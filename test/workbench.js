@@ -11,6 +11,7 @@ const { execFile, execFileSync } = require('node:child_process');
 const { isDeepStrictEqual, promisify } = require('node:util');
 const { chromium } = require('playwright-core');
 const vscode = require('vscode');
+const { reviewFixtureTurn } = require('./fixtures/review-turn');
 
 const draft = '# Test project\n\n## Tasks\n\n### TEST-01 Sample task\n\nDraft text.\n\n#### Acceptance criteria\n\n- The test passes.\n';
 const importedFixtureId = '2b31aad7-18c5-41aa-a7f8-6b64c8a61c24';
@@ -575,12 +576,30 @@ async function verifyReviewRecoveryWorkbench(runner, first, second, socket) {
     await showOnBoth('review', 'Waiting for reviewer', /Project paused/);
     await runner.call('settings', { settings: { maxConcurrent: 2 } });
     assert.equal((await getBoard()).projects[site.id].reviewTurn, undefined);
+    await runner.call('settings', { settings: { maxConcurrent: 1 } });
     await control(project, site, 'Run').click();
+    await showOnBoth('review', 'Waiting for reviewer', 'Waiting for a reviewer slot');
+    const plan = path.join(site.path, 'PLAN.md');
+    await fs.writeFile(plan, `# Updated review plan\n\n${await fs.readFile(plan, 'utf8')}`);
+    const { revision } = await runner.call('preview', { projectId: site.id });
+    const preview = await checkPlan(global, site.name);
+    await preview.getByText('This draft has no card changes.', { exact: true }).waitFor();
+    await preview.getByRole('button', { name: 'Publish Plan', exact: true }).click();
+    await preview.waitFor({ state: 'hidden' });
+    for (const view of [global, project]) await control(view, site, 'Pause').waitFor();
+    const published = await getBoard(site);
+    assert.equal(published.projects[site.id].paused, false);
+    assert.equal(published.plans[site.id].publishedRevision, revision);
+    assert.equal(published.tasks[key].runId, run.id);
+    await showOnBoth('review', 'Waiting for reviewer', 'Waiting for a reviewer slot');
+    await runner.call('settings', { settings: { maxConcurrent: 2 } });
     await showOnBoth('review', 'Repairing merge conflict', /tracked\.txt/);
     let ticket = await reviewTicket(site);
     const originalTicket = ticket;
+    assert.equal(ticket.result.runId, run.id);
     assert.equal(ticket.result.commit, source);
     assert.equal(ticket.result.targetCommit, target);
+    console.log('Publish Plan kept both boards running and the queued result reached its reviewer when a slot opened.');
     assert.equal((await getBoard(site)).running, 1);
     assert.equal((await getBoard(tool)).running, 1);
     assert.equal((await getBoard()).running, 2);
@@ -698,23 +717,6 @@ async function verifyReviewRecoveryWorkbench(runner, first, second, socket) {
   }
 }
 
-function reviewFixtureTurn(socketPath, data) {
-  return new Promise((resolve, reject) => {
-    const request = http.request({ socketPath, path: '/turn', method: 'POST', timeout: 3000 }, response => {
-      response.setEncoding('utf8');
-      let body = '';
-      response.on('data', chunk => { body += chunk; });
-      response.on('end', () => {
-        if (response.statusCode === 200) resolve(JSON.parse(body));
-        else reject(new Error(`Fixture turn ${data.thread} returned HTTP ${response.statusCode}\n${body}`));
-      });
-    });
-    request.on('error', reject);
-    request.on('timeout', () => request.destroy(new Error('Fixture turn timed out')));
-    request.end(JSON.stringify(data));
-  });
-}
-
 async function verifyReviewWorktree(runner, projectPath) {
   const browser = await connectWorkbench();
   try {
@@ -745,6 +747,76 @@ async function verifyReviewWorktree(runner, projectPath) {
   }
 }
 
+async function verifyOpenPlanWorkbench(runner, first, second) {
+  const browser = await connectWorkbench();
+  try {
+    await vscode.commands.executeCommand('agentDashboard.startRunner');
+    const site = await runner.call('register', { path: first, agent: 'codex' });
+    const tool = await runner.call('register', { path: second, agent: 'codex' });
+    const heading = project => `${project.name} fixture plan`;
+    const planFile = project => path.join(project.path, 'PLAN.md');
+    for (const project of [site, tool]) {
+      await fs.writeFile(planFile(project), `# ${heading(project)}\n\n## Tasks\n`);
+    }
+
+    const planAction = async (page, scope, project, action) => {
+      await page.bringToFront();
+      const title = scope ? `${project.name} Board` : 'Global Board';
+      await page.getByRole('tab', { name: new RegExp(`^${title}\\b`) }).click();
+      const { frame } = await findBoard(browser, page, scope);
+      const projectLane = lane(frame, project.name);
+      await projectLane.getByText('More', { exact: true }).click();
+      // A runner refresh can rebuild the lane and close More between actions.
+      await projectLane.getByRole('button', { name: action, exact: true, includeHidden: true }).evaluate(button => button.click());
+      return frame;
+    };
+    const verifyPlan = async (page, scope, project) => {
+      const filename = planFile(project);
+      const original = await fs.readFile(filename, 'utf8');
+      await planAction(page, scope, project, 'Open Plan');
+      await page.getByRole('tab', { name: /^Preview PLAN\.md\b/, selected: true }).waitFor();
+      await until(async () => {
+        for (const frame of page.frames()) {
+          if (await frame.getByRole('heading', { name: heading(project), level: 1, exact: true }).isVisible().catch(() => false)) return true;
+        }
+        return false;
+      }, `Markdown preview did not render the plan for ${project.name}`);
+
+      await planAction(page, scope, project, 'Edit Plan');
+      await page.getByRole('tab', { name: /^PLAN\.md\b/, selected: true }).waitFor();
+      await page.locator('.view-lines:visible').getByText(`# ${heading(project)}`, { exact: true }).click();
+      await page.keyboard.insertText(' (edited in the workbench)');
+      await page.keyboard.press('ControlOrMeta+s');
+      await until(async () => (await fs.readFile(filename, 'utf8')).includes(' (edited in the workbench)'),
+        `Edit Plan did not save to ${filename}`);
+      await fs.writeFile(filename, original);
+    };
+
+    await vscode.commands.executeCommand('agentDashboard.openGlobalBoard');
+    const { page: sitePage } = await findBoard(browser, undefined, '');
+    await verifyPlan(sitePage, '', site);
+    await verifyPlan(sitePage, '', tool);
+    await vscode.commands.executeCommand('agentDashboard.openBoard');
+    await verifyPlan(sitePage, site.id, site);
+
+    await vscode.commands.executeCommand('agentDashboard.openGlobalBoard');
+    const { frame: global } = await findBoard(browser, sitePage, '');
+    await lane(global, tool.name).getByRole('button', { name: tool.name, exact: true }).click();
+    const { page: toolPage } = await findProjectBoard(browser, tool);
+    await verifyPlan(toolPage, tool.id, tool);
+
+    await fs.unlink(planFile(tool));
+    for (const [page, scope, action] of [[sitePage, '', 'Open Plan'], [toolPage, tool.id, 'Edit Plan']]) {
+      const frame = await planAction(page, scope, tool, action);
+      await frame.locator('#notice.error').filter({ hasText: `No PLAN.md found for ${tool.name}.` }).waitFor();
+      await assert.rejects(fs.access(planFile(tool)), { code: 'ENOENT' });
+    }
+    console.log('Both boards rendered the built-in Markdown preview and saved edits for two registered projects. Missing plans showed a board error.');
+  } finally {
+    await browser.close();
+  }
+}
+
 async function verifyBoardRouting(runner, first, second, worktree) {
   const browser = await connectWorkbench();
   try {
@@ -767,14 +839,16 @@ async function verifyBoardRouting(runner, first, second, worktree) {
     await siteLane.getByRole('button', { name: 'Sample task', exact: true }).waitFor();
     await capture(master, 'board-routing-global.png');
     assert.equal(await siteLane.getByRole('button', { name: 'Open Project Window', exact: true }).count(), 0);
-    assert.deepEqual(await siteLane.locator('.more-options button').allTextContents(), ['Open Plan', 'Planning Instructions', 'Mark Project Complete']);
+    assert.deepEqual(await siteLane.locator('.more-options button').allTextContents(),
+      ['Open Plan', 'Edit Plan', 'Planning Instructions', 'Mark Project Complete']);
+
     await siteLane.getByText('More', { exact: true }).click();
     // A runner refresh can rebuild the lane and close More between actions.
-    await siteLane.getByRole('button', { name: 'Open Plan', exact: true, includeHidden: true }).evaluate(button => button.click());
+    await siteLane.getByRole('button', { name: 'Edit Plan', exact: true, includeHidden: true }).evaluate(button => button.click());
     await until(async () => {
       const opened = vscode.window.activeTextEditor?.document.uri;
       return opened?.scheme === 'file' && await fs.realpath(opened.fsPath) === path.join(site.path, 'PLAN.md');
-    }, 'Open Plan did not open the registered project plan');
+    }, 'Edit Plan did not open the registered project plan source');
     await verifyBoardLaunchers(master, document);
 
     const showProject = async (page, project) => {
@@ -843,7 +917,7 @@ async function verifyBoardRouting(runner, first, second, worktree) {
     const { frame: siteBoard } = await clickTitle(master, site, sitePage);
     await verifyPinnedChat(sitePage, 3);
     const projectLane = lane(siteBoard, site.name);
-    assert.deepEqual(await projectLane.locator('.more-options button').allTextContents(), ['Open Plan', 'Planning Instructions']);
+    assert.deepEqual(await projectLane.locator('.more-options button').allTextContents(), ['Open Plan', 'Edit Plan', 'Planning Instructions']);
     await projectLane.getByRole('button', { name: 'Planning Chat', exact: true }).click();
     await verifyPinnedChat(sitePage, 4);
     await siteBoard.getByRole('button', { name: 'Sample task', exact: true }).waitFor();
@@ -1416,6 +1490,15 @@ async function verifyPlanReviewWorkbench(runner, first, second) {
       assert.equal(await control(frame, project, 'Check Plan').count(), 0);
     };
     const close = dialog => dialog.getByRole('button', { name: 'Close details' }).click();
+    const expectedRevision = async project => (await runner.call('preview', { projectId: project.id })).revision;
+    const verifyPublication = async (project, revision, paused) => {
+      for (const projectId of ['', project.id]) {
+        const board = await runner.call('board', { projectId });
+        assert.equal(board.projects[project.id].paused, paused);
+        assert.equal(board.plans[project.id].publishedRevision, revision);
+        assert.equal(board.plans[project.id].needsReview, false);
+      }
+    };
     const requireHeld = async (project, id) => {
       // Allow a scheduler poll with the provider ready and capacity available.
       await new Promise(resolve => setTimeout(resolve, 4200));
@@ -1462,9 +1545,11 @@ async function verifyPlanReviewWorkbench(runner, first, second) {
     assert.equal((await runner.call('board')).tasks[`${site.id}:TEST-01`], undefined);
     const reviewed = draft.replace('Sample task', 'Reviewed task');
     await fs.writeFile(sitePlan, reviewed);
+    const firstRevision = await expectedRevision(site);
     for (const preview of [globalPreview, projectPreview]) await preview.getByText('TEST-01 Reviewed task', { exact: true }).waitFor();
     await capture(projectPage, 'new-plan-preview.png');
     const publish = projectPreview.getByRole('button', { name: 'Publish Plan', exact: true });
+    assert.match(await publish.getAttribute('title'), /keep the project’s current Run or Pause state/);
     await fs.rename(sitePlan, `${sitePlan}.saved`);
     try {
       await publish.click();
@@ -1477,6 +1562,7 @@ async function verifyPlanReviewWorkbench(runner, first, second) {
     await publish.click();
     await projectPreview.waitFor({ state: 'hidden' });
     await globalPreview.getByText('This saved revision is published.', { exact: true }).waitFor();
+    await verifyPublication(site, firstRevision, true);
     await close(globalPreview);
     for (const frame of [global, projectBoard]) {
       await card(frame, site).waitFor({ state: 'detached' });
@@ -1490,10 +1576,12 @@ async function verifyPlanReviewWorkbench(runner, first, second) {
 
     const tool = await verifyAdoptionImport(runner, browser, page, second);
     const { frame: toolBoard } = await openProject(tool);
+    const adoptedRevision = await expectedRevision(tool);
     await verifyCard(global, tool, 1);
     await verifyCard(toolBoard, tool, 1);
     await publishPlan(global, tool.name);
     await card(toolBoard, tool).waitFor({ state: 'detached' });
+    await verifyPublication(tool, adoptedRevision, true);
     await requireHeld(tool, 'TOOL-25');
     await control(global, tool, 'Run').click();
     await column(toolBoard, tool).getByRole('button', { name: 'Export a CSV report', exact: true }).waitFor();
@@ -1502,11 +1590,15 @@ async function verifyPlanReviewWorkbench(runner, first, second) {
     await control(global, site, 'Run').waitFor();
     const next = draft.slice(draft.indexOf('### TEST-01')).replace('TEST-01 Sample task', 'TEST-02 Start directly');
     await fs.writeFile(sitePlan, reviewed + '\n' + next);
+    const immediateRevision = await expectedRevision(site);
     await verifyCard(global, site, 2);
     await verifyCard(projectBoard, site, 2);
     const immediate = await checkPlan(global, site.name);
-    await immediate.getByRole('button', { name: 'Publish and Start Working', exact: true }).click();
+    const publishAndStart = immediate.getByRole('button', { name: 'Publish and Start Working', exact: true });
+    assert.match(await publishAndStart.getAttribute('title'), /set the project to Run/);
+    await publishAndStart.click();
     await immediate.waitFor({ state: 'hidden' });
+    await verifyPublication(site, immediateRevision, false);
     for (const frame of [global, projectBoard]) {
       await card(frame, site).waitFor({ state: 'detached' });
       await control(frame, site, 'Pause').waitFor();
@@ -1516,6 +1608,7 @@ async function verifyPlanReviewWorkbench(runner, first, second) {
 
     const last = next.replace('TEST-02 Start directly', 'TEST-03 Delayed publication');
     await fs.writeFile(sitePlan, `${reviewed}\n${next}\n${last}`);
+    const delayedRevision = await expectedRevision(site);
     const submitting = await checkPlan(global, site.name);
     await submitting.getByText('TEST-03 Delayed publication', { exact: true }).waitFor();
     const { panel: { webview } } = await vscode.commands.executeCommand('agentDashboard.openGlobalBoard');
@@ -1530,6 +1623,7 @@ async function verifyPlanReviewWorkbench(runner, first, second) {
     try {
       await submitting.getByRole('button', { name: 'Publish Plan', exact: true }).click();
       await until(() => delayed, 'the extension did not send the publication reply');
+      await verifyPublication(site, delayedRevision, false);
       assert.ok(await submitting.isVisible(), 'the preview waits for the publication reply');
       await close(submitting);
       const check = vscode.commands.executeCommand('agentDashboard.checkPlan');
@@ -1540,9 +1634,11 @@ async function verifyPlanReviewWorkbench(runner, first, second) {
       await deliver();
       assert.ok(await submitting.isVisible(), 'a delayed success leaves the reopened preview visible');
       await close(submitting);
-      const task = lane(global, site.name).locator('.column.todo article.card').filter({ hasText: 'TEST-03' });
-      await task.getByRole('button', { name: 'Details', exact: true }).click();
-      const details = global.getByRole('dialog', { name: 'Delayed publication', exact: true });
+      await control(global, site, 'Pause').waitFor();
+      await column(global, site).getByRole('button', { name: 'Delayed publication', exact: true }).waitFor();
+      const outside = lane(global, 'Unassigned').locator('article.card').filter({ hasText: 'Outside test session' });
+      await outside.getByRole('button', { name: 'Details', exact: true }).click();
+      const details = global.getByRole('dialog', { name: 'Outside test session', exact: true });
       await details.waitFor();
       await deliver();
       assert.ok(await details.isVisible(), 'a delayed success leaves task details visible');
@@ -2476,7 +2572,7 @@ async function until(condition, message = 'the real VS Code webview did not load
 }
 
 module.exports = {
-  verifyBoardRouting, verifyChatIntakeWorkbench, verifyPackageSmoke, verifyWorkerInputWorkbench,
+  verifyBoardRouting, verifyOpenPlanWorkbench, verifyChatIntakeWorkbench, verifyPackageSmoke, verifyWorkerInputWorkbench,
   verifyProjectRunWorkbench, verifyProjectCompletion, verifyProjectAgentLimit, verifyProjectActivityWorkbench,
   verifyPlanReviewWorkbench, verifyWorkbench, verifyPlanningReopen,
   verifyPlanningChatFailure, verifyReviewPolicy, verifyReviewWorktree, verifyReviewRecoveryWorkbench, until, importedFixtureId

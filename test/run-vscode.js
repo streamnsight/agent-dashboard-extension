@@ -20,19 +20,19 @@ const run = promisify(execFile);
 
 async function main() {
   const flags = ['launcher', 'chat-intake', 'package-smoke', 'review-policy', 'review-recovery', 'worker-input', 'project-run',
-    'project-complete', 'project-agent-limit', 'project-activity', 'planning-chat', 'plan-review'];
+    'project-complete', 'project-agent-limit', 'project-activity', 'planning-chat', 'plan-review', 'open-plan'];
   const { values, positionals } = parseArgs({
     options: Object.fromEntries(flags.map(flag => [flag, { type: 'boolean' }])),
     allowPositionals: true
   });
   const { launcher, 'chat-intake': chatIntake, 'package-smoke': smoke, 'review-policy': reviewPolicy, 'review-recovery': reviewRecovery,
     'worker-input': workerInput, 'project-run': projectRun, 'project-complete': projectComplete, 'project-agent-limit': projectAgentLimit,
-    'project-activity': projectActivity, 'planning-chat': planningChat, 'plan-review': planReview } = values;
+    'project-activity': projectActivity, 'planning-chat': planningChat, 'plan-review': planReview, 'open-plan': openPlan } = values;
   const selectedModes = Object.values(values).filter(Boolean).length;
   if (selectedModes > 1 ||
       positionals.length > (launcher || chatIntake || reviewPolicy ? 1 : 2) ||
       (smoke && !positionals.length) || ((planReview || reviewRecovery) && positionals.length !== 1) ||
-      ((workerInput || projectRun || projectComplete || projectAgentLimit || projectActivity || planningChat) && positionals.length)) {
+      ((workerInput || projectRun || projectComplete || projectAgentLimit || projectActivity || planningChat || openPlan) && positionals.length)) {
     throw new Error(`Usage: test/run-vscode.js [--${flags.join(' | --')}] [initial.vsix] [update.vsix]`);
   }
   const useCodexFixture = launcher || workerInput || planningChat || reviewPolicy || reviewRecovery || projectComplete || !selectedModes;
@@ -100,6 +100,9 @@ async function main() {
       await fs.writeFile(master, JSON.stringify({ folders: [{ path: first }] }));
       await fs.cp(path.join(__dirname, 'fixtures', 'codex-sidebar'), sidebarFixture, { recursive: true });
       await fs.copyFile(path.join(sourcePath, 'media', 'activity-bar.svg'), path.join(sidebarFixture, 'icon.svg'));
+    } else if (openPlan) {
+      await fs.mkdir(first);
+      await fs.mkdir(second, { recursive: true });
     } else if (workerInput || planningChat) {
       await fs.mkdir(first);
       git(first, ['init', '-b', 'main']);
@@ -130,7 +133,7 @@ async function main() {
       chatIntake ? [['chatIntake', master]] : workerInput ? [['workerInput', first]] :
       projectRun ? [['projectRun', first], ['projectRunReopen', first]] :
       projectComplete ? [['projectComplete', master]] :
-      planReview ? [['planReview', master]] :
+      planReview ? [['planReview', master]] : openPlan ? [['openPlan', first]] :
       reviewRecovery ? [['reviewRecovery', master]] :
       projectActivity ? [['projectActivity', first]] :
       projectAgentLimit ? [['projectAgentLimit', master]] :
@@ -214,7 +217,7 @@ async function main() {
           'workbench.startupEditor': 'none', 'telemetry.telemetryLevel': 'off', 'window.restoreWindows': 'none', 'window.title': '${rootPath}',
           'files.simpleDialog.enable': true,
           'git.openRepositoryInParentFolders': 'never',
-          ...((launcher || reviewPolicy || reviewRecovery || planReview || projectComplete) && { 'chat.disableAIFeatures': true }),
+          ...((launcher || reviewPolicy || reviewRecovery || planReview || projectComplete || openPlan) && { 'chat.disableAIFeatures': true }),
           ...((launcher || reviewPolicy) && { 'extensions.autoUpdate': false, 'extensions.autoCheckUpdates': false }),
           ...(launcher && {
             'chatgpt.cliExecutable': path.join(await fs.realpath(dataDir), 'bin', 'codex-sidebar'),
@@ -237,7 +240,7 @@ async function main() {
         }
       }
       const launchArgs = [folder, '--user-data-dir', userData, '--extensions-dir', extensionsDir, '--skip-welcome', '--disable-workspace-trust'];
-      if (launcher || planReview) launchArgs.push('--disable-extension', 'GitHub.copilot-chat');
+      if (launcher || planReview || openPlan) launchArgs.push('--disable-extension', 'GitHub.copilot-chat');
       const env = { ...common, AGENT_DASHBOARD_TEST_SCOPE: scope, AGENT_DASHBOARD_TEST_WINDOW: folder,
         AGENT_DASHBOARD_TEST_UPDATED_VERSION: updatedVersion, AGENT_DASHBOARD_TEST_PREVIOUS_PID: previousPID };
       if (scope === 'chatIntake') env.AGENT_DASHBOARD_TEST_PROFILE = userData;
@@ -248,7 +251,7 @@ async function main() {
         env.AGENT_DASHBOARD_TEST_UPGRADE_STATE = updatePackage ? upgradeState : '';
       }
       if (['launcher', 'chatIntake', 'workerInput', 'planningChat', 'projectRun', 'projectRunReopen', 'projectComplete', 'projectAgentLimit',
-        'projectActivity', 'planReview', 'master', 'project', 'masterWithFolder', 'reviewMaster', 'reviewWorktree', 'reviewRecovery'].includes(scope)) {
+        'projectActivity', 'planReview', 'openPlan', 'master', 'project', 'masterWithFolder', 'reviewMaster', 'reviewWorktree', 'reviewRecovery'].includes(scope)) {
         const port = await loopbackPort();
         launchArgs.push('--remote-debugging-address=127.0.0.1', `--remote-debugging-port=${port}`);
         env.AGENT_DASHBOARD_TEST_UI_PORT = String(port);
