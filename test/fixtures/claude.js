@@ -96,8 +96,14 @@ if (args[0] === '--version') {
 } else if (args[0] === '--resume') {
   if (planningTerminal && fs.existsSync(stateFile + '.planning-fail-resume')) process.exit(23);
   const session = inventory().find(entry => entry.sessionId === args[1]);
-  if (!session) throw new Error('The planning chat ID is missing.');
-  fs.writeFileSync(stateFile + '.planning-resumed', JSON.stringify({ sessionId: args[1], cwd: fs.realpathSync(process.cwd()) }));
+  const cwd = fs.realpathSync(process.cwd());
+  const bucket = process.env.CLAUDE_CODE_PROJECT_DIR_NAME || cwd.replace(/[^a-zA-Z0-9]/g, '-');
+  const config = process.env.CLAUDE_CONFIG_DIR;
+  const transcript = config && path.join(config, 'projects', bucket, `${args[1]}.jsonl`);
+  if (!session && (args.includes('--print') || !transcript || !fs.existsSync(transcript))) {
+    throw new Error('The Claude chat ID and its saved transcript are missing.');
+  }
+  fs.writeFileSync(stateFile + '.planning-resumed', JSON.stringify({ sessionId: args[1], cwd }));
   if (args.includes('--print')) draftPlan(session, fs.readFileSync(0, 'utf8'));
 } else {
   throw new Error('Unexpected command in the Claude test fixture.');

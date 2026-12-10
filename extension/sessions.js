@@ -106,11 +106,14 @@ class Sessions {
     const background = session.launcher === 'claude-background';
     const live = session.pid > 0 || ['active', 'waiting'].includes(session.status) ||
       (session.status === 'unknown' && (background || session.fromHook));
-    const terminalId = background ? session.token || session.id : session.id;
-    const existing = this.terminals.get(`claude:${terminalId}`) || vscode.window.terminals?.find(candidate => {
+    // Older jobs can still be recorded with only their Agent View token.
+    const useAttach = background && (live || !claudeSessionId.test(session.id));
+    const terminalId = useAttach ? session.token || session.id : session.id;
+    const terminalKey = useAttach ? `attach:${terminalId}` : terminalId;
+    const existing = this.terminals.get(`claude:${terminalKey}`) || vscode.window.terminals?.find(candidate => {
       const launch = candidate.creationOptions;
       return !candidate.exitStatus && launch?.shellPath === runtime.claude && launch.shellArgs?.[1] === terminalId &&
-        (background ? launch.shellArgs[0] === 'attach' : ['--resume', '--session-id'].includes(launch.shellArgs[0]));
+        (useAttach ? launch.shellArgs[0] === 'attach' : ['--resume', '--session-id'].includes(launch.shellArgs[0]));
     });
     if (existing && !existing.exitStatus) {
       existing.show();
@@ -121,7 +124,7 @@ class Sessions {
     const native = !options.terminal && vscode.extensions.getExtension(claudeExtension);
     const historyEnv = this.claudeHistoryEnvironment();
     const canOpenHistory = !live || session.launcher === 'claude-vscode';
-    const saved = canOpenHistory && (native || !background) && await this.hasClaudeHistory(session, historyEnv);
+    const saved = canOpenHistory && await this.hasClaudeHistory(session, historyEnv);
     // A terminal can save the reserved chat and exit between Agent View polls.
     const fresh = reserved && !saved && !await this.hasClaudeHistory(session, process.env);
     let reason;
@@ -165,11 +168,10 @@ class Sessions {
       if (action !== 'Open in Terminal') return;
     }
 
-    const args = background ? ['attach', terminalId] :
+    const args = useAttach ? ['attach', terminalId] :
       [fresh ? '--session-id' : '--resume', session.id, '--permission-mode', 'manual'];
     if (fresh && options.planningInstructions) args.push('--append-system-prompt', options.planningInstructions);
-    return this.terminal({ ...session, id: terminalId }, runtime.claude, args, undefined,
-      saved && !background ? historyEnv : undefined);
+    return this.terminal({ ...session, id: terminalKey }, runtime.claude, args, undefined, saved ? historyEnv : undefined);
   }
 
   claudeHistoryEnvironment() {

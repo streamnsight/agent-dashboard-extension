@@ -258,6 +258,19 @@ test('a live Agent View job only attaches after the terminal choice, with the or
   assert.deepEqual(calls.slice(1), [['terminal', chat.cwd, ['attach', job.token]], ['show'], ['show']]);
 });
 
+test('a stopped Agent View job resumes the saved UUID in the terminal', async t => {
+  const { launcher, chat, calls, terminals, config } = await claudeWindow(t, {
+    installed: false, projectDirectory: 'job_history', choice: 'Open in Terminal'
+  });
+  const job = { ...chat, launcher: 'claude-background', status: 'done', token: chat.id.slice(0, 8), managed: true };
+  assert.equal(await launcher.open(job, claudeRuntime), true);
+  assert.match(calls[0][1], /Install or enable/);
+  assert.deepEqual(calls[0].slice(2), ['Open in Terminal']);
+  assert.deepEqual(calls[1], ['terminal', chat.cwd, ['--resume', chat.id, '--permission-mode', 'manual']]);
+  assert.equal(terminals[0].creationOptions.env.CLAUDE_CONFIG_DIR, config);
+  assert.equal(terminals[0].creationOptions.env.CLAUDE_CODE_PROJECT_DIR_NAME, 'job_history');
+});
+
 test('a live foreground terminal keeps its request, and a live Claude editor chat uses its exact saved ID', async t => {
   const { launcher, chat, calls } = await claudeWindow(t, { choice: 'Open in Terminal' });
   assert.equal(await launcher.open({ ...chat, launcher: 'claude-interactive', pid: 123 }, claudeRuntime, { terminal: true }), undefined);

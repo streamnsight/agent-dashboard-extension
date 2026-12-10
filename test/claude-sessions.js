@@ -123,17 +123,24 @@ async function verifyClaudeSessions(runner, first, worktree) {
     await assert.rejects(fs.access(resumed), { code: 'ENOENT' });
     console.log('A waiting managed job kept its original token, working directory, transcript, and pending request');
 
+    await changeInventory(stateFile, rows => Object.assign(rows.find(row => row.sessionId === job.id), {
+      state: 'done', status: 'idle', waitingFor: ''
+    }));
+    await until(async () => (await workerSession())?.status === 'done');
+    await fs.rm(attach);
+    await changeInventory(stateFile, rows => rows.splice(rows.findIndex(row => row.sessionId === job.id), 1));
+    await openCard('project', 'Managed Claude fixture');
     if (native) {
-      await changeInventory(stateFile, rows => Object.assign(rows.find(row => row.sessionId === job.id), {
-        state: 'done', status: 'idle', waitingFor: ''
-      }));
-      await until(async () => (await workerSession())?.status === 'done');
-      await fs.rm(attach);
-      await openCard('project', 'Managed Claude fixture');
       await expectChat(worker, jobPrompt);
-      await assert.rejects(fs.access(attach), { code: 'ENOENT' });
-      console.log('After the managed job exited, its history opened natively by UUID');
+      console.log('After the managed job left Agent View, its history opened natively by UUID');
+    } else {
+      await chooseTerminal(worker, /Install or enable/, resumed);
+      assert.deepEqual(await closedTerminalReceipt(resumed, job.id), { sessionId: job.id, cwd: job.cwd });
+      console.log('After the managed job left Agent View, its history resumed in the terminal by UUID');
     }
+    await assert.rejects(fs.access(attach), { code: 'ENOENT' });
+    await assert.rejects(fs.access(`${attach}.closed`), { code: 'ENOENT' });
+    assert.equal(await fs.readFile(history, 'utf8'), original);
   } finally {
     await browser.close();
   }
