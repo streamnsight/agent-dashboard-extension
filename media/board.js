@@ -567,13 +567,17 @@ function renderPreview(preview) {
     actions.append(button(repair ? 'Repair with Planning Chat' : 'Import with Planning Chat',
       () => send('draftAdoption', { projectId: project, revision: plan.revision }), 'primary'));
   }
-  const publishButtons = ['Publish Plan', 'Publish and Start Working'].map((title, index) => {
+  const publishButtons = [
+    { title: 'Publish Plan', start: false, detail: 'Publish the revision and keep the project’s current Run or Pause state' },
+    { title: 'Publish and Start Working', start: true, detail: 'Publish the revision and set the project to Run' }
+  ].map(({ title, start, detail }) => {
     const publish = button(title, () => {
       preview.pending = true;
       for (const action of publishButtons) action.disabled = true;
-      send('publish', { projectId: project, revision: plan.revision, start: index === 1, drawerId });
-    }, index === 0 && !repair && !importTasks ? 'primary' : '');
-    publish.disabled = repair || !plan.needsReview || !!preview.pending || (index === 1 && !!state?.projects[project]?.completed);
+      send('publish', { projectId: project, revision: plan.revision, start, drawerId });
+    }, !start && !repair && !importTasks ? 'primary' : '');
+    publish.title = detail;
+    publish.disabled = repair || !plan.needsReview || !!preview.pending || (start && !!state?.projects[project]?.completed);
     return publish;
   });
   actions.append(...publishButtons, button('Open PLAN.md', () => send('plan', { projectId: project })),

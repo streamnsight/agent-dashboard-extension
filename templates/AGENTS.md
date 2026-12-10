@@ -6,7 +6,7 @@
 - List prerequisites as `- Depends on: TASK-01, TASK-02`, or use `- Depends on: none`. Reference IDs in this plan and keep the dependency graph acyclic.
 - Describe the work and put observable outcomes or checks in bullets under `#### Acceptance criteria`. Place dependency and agent fields above that heading. Use `- Agent: codex` or `- Agent: claude` only to override the project's default agent.
 - Keep unsettled work visible with `- Hold: reason` above the acceptance criteria. Give the item a stable ID and title. The description and acceptance criteria can be filled in when the missing information is available. Remove the hold and publish the revised task when it is ready to dispatch.
-- For a planning request, save the draft and ask the user to open **Review Plan** in the project's Review column on either board. Fix any reported issues in `PLAN.md`. The user can choose **Publish Plan** and start eligible work later with **Run**, or choose **Publish and Start Working** from the preview.
+- For a planning request, save the draft and ask the user to open **Review Plan** in the project's Review column on either board. Fix any reported issues in `PLAN.md`. **Publish Plan** saves the reviewed revision and keeps the current Run or Pause state, including for a newly adopted project. **Publish and Start Working** saves the revision and sets the project to Run.
 
 ## Codex chat intake
 
