@@ -20,23 +20,27 @@ type activeInterval struct {
 }
 
 type activeTimeLog struct {
-	Intervals    []activeInterval                 `json:"intervals,omitempty"`
-	Open         *activeInterval                  `json:"open,omitempty"`
-	Incomplete   bool                             `json:"incomplete,omitempty"`
-	Session      string                           `json:"session,omitempty"`
-	Turn         string                           `json:"turn,omitempty"`
-	Observed     int64                            `json:"observed,omitempty"`
-	StartAfter   int64                            `json:"startAfter,omitempty"`
-	AwaitingHook bool                             `json:"awaitingHook,omitempty"`
-	Native       map[string]*nativeTimeBoundaries `json:"native,omitempty"`
-	HookActiveAt int64                            `json:"hookActiveAt,omitempty"`
-	HookEnds     []hookTimeBoundary               `json:"hookStops,omitempty"`
+	Intervals        []activeInterval                 `json:"intervals,omitempty"`
+	Open             *activeInterval                  `json:"open,omitempty"`
+	Incomplete       bool                             `json:"incomplete,omitempty"`
+	Session          string                           `json:"session,omitempty"`
+	Turn             string                           `json:"turn,omitempty"`
+	Observed         int64                            `json:"observed,omitempty"`
+	StartAfter       int64                            `json:"startAfter,omitempty"`
+	AwaitingHook     bool                             `json:"awaitingHook,omitempty"`
+	Native           map[string]*nativeTimeBoundaries `json:"native,omitempty"`
+	HookActiveAt     int64                            `json:"hookActiveAt,omitempty"`
+	HookStartPending bool                             `json:"hookStartPending,omitempty"`
+	HookEnds         []hookTimeBoundary               `json:"hookStops,omitempty"`
 }
 
 type hookTimeBoundary struct {
-	Session  string `json:"session"`
-	Index    int    `json:"index"`
-	ActiveAt int64  `json:"activeAt"`
+	Session       string `json:"session"`
+	Index         int    `json:"index"`
+	ActiveAt      int64  `json:"activeAt"`
+	StartAfter    int64  `json:"startAfter,omitempty"`
+	ResumeThrough int64  `json:"resumeThrough,omitempty"`
+	AwaitingHook  bool   `json:"awaitingHook,omitempty"`
 }
 
 // The indexes are one-based. The first interval can still be open at the
@@ -57,6 +61,7 @@ type activeTimeObservation struct {
 	missingBefore  int64
 	status         string
 	runID          string
+	taskKey        string
 	hookEvent      string
 	nativeTurn     string
 	waitTurn       string
@@ -91,6 +96,14 @@ func (obs activeTimeObservation) isSavedHookEnd() bool {
 	return obs.at > 0 && (obs.hookEvent == "Stop" || obs.hookEvent == "SessionEnd" || obs.hookEvent == "PermissionRequest")
 }
 
+func (obs activeTimeObservation) isSavedHookStart() bool {
+	return obs.at > 0 && (obs.hookEvent == "UserPromptSubmit" || obs.hookEvent == "PreToolUse" || obs.hookEvent == "PostToolUse")
+}
+
+func (obs activeTimeObservation) hasSavedHookTime() bool {
+	return obs.isSavedHookEnd() || obs.isSavedHookStart()
+}
+
 func (session *Session) rememberObservedWait(at int64, turnID string) {
 	if session.Agent != CodexAgent || !session.Managed || !session.Owned || session.taskStatus() != SessionWaiting {
 		return
@@ -122,31 +135,122 @@ func (log *activeTimeLog) close(end int64) {
 		}
 		bounds.EndInterval = len(log.Intervals) + 1
 	}
-	if log.HookActiveAt > 0 && log.HookActiveAt < interval.End {
-		// A poll can observe the end before the runner drains the saved hook.
-		log.HookEnds = append(log.HookEnds, hookTimeBoundary{Session: log.Session, Index: len(log.Intervals), ActiveAt: log.HookActiveAt})
+	if (log.HookActiveAt > 0 && log.HookActiveAt < interval.End) || log.HookStartPending {
+		// Retain poll estimates that saved hooks can replace after closing.
+		boundary := hookTimeBoundary{
+			Session: log.Session, Index: len(log.Intervals), ActiveAt: log.HookActiveAt, AwaitingHook: log.AwaitingHook,
+		}
+		if log.HookStartPending {
+			boundary.StartAfter = log.StartAfter
+		}
+		log.HookEnds = append(log.HookEnds, boundary)
 	}
 	log.Intervals = append(log.Intervals, interval)
 	log.Open = nil
 	log.StartAfter, log.AwaitingHook = 0, false
-	log.HookActiveAt = 0
+	log.HookActiveAt, log.HookStartPending = 0, false
 }
 
 func (log *activeTimeLog) refineHookEnd(key string, at int64) {
-	for i, pending := range log.HookEnds {
-		if pending.Session != key || at < pending.ActiveAt {
+	for i := range log.HookEnds {
+		pending := &log.HookEnds[i]
+		if pending.Session != key || pending.ActiveAt == 0 || pending.ResumeThrough != 0 || at < pending.ActiveAt {
 			continue
 		}
 		interval := &log.Intervals[pending.Index]
 		if at > interval.Start && at <= interval.End {
-			interval.End = at
-			log.HookEnds = slices.Delete(log.HookEnds, i, i+1)
+			pending.ResumeThrough, interval.End = interval.End, at
+			if pending.ResumeThrough == at {
+				log.HookEnds = slices.Delete(log.HookEnds, i, i+1)
+			}
 			return
+		}
+	}
+	if log.Session != key || log.Open == nil || log.HookActiveAt == 0 || at < log.HookActiveAt || at <= log.Open.Start || at > log.Open.End {
+		return
+	}
+	pending := hookTimeBoundary{
+		Session: key, Index: len(log.Intervals), ActiveAt: log.HookActiveAt,
+		ResumeThrough: log.Open.End, AwaitingHook: log.AwaitingHook,
+	}
+	log.HookActiveAt = 0
+	log.close(at)
+	if at < pending.ResumeThrough {
+		log.HookEnds = append(log.HookEnds, pending)
+	}
+}
+
+func (log *activeTimeLog) refineHookStart(key string, at int64, canOpen bool) {
+	for i, pending := range log.HookEnds {
+		if pending.Session != key {
+			continue
+		}
+		interval := log.Intervals[pending.Index]
+		if pending.StartAfter > 0 && at > pending.StartAfter && at <= interval.Start {
+			interval.Start = at
+			if pending.AwaitingHook && log.Turn == "" && log.canResumeHook(key, pending.Index+1, interval.End, canOpen) {
+				// A restart closed the latest resumed span at the last active poll.
+				log.Intervals = log.Intervals[:pending.Index]
+				log.HookEnds = slices.Delete(log.HookEnds, i, i+1)
+				log.Open, log.HookActiveAt, log.AwaitingHook = &interval, at, true
+			} else {
+				log.Intervals[pending.Index] = interval
+				log.HookEnds[i].StartAfter, log.HookEnds[i].ActiveAt = 0, at
+			}
+			return
+		}
+		if at > pending.ResumeThrough || at <= interval.End {
+			continue
+		}
+		log.HookEnds = slices.Delete(log.HookEnds, i, i+1)
+		index := pending.Index + 1
+		interval = activeInterval{Start: at, End: pending.ResumeThrough}
+		if log.canResumeHook(key, index, interval.End, canOpen) {
+			log.Open, log.HookActiveAt, log.AwaitingHook = &interval, at, pending.AwaitingHook
+		} else if interval.Start < interval.End {
+			log.insertInterval(index, interval)
+			log.HookEnds = append(log.HookEnds, hookTimeBoundary{
+				Session: key, Index: index, ActiveAt: at, AwaitingHook: pending.AwaitingHook,
+			})
+		}
+		return
+	}
+	// Inventory can also open the next span before the saved resume arrives.
+	if canOpen && log.Session == key && log.Open != nil && log.HookStartPending &&
+		at > log.StartAfter && at <= log.Open.Start {
+		log.Open.Start, log.HookActiveAt, log.HookStartPending = at, at, false
+	}
+}
+
+func (log *activeTimeLog) canResumeHook(key string, index int, through int64, canOpen bool) bool {
+	return canOpen && log.Session == key && log.Open == nil && index == len(log.Intervals) && log.Observed == through
+}
+
+func (log *activeTimeLog) insertInterval(index int, interval activeInterval) {
+	log.Intervals = slices.Insert(log.Intervals, index, interval)
+	for i := range log.HookEnds {
+		if log.HookEnds[i].Index >= index {
+			log.HookEnds[i].Index++
+		}
+	}
+	// Native references are one-based, including a pending start on Open.
+	for _, bounds := range log.Native {
+		if bounds.StartInterval > index {
+			bounds.StartInterval++
+		}
+		if bounds.EndInterval > index {
+			bounds.EndInterval++
+		}
+		for i, end := range bounds.EarlierEnds {
+			if end > index {
+				bounds.EarlierEnds[i]++
+			}
 		}
 	}
 }
 
 func (log *activeTimeLog) loseConfirmation() {
+	log.AwaitingHook = true
 	log.close(log.Open.End)
 	log.Incomplete = true
 }
@@ -318,7 +422,7 @@ func (run *Run) observeActiveTime(role string, session *Session, eligible bool) 
 				}
 			}
 			if obs.hookEvent != "" {
-				log.HookActiveAt = 0
+				log.HookActiveAt, log.HookStartPending = 0, false
 			}
 			log.close(end)
 			log.Observed = obs.at
@@ -349,6 +453,8 @@ func (run *Run) observeActiveTime(role string, session *Session, eligible bool) 
 				log.StartAfter = max(log.StartAfter, obs.at)
 			}
 		}
+		log.HookStartPending = log.StartAfter > 0 && obs.hookEvent == "" && session.Agent == CodexAgent &&
+			!session.Owned && session.Launcher == "codex-cli" && session.TurnID == ""
 	}
 	if obs.at > log.Observed {
 		log.AwaitingHook = false
@@ -360,7 +466,7 @@ func (run *Run) observeActiveTime(role string, session *Session, eligible bool) 
 	log.bindTurn(key, session, native)
 	log.Observed = obs.at
 	if obs.hookEvent != "" {
-		log.HookActiveAt = obs.at
+		log.HookActiveAt, log.HookStartPending = obs.at, false
 	}
 }
 
@@ -382,15 +488,16 @@ func repairTimeEligible(run *Run, session *Session, activeOrWaiting bool) bool {
 	return false
 }
 
-func (state *State) hasLaterTimingObservation(key string, at int64) bool {
+func (state *State) latestTimingObservation(key string) int64 {
+	var latest int64
 	for _, run := range state.Runs {
 		for _, log := range run.ActiveTime {
-			if log.Session == key && log.Observed > at {
-				return true
+			if log.Session == key {
+				latest = max(latest, log.Observed)
 			}
 		}
 	}
-	return false
+	return latest
 }
 
 // Attribute observations in the same transaction that updates the card and
@@ -448,12 +555,27 @@ func (state *State) recordActiveTime() {
 		if !obs.timestampsOnly {
 			session.rememberObservedWait(obs.at, obs.waitTurn)
 		}
-		if hookEnd := obs.isSavedHookEnd(); hookEnd || obs.hasSavedNativeTime() {
+		hookEnd, hookStart := obs.isSavedHookEnd(), obs.timestampsOnly && obs.isSavedHookStart()
+		var latest int64
+		if hookStart {
+			latest = state.latestTimingObservation(key)
+		}
+		if hookEnd || hookStart || obs.hasSavedNativeTime() {
 			for _, run := range state.Runs {
-				for _, log := range run.ActiveTime {
-					if hookEnd {
+				for role, log := range run.ActiveTime {
+					switch {
+					case hookEnd:
 						log.refineHookEnd(key, obs.at)
-					} else {
+					case hookStart:
+						if obs.taskKey != "" && obs.taskKey != run.TaskKey {
+							continue
+						}
+						task := state.Tasks[run.TaskKey]
+						currentWorker := role == workerTime && run.SessionID == session.ID && task != nil && task.RunID == run.ID
+						canOpen := currentWorker && log.Observed == latest && !session.Owned &&
+							session.taskStatus() == SessionActive && run.Phase == phaseActive
+						log.refineHookStart(key, obs.at, canOpen)
+					default:
 						log.refineNativeTime(key, obs)
 					}
 				}
@@ -472,6 +594,11 @@ func (state *State) restoreActiveTime() {
 	}
 	for _, run := range state.Runs {
 		for _, log := range run.ActiveTime {
+			for i := range log.HookEnds {
+				if log.HookEnds[i].ResumeThrough != 0 {
+					log.HookEnds[i].AwaitingHook = true
+				}
+			}
 			if log.Open != nil {
 				session := state.Sessions[log.Session]
 				if session != nil && session.FromHook && session.Updated == log.Observed && session.taskStatus() == SessionActive {

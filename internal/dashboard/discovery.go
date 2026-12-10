@@ -49,12 +49,15 @@ func (e *Engine) applySnapshot(ctx context.Context, snapshot providerSnapshot) e
 			previous := state.Sessions[key]
 			session, current := mergeObservation(observed, previous)
 			timing := observed.activeTime
-			savedHookEnd := timing.isSavedHookEnd()
+			savedHookTime := timing.hasSavedHookTime()
 			// Session.Updated can lag a live poll that already measured more work.
-			if !current || (previous != nil && savedHookEnd && state.hasLaterTimingObservation(key, timing.at)) {
-				if timing.hasSavedNativeTime() || savedHookEnd {
+			if !current || (previous != nil && savedHookTime && state.latestTimingObservation(key) > timing.at) {
+				if timing.hasSavedNativeTime() || savedHookTime {
+					if timing.isSavedHookStart() && observed.TaskID != "" {
+						timing.taskKey = projectTaskKey(projectIDs[observed.CWD], observed.TaskID)
+					}
+					timing.timestampsOnly = true
 					previous.activeTime = timing
-					previous.activeTime.timestampsOnly = true
 				}
 				continue
 			}
@@ -543,7 +546,7 @@ func (e *Engine) readHooks(ctx context.Context) {
 			session = *observed
 		}
 		timing := activeTimeObservation{at: hook.Timestamp, hookEvent: hook.Event}
-		if session.Owned || (session.FromHook && session.Updated > hook.Timestamp && !timing.isSavedHookEnd()) {
+		if session.Owned || (session.FromHook && session.Updated > hook.Timestamp && !timing.hasSavedHookTime()) {
 			_ = os.Remove(path)
 			continue
 		}

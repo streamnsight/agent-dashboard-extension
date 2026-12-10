@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -264,6 +265,106 @@ func TestActiveTimeRefinesWaitPollWithSavedPermissionRequest(t *testing.T) {
 			want = append(want, activeInterval{at(12), at(15)})
 			if log.Open != nil || log.Incomplete || !reflect.DeepEqual(log.Intervals, want) {
 				t.Fatalf("timing after resume = %+v, want %v (7000 ms)", log, want)
+			}
+		})
+	}
+}
+
+func TestActiveTimeReconcilesDelayedCLIBoundaries(t *testing.T) {
+	for _, scenario := range []struct {
+		name         string
+		beforeHooks  bool
+		betweenHooks bool
+		idleGap      bool
+		pollSawWait  bool
+		pollThenIdle bool
+		repeatedGaps bool
+	}{
+		{name: "missed approval wait"},
+		{name: "missed idle gap before next prompt", idleGap: true},
+		{name: "restart before both hooks", beforeHooks: true},
+		{name: "restart between hooks", betweenHooks: true},
+		{name: "later poll already closed the span", pollThenIdle: true},
+		{name: "poll saw wait and resume", pollSawWait: true},
+		{name: "poll saw wait and resume before restart", pollSawWait: true, beforeHooks: true},
+		{name: "poll saw wait and resume then idle", pollSawWait: true, pollThenIdle: true},
+		{name: "multiple approval waits between polls", repeatedGaps: true},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			ctx := context.Background()
+			store, root := testStore(t)
+			engine := NewEngine(store, ProviderConfig{})
+			const chat = "buffered-cli-hooks"
+			key := sessionKey(CodexAgent, chat)
+			base := time.Now().Unix() - 30
+			at := func(seconds int64) int64 { return (base + seconds) * 1_000 }
+			hook := func(event string, seconds int64) {
+				t.Helper()
+				writeActiveTimeHook(t, store, HookEvent{Event: event, SessionID: chat, CWD: root, Timestamp: at(seconds), Prompt: "Measure CLI work"})
+				engine.readHooks(ctx)
+			}
+			poll := func(seconds int64, status string, flags ...string) {
+				t.Helper()
+				known := *readState(t, store).Sessions[key]
+				thread := codexThread{ID: chat, CWD: root, UpdatedAt: base + seconds}
+				thread.Status.Type, thread.Status.Flags = status, flags
+				session := engine.providers[CodexAgent].(*Codex).threadSession(thread, known)
+				session.activeTime.at = at(seconds)
+				must(t, engine.applySnapshot(ctx, providerSnapshot{agent: CodexAgent, sessions: []Session{session}}))
+			}
+			restart := func() {
+				t.Helper()
+				must(t, store.Close())
+				reopened, err := OpenStore(store.dataDir)
+				must(t, err)
+				t.Cleanup(func() { _ = reopened.Close() })
+				store, engine = reopened, NewEngine(reopened, ProviderConfig{})
+			}
+			hook("UserPromptSubmit", 1)
+			runID := readState(t, store).Tasks["external:"+key].RunID
+			if scenario.pollSawWait {
+				poll(9, "active", "waitingOnApproval")
+			}
+			poll(13, "active")
+			if scenario.pollThenIdle {
+				poll(15, "idle")
+			}
+			if scenario.beforeHooks {
+				restart()
+			}
+			boundary, resume := "PermissionRequest", "PostToolUse"
+			if scenario.idleGap {
+				boundary, resume = "Stop", "UserPromptSubmit"
+			}
+			resumeAt := int64(12)
+			if scenario.repeatedGaps {
+				resumeAt = 7
+			}
+			hook(boundary, 5)
+			if scenario.betweenHooks {
+				restart()
+			}
+			hook(resume, resumeAt)
+			if scenario.repeatedGaps {
+				hook(boundary, 9)
+				hook(resume, 12)
+			}
+			hook("Stop", 15)
+			restart()
+			hook(boundary, 5)
+			hook(resume, resumeAt)
+			if scenario.repeatedGaps {
+				hook(boundary, 9)
+				hook(resume, 12)
+			}
+			hook("Stop", 15)
+			log := readState(t, store).Runs[runID].ActiveTime[workerTime]
+			want := []activeInterval{{at(1), at(5)}, {at(12), at(15)}}
+			if scenario.repeatedGaps {
+				want = slices.Insert(want, 1, activeInterval{at(7), at(9)})
+			}
+			if log.Open != nil || !reflect.DeepEqual(log.Intervals, want) {
+				t.Fatalf("timing after saved boundaries and replay = %+v, want %v", log, want)
 			}
 		})
 	}
