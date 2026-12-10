@@ -295,7 +295,7 @@ func (review *projectReview) canApply() bool {
 }
 
 func (e *Engine) resolveProjectReviews(ctx context.Context) {
-	e.recoverReviewIntegrations(ctx)
+	settling := e.recoverReviewIntegrations(ctx)
 	state, err := e.store.Read(ctx)
 	if err != nil {
 		return
@@ -303,7 +303,7 @@ func (e *Engine) resolveProjectReviews(ctx context.Context) {
 	for _, task := range state.Tasks {
 		run, project := state.Runs[task.RunID], state.Projects[task.ProjectID]
 		review := run.currentProjectReview()
-		if review == nil || project == nil || (project.Paused && (!review.canApply() || review.Report.Decision != "revise")) {
+		if review == nil || project == nil || settling[run.ID] || (project.Paused && (!review.canApply() || review.Report.Decision != "revise")) {
 			continue
 		}
 		if !review.canApply() {

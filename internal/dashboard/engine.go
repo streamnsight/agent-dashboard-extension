@@ -834,6 +834,7 @@ func (e *Engine) accept(ctx context.Context, key string, review acceptance) erro
 	deliverable := strings.TrimSpace(review.Deliverable)
 	var accepted string
 	var applyIntegration func() error
+	var verifiedIntegration *verifiedReviewIntegration
 	if proof != nil && strings.TrimSpace(review.Handoff) == "" {
 		review.Handoff = firstNonempty(proof.Report.Handoff, proof.Report.Summary)
 	}
@@ -859,9 +860,11 @@ func (e *Engine) accept(ctx context.Context, key string, review acceptance) erro
 				switch {
 				case proof != nil && accepted != "":
 					accepted = proof.Report.Commit
-					applyIntegration, err = prepareVerifiedReviewIntegration(ctx, *project, proof, run.Base)
+					verifiedIntegration, err = prepareVerifiedReviewIntegration(ctx, *project, proof, run.Base)
 					if err != nil {
 						err = &integrationFailure{err}
+					} else {
+						applyIntegration = verifiedIntegration.apply
 					}
 				case accepted != "":
 					var requiredParent string
@@ -935,7 +938,7 @@ func (e *Engine) accept(ctx context.Context, key string, review acceptance) erro
 	}
 	// Save the authorization and handoff before Git can update the target. A
 	// restarted runner can then settle the card against that exact commit.
-	integrating := proof != nil && applyIntegration != nil
+	integrating := verifiedIntegration != nil
 	save := func(state *State, authorize bool) error {
 		current := state.Tasks[key]
 		if current == nil || current.Status != Review || current.RunID != task.RunID ||
@@ -1014,12 +1017,23 @@ func (e *Engine) accept(ctx context.Context, key string, review acceptance) erro
 			}
 			if integrating {
 				intent := stored.ReviewIntegration
+				if authorize && intent.matches(proof) && (intent.Target != verifiedIntegration.target || intent.Checkout != verifiedIntegration.checkout) {
+					if intent.applied(ctx, *currentProject) {
+						target := firstNonempty(intent.Target, proof.TargetCommit, stored.Base)
+						if err := confirmAppliedIntegration(ctx, *currentProject, intent.Branch, intent.Checkout, target, intent.Commit); err != nil {
+							return &integrationFailure{err}
+						}
+					} else {
+						intent.Target, intent.Checkout = verifiedIntegration.target, verifiedIntegration.checkout
+					}
+				}
 				if !intent.matches(proof) || (authorize && !automatic && !intent.UserApproved) {
 					if !authorize {
 						return errCompletionChanged
 					}
 					intent = &reviewIntegration{ReviewID: proof.ID, Branch: proof.TargetBranch, Commit: accepted,
-						Handoff: review.Handoff, UserApproved: !automatic}
+						Handoff: review.Handoff, UserApproved: !automatic,
+						Target: verifiedIntegration.target, Checkout: verifiedIntegration.checkout}
 					stored.ReviewIntegration = intent
 				}
 				review.Handoff = intent.Handoff

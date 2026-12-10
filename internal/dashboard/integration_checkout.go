@@ -14,6 +14,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"agentdashboard/internal/runnerplatform"
 )
 
 func advanceIntegrationWithoutCheckout(ctx context.Context, repo, branch, ref, head, candidate string, changed error) error {
@@ -138,11 +140,11 @@ func withLockedCheckoutHeads(ctx context.Context, checkouts []approvalCheckoutHe
 }
 
 func lockIntegrationIndex(ctx context.Context, checkout string) (string, *os.File, error) {
-	index, err := gitText(ctx, checkout, "rev-parse", "--path-format=absolute", "--git-path", "index")
+	index, err := integrationIndexPath(ctx, checkout)
 	if err != nil {
 		return "", nil, err
 	}
-	file, err := os.OpenFile(index+".lock", os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o666)
+	file, err := os.OpenFile(index+".lock", os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o666)
 	if err != nil {
 		return "", nil, fmt.Errorf("Git could not lock the index in %q. Finish the other Git operation and retry approval: %w", checkout, err)
 	}
@@ -154,20 +156,31 @@ func fastForwardIntegrationCheckout(ctx context.Context, checkout, ref, head, ca
 	if err != nil {
 		return err
 	}
-	// Git can prepare the replacement index at the locked path.
-	lock := file.Name()
-	published := false
+	var directory string
+	keepFiles, keepLock := false, false
 	defer func() {
-		if !published {
-			_ = os.Remove(lock + ".lock")
-			_ = os.Remove(lock)
+		if !keepLock {
+			_ = releaseIntegrationIndex(file)
+		} else {
+			_ = file.Close()
+		}
+		if directory != "" && !keepFiles {
+			_ = os.RemoveAll(directory)
 		}
 	}()
+	if err := runnerplatform.LockFile(file); err != nil {
+		return err
+	}
+	directory, err = os.MkdirTemp(filepath.Dir(index), integrationIndexPrefix)
+	if err != nil {
+		return err
+	}
+	prepared := filepath.Join(directory, "index")
 	data, err := os.ReadFile(index)
 	if err == nil {
-		_, err = file.Write(data)
+		err = os.WriteFile(prepared, data, 0o666)
 	}
-	if err := errors.Join(err, file.Close()); err != nil {
+	if err != nil {
 		return err
 	}
 
@@ -182,39 +195,29 @@ func fastForwardIntegrationCheckout(ctx context.Context, checkout, ref, head, ca
 				return fmt.Errorf("Finish the Git operation in %q before approving (%s).", checkout, marker)
 			}
 		}
-		paths, err := gitOutput(ctx, checkout, "diff", "--name-only", "--no-renames", "--ignore-submodules=none", "-z", head, candidate, "--")
+		changedPaths, err := integrationChangedPaths(ctx, checkout, head, candidate)
 		if err != nil {
 			return err
-		}
-		var changedPaths []string
-		if len(paths) != 0 {
-			changedPaths = strings.Split(strings.TrimSuffix(string(paths), "\x00"), "\x00")
 		}
 		ignoreCase, _ := gitText(ctx, checkout, "config", "--bool", "--get", "core.ignorecase")
 		if err := checkIntegrationOverlap(ctx, checkout, head, changedPaths, ignoreCase == "true"); err != nil {
 			return err
 		}
-		if _, err := runGitWithIndex(ctx, checkout, lock, "read-tree", "--dry-run", "-m", "-u", head, candidate); err != nil {
+		if _, err := runGitWithIndex(ctx, checkout, prepared, "read-tree", "--dry-run", "-m", "-u", head, candidate); err != nil {
 			return integrationCheckoutError(checkout, err)
 		}
 		if err := checkIntegrationFilters(ctx, checkout, filepath.Dir(index), candidate, changedPaths); err != nil {
 			return integrationCheckoutError(checkout, err)
 		}
-		backup, err := saveIntegrationFiles(checkout, filepath.Dir(index), changedPaths, ignoreCase == "true")
+		backup, err := saveIntegrationFiles(checkout, directory, changedPaths, ignoreCase == "true")
 		if err != nil {
 			return fmt.Errorf("Save checkout files before approval: %w", err)
 		}
-		keepBackup := false
-		defer func() {
-			if !keepBackup {
-				backup.remove()
-			}
-		}()
 		restore := func(cause error) error {
 			// A second Git checkout could fail in the same filter. Restore the
 			// original working file contents directly while the index is locked.
 			if err := backup.restore(); err != nil {
-				keepBackup = true
+				keepFiles = true
 				return errors.Join(cause, fmt.Errorf("Restore checkout files. Originals remain in %q: %w", backup.directory, err))
 			}
 			return cause
@@ -230,7 +233,7 @@ func fastForwardIntegrationCheckout(ctx context.Context, checkout, ref, head, ca
 
 		// Finish publishing or restoring the checkout together with the ref update.
 		applyCtx := context.WithoutCancel(ctx)
-		if _, err := runGitWithIndex(applyCtx, checkout, lock, "read-tree", "-m", "-u", head, candidate); err != nil {
+		if _, err := runGitWithIndex(applyCtx, checkout, prepared, "read-tree", "-m", "-u", head, candidate); err != nil {
 			problem := integrationCheckoutError(checkout, err)
 			if isCheckoutOverlap(err) {
 				// Git rejected a late edit before updating the working tree.
@@ -238,19 +241,29 @@ func fastForwardIntegrationCheckout(ctx context.Context, checkout, ref, head, ca
 			}
 			return restore(problem)
 		}
-		if err := commit(); err != nil {
-			if current, _ := gitText(applyCtx, checkout, "rev-parse", "--verify", ref); current != candidate {
-				return restore(err)
-			}
-		}
-		if err := os.Rename(lock, index); err != nil {
-			if _, refErr := gitText(applyCtx, checkout, "update-ref", "-m", "Restore after failed index update", ref, head, candidate); refErr != nil {
-				keepBackup = true
-				return errors.Join(err, fmt.Errorf("Restore the integration ref. Original checkout files remain in %q: %w", backup.directory, refErr))
-			}
+		// The receipt and prepared index must survive a stop after Git commits
+		// the ref. Keep the standard index lock until the index is published.
+		if err := saveIntegrationIndexReceipt(file, prepared, ref, head, candidate, revisionOf(data)); err != nil {
 			return restore(err)
 		}
-		published = true
+		if err := commit(); err != nil {
+			current, readErr := gitText(applyCtx, checkout, "rev-parse", "--verify", ref)
+			if readErr == nil && current == head {
+				return restore(err)
+			}
+			if readErr != nil || current != candidate {
+				keepFiles, keepLock = true, true
+				return errors.Join(err, readErr)
+			}
+		}
+		keepFiles, keepLock = true, true
+		if err := checkIntegrationPublicationRef(applyCtx, checkout, ref, candidate); err != nil {
+			return fmt.Errorf("Finish publishing the integration index in %q: %w", checkout, err)
+		}
+		if err := publishIntegrationIndex(file, index, prepared); err != nil {
+			return fmt.Errorf("Finish publishing the integration index in %q: %w", checkout, err)
+		}
+		keepFiles = false
 		return nil
 	})
 }
@@ -327,16 +340,7 @@ func checkIntegrationOverlap(ctx context.Context, checkout, head string, changed
 	if len(changed) == 0 {
 		return nil
 	}
-	files, directories := map[string]bool{}, map[string]bool{}
-	for _, name := range changed {
-		if ignoreCase {
-			name = strings.ToLower(name)
-		}
-		files[name] = true
-		for dir := path.Dir(name); dir != "."; dir = path.Dir(dir) {
-			directories[dir] = true
-		}
-	}
+	overlaps := integrationPathOverlap(changed, ignoreCase)
 	for _, local := range []struct {
 		kind string
 		args []string
@@ -351,18 +355,37 @@ func checkIntegrationOverlap(ctx context.Context, checkout, head string, changed
 			return err
 		}
 		for _, name := range strings.Split(strings.TrimSuffix(string(out), "\x00"), "\x00") {
-			key := name
-			if ignoreCase {
-				key = strings.ToLower(name)
-			}
-			overlap := files[key] || directories[key]
-			for dir := path.Dir(key); !overlap && dir != "."; dir = path.Dir(dir) {
-				overlap = files[dir]
-			}
-			if overlap {
+			if overlaps(name) {
 				return fmt.Errorf("Set aside the %s before approving. The candidate overlaps %q in %q.", local.kind, name, checkout)
 			}
 		}
 	}
 	return nil
+}
+
+func integrationPathOverlap(changed []string, ignoreCase bool) func(string) bool {
+	files, directories := map[string]bool{}, map[string]bool{}
+	for _, name := range changed {
+		if ignoreCase {
+			name = strings.ToLower(name)
+		}
+		files[name] = true
+		for dir := path.Dir(name); dir != "."; dir = path.Dir(dir) {
+			directories[dir] = true
+		}
+	}
+	return func(name string) bool {
+		if ignoreCase {
+			name = strings.ToLower(name)
+		}
+		if files[name] || directories[name] {
+			return true
+		}
+		for dir := path.Dir(name); dir != "."; dir = path.Dir(dir) {
+			if files[dir] {
+				return true
+			}
+		}
+		return false
+	}
 }

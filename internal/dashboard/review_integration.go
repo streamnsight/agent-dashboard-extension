@@ -15,6 +15,8 @@ type reviewIntegration struct {
 	Commit       string `json:"commit"`
 	Handoff      string `json:"handoff"`
 	UserApproved bool   `json:"userApproved,omitempty"`
+	Target       string `json:"target,omitempty"`
+	Checkout     string `json:"checkout,omitempty"`
 }
 
 func (intent *reviewIntegration) matches(review *projectReview) bool {
@@ -62,13 +64,14 @@ func (e *Engine) clearUnappliedReviewIntegration(ctx context.Context, run *Run, 
 	}
 }
 
-func (e *Engine) recoverReviewIntegrations(ctx context.Context) {
+func (e *Engine) recoverReviewIntegrations(ctx context.Context) map[string]bool {
 	e.approvalMu.Lock()
 	defer e.approvalMu.Unlock()
 	state, err := e.store.Read(ctx)
 	if err != nil {
-		return
+		return nil
 	}
+	applied := make(map[string]bool)
 	for _, run := range state.Runs {
 		intent, task := run.ReviewIntegration, state.Tasks[run.TaskKey]
 		if intent == nil || run.AcceptedAt != 0 || task == nil {
@@ -78,6 +81,7 @@ func (e *Engine) recoverReviewIntegrations(ctx context.Context) {
 		if project == nil || !intent.applied(ctx, *project) {
 			continue
 		}
+		applied[run.ID] = true
 		settled := false
 		err := e.store.Change(ctx, func(state *State) error {
 			stored, registered := state.Runs[run.ID], state.Projects[project.ID]
@@ -86,10 +90,17 @@ func (e *Engine) recoverReviewIntegrations(ctx context.Context) {
 				return nil
 			}
 			index := slices.IndexFunc(stored.ProjectReviews, func(review projectReview) bool { return intent.matches(&review) })
-			if index >= 0 && intent.applied(ctx, *registered) {
-				recordAcceptedResult(state.Tasks[task.Key], stored, &stored.ProjectReviews[index], intent.Commit, "", intent.Handoff)
-				settled = true
+			if index == -1 || !intent.applied(ctx, *registered) {
+				return nil
 			}
+			review := &stored.ProjectReviews[index]
+			target := firstNonempty(intent.Target, review.TargetCommit, stored.Base)
+			if err := confirmAppliedIntegration(ctx, *registered, intent.Branch, intent.Checkout, target, intent.Commit); err != nil {
+				review.Status, review.Reason = projectReviewGit, bounded(err.Error(), 1000)
+				return nil
+			}
+			recordAcceptedResult(state.Tasks[task.Key], stored, review, intent.Commit, "", intent.Handoff)
+			settled = true
 			return nil
 		})
 		if err != nil {
@@ -98,4 +109,5 @@ func (e *Engine) recoverReviewIntegrations(ctx context.Context) {
 			removeReviewCheckout(project.Path, e.reviewDirectory(intent.ReviewID))
 		}
 	}
+	return applied
 }

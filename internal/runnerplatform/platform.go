@@ -26,6 +26,9 @@ func LockRunnerStartup(directory string) (*os.File, error) {
 	return lockRunnerFile(directory, "runner-startup.lock")
 }
 
+// LockFile acquires a nonblocking exclusive lock until file is closed.
+func LockFile(file *os.File) error { return lockFile(file) }
+
 func lockRunnerFile(directory, filename string) (*os.File, error) {
 	lock, err := os.OpenFile(filepath.Join(directory, filename), os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {

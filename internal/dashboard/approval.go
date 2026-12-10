@@ -179,7 +179,7 @@ func advanceIntegration(ctx context.Context, project Project, branch, head, resu
 		return changed
 	}
 	if current == result {
-		return nil
+		return confirmAppliedIntegration(ctx, project, branch, checkout, head, result)
 	}
 	if path, err := integrationCheckout(ctx, project.Path, ref); err != nil || path != checkout || current != head {
 		return changed
