@@ -425,11 +425,13 @@ test('metadata-only Claude history offers exact terminal resume in the same stor
       projectDirectory: 'named_history', choice: 'Open in Terminal'
     });
     const metadata = { type: 'system', subtype: 'local_command', content: 'Session renamed', sessionId: chat.id, cwd: chat.cwd };
+    const command = { type: 'user', sessionId: chat.id, cwd: chat.cwd, message: { role: 'user',
+      content: '<command-name>/rename</command-name>\n<command-message>rename</command-message>\n<command-args>Fixture</command-args>' } };
     const hidden = { ...JSON.parse(claudeMessage(chat.id, chat.cwd)), isMeta: true };
     const child = { ...JSON.parse(claudeMessage(chat.id, chat.cwd)), isSidechain: true };
     const other = claudeMessage('a0244479-438d-43fd-a929-deb36d2d9123', chat.cwd);
     const transcript = path.join(config, 'projects', 'named_history', `${chat.id}.jsonl`);
-    const contents = [metadata, hidden, child, { type: 'user' }].map(entry => JSON.stringify(entry)).concat(other, '{', '').join('\n');
+    const contents = [metadata, command, hidden, child, { type: 'user' }].map(entry => JSON.stringify(entry)).concat(other, '{', '').join('\n');
     await fs.writeFile(transcript, contents);
 
     const session = { ...chat, launcher: planning ? 'claude-new' : 'claude-interactive', planningGuidePending: planning };

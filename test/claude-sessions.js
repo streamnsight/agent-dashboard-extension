@@ -68,8 +68,12 @@ async function verifyClaudeSessions(runner, first, worktree) {
     const worktreePrompt = 'Claude fixture saved the worktree conversation';
     const worktreeHistory = await saveHistory(imported.sessionId, imported.cwd, worktreePrompt, project.path);
     const conversation = await fs.readFile(worktreeHistory, 'utf8');
-    const metadata = JSON.stringify({ type: 'system', subtype: 'local_command', content: 'Session renamed',
-      sessionId: imported.sessionId, cwd: imported.cwd }) + '\n';
+    const metadata = [
+      { type: 'custom-title', customTitle: imported.name },
+      { type: 'user', message: { role: 'user',
+        content: '<command-name>/rename</command-name>\n<command-message>rename</command-message>\n<command-args>Saved worktree chat</command-args>' } },
+      { type: 'system', subtype: 'local_command', content: 'Session renamed' }
+    ].map(entry => JSON.stringify({ ...entry, sessionId: imported.sessionId, cwd: imported.cwd })).join('\n') + '\n';
     await fs.writeFile(worktreeHistory, metadata);
     await changeInventory(stateFile, rows => rows.push(imported));
     const importedKey = `external:claude:${imported.sessionId}`;

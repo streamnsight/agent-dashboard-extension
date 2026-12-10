@@ -23,6 +23,7 @@ function workspaceContains(directory) {
 
 const claudeExtension = 'anthropic.claude-code';
 const claudeSessionId = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+const claudeLocalCommand = /^<command-name>\/[^<\r\n]+<\/command-name>\s*<command-message>[^<]*<\/command-message>\s*<command-args>.*<\/command-args>$/s;
 
 async function claudeTranscriptHasConversation(filename, id, cwd) {
   const file = await fs.open(filename, 'r').catch(() => undefined);
@@ -36,8 +37,9 @@ async function claudeTranscriptHasConversation(filename, id, cwd) {
       const voice = entry.type === 'system' && entry.subtype === 'voice_call_talk' && entry.origin?.kind === 'voice-call';
       if (entry.type !== 'user' && entry.type !== 'assistant' && !voice) continue;
       const content = voice ? entry.blocks ?? entry.content : entry.message?.content;
-      const hasContent = typeof content === 'string' ? content.trim().length > 0 :
-        Array.isArray(content) && content.some(block => typeof block?.type === 'string');
+      const text = typeof content === 'string' ? content.trim() : '';
+      if (entry.type === 'user' && claudeLocalCommand.test(text)) continue;
+      const hasContent = text.length > 0 || (Array.isArray(content) && content.some(block => typeof block?.type === 'string'));
       const matchesId = typeof entry.sessionId === 'string' && entry.sessionId.toLowerCase() === id;
       if (!hasContent || ((cwd || entry.sessionId) && !matchesId)) continue;
       if (!cwd) return true;
