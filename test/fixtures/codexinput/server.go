@@ -25,6 +25,7 @@ const (
 	ActiveQuestion   = "Which board should I check first?"
 	OrdinaryQuestion = "The checks are running. Could they finish before lunch?"
 	CancelQuestion   = "Should I capture a second screenshot?"
+	secondRequestID  = "second-input"
 )
 
 type row = map[string]any
@@ -156,6 +157,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 			}
 			result = row{"turnId": "boards-turn"}
 		case "":
+			if string(rpc.ID) == fmt.Sprintf("%q", secondRequestID) && slices.Equal(rpc.Result.Answers["board"].Answers, []string{"Global Board"}) {
+				s.notify("serverRequest/resolved", row{"requestId": secondRequestID})
+				break
+			}
 			answers := rpc.Result.Answers["desktop"].Answers
 			if s.stage == "native" && string(rpc.ID) == fmt.Sprintf("%q", s.nativeID) && len(answers) == 1 && answers[0] == "Desktop 2" {
 				s.stage = "tool-accepted"
@@ -238,6 +243,12 @@ func (s *Server) checkReview(review row, prompt string) (row, error) {
 
 func (s *Server) advance() bool {
 	switch s.stage {
+	case "native":
+		_ = s.client.WriteJSON(row{"method": "item/tool/requestUserInput", "id": secondRequestID, "params": row{
+			"threadId": ThreadID, "turnId": "dock-turn", "itemId": "select-board",
+			"questions": []row{{"id": "board", "question": "Which board should retain this request?",
+				"options": []row{{"label": "Global Board"}, {"label": "Project Board"}}}},
+		}})
 	case "tool-accepted":
 		s.item(row{"id": "dock-handoff", "type": "agentMessage", "text": "[[dashboard:needs-input]]\n" + FallbackQuestion})
 		s.finish("fallback")
