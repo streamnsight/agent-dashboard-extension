@@ -14,6 +14,8 @@
 
 - When a card reaches **Done**, check that its accepted integration commit is on local `main`. Merge verified changes that are ready for release and run the full suite on the merge candidate.
 - After each feature reaches `main`, build and install a new versioned VSIX and verify that the editor connects to the matching runner.
+- After verifying the release, check `git worktree list` for the feature's temporary worker and review worktrees. Verify each worktree HEAD and local feature branch tip with `git merge-base --is-ancestor <tip> main`. Check for active sessions, unfinished reviews, and saved local files or edits before removal.
+- Remove clean, inactive, merged worktrees with `git worktree remove <path>` and delete their merged local feature branches with `git branch -d <branch>`. Check `git worktree list` and `git branch --list` afterward. Preserve the registered checkout, integration branches, unmerged work, and local files that cannot be recreated from the repository.
 
 ## Workbench validation
 
