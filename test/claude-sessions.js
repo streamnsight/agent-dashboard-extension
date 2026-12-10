@@ -66,21 +66,30 @@ async function verifyClaudeSessions(runner, first, worktree) {
 
     const imported = { sessionId: randomUUID(), name: 'Saved worktree chat', cwd: await fs.realpath(worktree), kind: 'interactive', status: 'busy' };
     const worktreePrompt = 'Claude fixture saved the worktree conversation';
-    const worktreeHistory = await saveHistory(imported.sessionId, imported.cwd, worktreePrompt, project.path);
-    const conversation = await fs.readFile(worktreeHistory, 'utf8');
+    await saveHistory(imported.sessionId, imported.cwd, worktreePrompt, project.path);
+    const renamed = { ...imported, sessionId: randomUUID(), name: 'Rename-only worktree chat' };
+    const renameHistory = await saveHistory(renamed.sessionId, renamed.cwd, 'Discarded fixture messages', project.path);
     const metadata = [
-      { type: 'custom-title', customTitle: imported.name },
+      { type: 'custom-title', customTitle: renamed.name },
       { type: 'user', message: { role: 'user',
-        content: '<command-name>/rename</command-name>\n<command-message>rename</command-message>\n<command-args>Saved worktree chat</command-args>' } },
+        content: '<command-name>/rename</command-name>\n<command-message>rename</command-message>\n<command-args>Rename-only worktree chat</command-args>' } },
       { type: 'system', subtype: 'local_command', content: 'Session renamed' }
-    ].map(entry => JSON.stringify({ ...entry, sessionId: imported.sessionId, cwd: imported.cwd })).join('\n') + '\n';
-    await fs.writeFile(worktreeHistory, metadata);
-    await changeInventory(stateFile, rows => rows.push(imported));
-    const importedKey = `external:claude:${imported.sessionId}`;
+    ].map(entry => JSON.stringify({ ...entry, sessionId: renamed.sessionId, cwd: renamed.cwd })).join('\n') + '\n';
+    await fs.writeFile(renameHistory, metadata);
+    await changeInventory(stateFile, rows => rows.push(imported, renamed));
+    const chats = [imported, renamed];
     const getBoard = () => runner.call('board');
-    await until(async () => (await getBoard()).tasks[importedKey]?.projectId === project.id, 'worktree session was not discovered in its owning project');
-    await changeInventory(stateFile, rows => { rows.find(row => row.sessionId === imported.sessionId).status = 'idle'; });
-    await until(async () => (await getBoard()).sessions[`claude:${imported.sessionId}`]?.status === 'idle');
+    await until(async () => {
+      const { tasks } = await getBoard();
+      return chats.every(chat => tasks[`external:claude:${chat.sessionId}`]?.projectId === project.id);
+    }, 'worktree sessions were not discovered in their owning project');
+    await changeInventory(stateFile, rows => {
+      for (const chat of chats) rows.find(row => row.sessionId === chat.sessionId).status = 'idle';
+    });
+    await until(async () => {
+      const { sessions } = await getBoard();
+      return chats.every(chat => sessions[`claude:${chat.sessionId}`]?.status === 'idle');
+    });
 
     const openCard = async (board, title) => {
       if (board === 'global') await master.bringToFront();
@@ -89,12 +98,11 @@ async function verifyClaudeSessions(runner, first, worktree) {
       await card.getByRole('button', { name: board === 'global' ? 'Open Session' : title, exact: true }).click();
     };
     await fs.rm(resumed, { force: true });
-    await openCard('global', imported.name);
-    const renamedWindow = await projectWindow(browser, imported.cwd, master);
+    await openCard('global', renamed.name);
+    const renamedWindow = await projectWindow(browser, renamed.cwd, master);
     await chooseTerminal(renamedWindow, native ? /saved history/ : /Install or enable/, resumed);
-    assert.deepEqual(await closedTerminalReceipt(resumed, imported.sessionId), { sessionId: imported.sessionId, cwd: imported.cwd });
-    assert.equal(await fs.readFile(worktreeHistory, 'utf8'), metadata);
-    await fs.writeFile(worktreeHistory, metadata + conversation);
+    assert.deepEqual(await closedTerminalReceipt(resumed, renamed.sessionId), { sessionId: renamed.sessionId, cwd: renamed.cwd });
+    assert.equal(await fs.readFile(renameHistory, 'utf8'), metadata);
     console.log('Rename-only history offered explicit terminal resume with the original worktree and UUID');
 
     for (const board of ['global', 'project']) {

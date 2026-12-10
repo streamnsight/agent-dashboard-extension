@@ -445,6 +445,14 @@ test('metadata-only Claude history offers exact terminal resume in the same stor
     assert.deepEqual(calls[1], ['terminal', chat.cwd, args]);
     assert.equal(terminals[0].creationOptions.env.CLAUDE_CODE_PROJECT_DIR_NAME, 'named_history');
     assert.equal(await fs.readFile(transcript, 'utf8'), contents);
+
+    if (!planning) {
+      terminals[0].exitStatus = { code: 0 };
+      calls.length = 0;
+      await fs.appendFile(transcript, claudeMessage(chat.id, chat.cwd) + '\n');
+      assert.equal(await launcher.open(session, claudeRuntime), true);
+      assert.deepEqual(calls, [['vscode.open', `vscode-insiders://anthropic.claude-code/open?session=${chat.id}&windowId=3`]]);
+    }
   }
 });
 
