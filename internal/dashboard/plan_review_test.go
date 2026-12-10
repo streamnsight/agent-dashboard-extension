@@ -17,6 +17,7 @@ func TestPlanReviewFollowsSavedDraft(t *testing.T) {
 	store, root := testStore(t)
 	project := registerTestProject(t, store, filepath.Join(root, "app"), ClaudeAgent)
 	engine, _, _ := simulatedEngine(store)
+	must(t, engine.SetProjectPaused(ctx, project.ID, true))
 	plan := filepath.Join(project.Path, "PLAN.md")
 	check := func(markdown string, changes, issues int, empty, needsReview bool) string {
 		t.Helper()
@@ -72,16 +73,15 @@ func TestPlanReviewFollowsSavedDraft(t *testing.T) {
 	invalid := strings.ReplaceAll(draft, "Depends on: none", "Depends on: APP-99")
 	write(t, plan, invalid)
 	invalidRevision := check(invalid, 1, 1, false, true)
-	if _, err := store.Publish(ctx, project.ID, revision, false); err == nil || !strings.Contains(err.Error(), "changed since preview") {
+	if _, err := store.Publish(ctx, project.ID, revision, true); err == nil || !strings.Contains(err.Error(), "changed since preview") {
 		t.Fatalf("publishing the stale preview returned %v", err)
 	}
-	if _, err := store.Publish(ctx, project.ID, invalidRevision, false); err == nil || !strings.Contains(err.Error(), "APP-99") {
+	if _, err := store.Publish(ctx, project.ID, invalidRevision, true); err == nil || !strings.Contains(err.Error(), "APP-99") {
 		t.Fatalf("publishing the invalid draft returned %v", err)
 	}
 	state := readState(t, store)
 	current := state.Projects[project.ID]
-	if len(state.Tasks) != 0 || current.Paused != project.Paused ||
-		current.HoldNewStarts != project.HoldNewStarts || current.Revision != "" {
+	if len(state.Tasks) != 0 || !current.Paused || current.HoldNewStarts || current.Revision != "" {
 		t.Fatal("a failed publication changed the board or the project's run state")
 	}
 
@@ -105,6 +105,7 @@ func TestPublishRunChoiceSurvivesConcurrentSubmissions(t *testing.T) {
 	store, root := testStore(t)
 	project := registerTestProject(t, store, filepath.Join(root, "app"), ClaudeAgent)
 	engine, _, claude := simulatedEngine(store)
+	must(t, engine.SetProjectPaused(ctx, project.ID, true))
 	api := localAPI{engine: engine}
 	markdown := "## Tasks\n" + taskMarkdown("APP-01", "none", ClaudeAgent)
 	write(t, filepath.Join(project.Path, "PLAN.md"), markdown)
@@ -127,7 +128,8 @@ func TestPublishRunChoiceSurvivesConcurrentSubmissions(t *testing.T) {
 	state := readState(t, store)
 	paused := state.Projects[project.ID].Paused
 	submit(paused) // Retry the opposite choice.
-	if current := readState(t, store); current.Projects[project.ID].Paused != paused || len(current.Tasks) != 1 {
+	if current := readState(t, store); current.Projects[project.ID].Paused != paused ||
+		current.Projects[project.ID].Revision != revision || len(current.Tasks) != 1 {
 		t.Fatal("another submission overrode the first publication or duplicated its cards")
 	}
 	var stored []byte
@@ -148,7 +150,48 @@ func TestPublishRunChoiceSurvivesConcurrentSubmissions(t *testing.T) {
 	}
 }
 
-func TestPublishHoldLetsAnActiveCodexWorkerContinue(t *testing.T) {
+func TestPublishPlanPreservesPauseAndCanStart(t *testing.T) {
+	ctx := context.Background()
+	store, root := testStore(t)
+	project := registerTestProject(t, store, filepath.Join(root, "app"), ClaudeAgent)
+	engine, _, claude := simulatedEngine(store)
+	api := localAPI{engine: engine}
+	plan := filepath.Join(project.Path, "PLAN.md")
+	key := projectTaskKey(project.ID, "APP-01")
+	must(t, engine.Settings(ctx, Settings{MaxConcurrent: 2}))
+
+	for i, step := range []struct {
+		title string
+		start bool
+	}{
+		{"First draft", false},
+		{"Revised plan", false},
+		{"Plan ready to run", true},
+	} {
+		write(t, plan, "# "+step.title+"\n\n## Tasks\n"+taskMarkdown("APP-01", "none", ClaudeAgent))
+		preview, err := store.Preview(ctx, project.ID)
+		must(t, err)
+		if i == 0 {
+			// Pause after previewing so the publication must use the latest state.
+			must(t, engine.SetProjectPaused(ctx, project.ID, true))
+		}
+		_, err = api.invoke(ctx, apiRequest{Action: "publish", ProjectID: project.ID, Revision: preview.Revision, Start: step.start})
+		must(t, err)
+		state := readState(t, store)
+		current := state.Projects[project.ID]
+		card := state.Tasks[key]
+		if card == nil || card.Revision != preview.Revision || current.Revision != preview.Revision ||
+			current.Paused == step.start || current.HoldNewStarts {
+			t.Fatalf("%s did not save the card and run state together: %+v", step.title, current)
+		}
+		runCycle(t, engine)
+		if step.start && claude.starts != 1 || !step.start && claude.starts != 0 {
+			t.Fatalf("%s started %d workers", step.title, claude.starts)
+		}
+	}
+}
+
+func TestPublishPlanKeepsAnActiveCodexWorkerRunning(t *testing.T) {
 	ctx := context.Background()
 	engine, fixture, project, _ := coordinationFixture(t, 2)
 	must(t, engine.store.Change(ctx, func(state *State) error {
@@ -165,7 +208,7 @@ func TestPublishHoldLetsAnActiveCodexWorkerContinue(t *testing.T) {
 	markdown := "## Tasks\n" + strings.ReplaceAll(taskMarkdown("APP-01", "none", CodexAgent), "Implement", "Revise") +
 		taskMarkdown("APP-02", "none", CodexAgent)
 	write(t, filepath.Join(project.Path, "PLAN.md"), markdown)
-	_, err := engine.store.Publish(ctx, project.ID, revisionOf([]byte(markdown)), false)
+	revision, err := engine.store.Publish(ctx, project.ID, revisionOf([]byte(markdown)), false)
 	must(t, err)
 	runCycle(t, engine)
 	board, err := engine.Board(ctx, project.ID)
@@ -173,66 +216,72 @@ func TestPublishHoldLetsAnActiveCodexWorkerContinue(t *testing.T) {
 	current := board.Runs[board.Tasks[firstKey].RunID]
 	content, err := os.ReadFile(work)
 	must(t, err)
-	if current.ID != active.ID || current.SessionID != active.SessionID || current.Phase != phaseActive ||
+	if current.ID != active.ID || current.SessionID != active.SessionID || current.Revision != active.Revision || current.Phase != phaseActive ||
 		!current.Spec.equal(active.Spec) || board.Tasks[firstKey].Status != InProgress ||
 		string(content) != "in-flight changes\n" || fixture.interrupts() != 0 {
 		t.Fatalf("publication changed the in-flight attempt: %+v", current)
 	}
-	if board.Tasks[nextKey].Status != TODO || board.Tasks[nextKey].RunID != "" || board.Blocked[nextKey] != projectPausedReason ||
-		board.ProjectPausing[project.ID] != "" || board.Plans[project.ID].NeedsReview {
-		t.Fatalf("the published plan did not hold new starts: %+v", board)
-	}
-	must(t, engine.SetProjectPaused(ctx, project.ID, false))
-	runCycle(t, engine)
-	if readState(t, engine.store).Tasks[nextKey].Status != InProgress || fixture.interrupts() != 0 {
-		t.Fatal("Run did not dispatch the next task alongside the original session")
+	if board.Projects[project.ID].Paused || board.Plans[project.ID].PublishedRevision != revision || board.Plans[project.ID].NeedsReview ||
+		board.Tasks[nextKey].Status != InProgress || board.Tasks[nextKey].Revision != revision {
+		t.Fatalf("the published plan did not start the next task alongside the original session: %+v", board.Tasks[nextKey])
 	}
 }
 
-func TestPublishPlanExplainsQueuedReviewUntilRun(t *testing.T) {
+func TestPublishPlanKeepsQueuedReviewRunning(t *testing.T) {
 	ctx := context.Background()
-	engine, fixture, project, _, run, commit := reviewWorkerFixture(t, "auto_review", "pilot")
+	engine, fixture, project, planning, run, commit := reviewWorkerFixture(t, "auto_review", "pilot")
 	api := localAPI{engine: engine}
 	plan := filepath.Join(project.Path, "PLAN.md")
 	original, err := os.ReadFile(plan)
 	must(t, err)
-	publish := func(heading string) {
+	publish := func(heading string, start bool) string {
 		t.Helper()
 		markdown := "# " + heading + "\n\n" + string(original)
 		write(t, plan, markdown)
-		_, err := api.invoke(ctx, apiRequest{Action: "publish", ProjectID: project.ID, Revision: revisionOf([]byte(markdown))})
+		revision := revisionOf([]byte(markdown))
+		_, err := api.invoke(ctx, apiRequest{Action: "publish", ProjectID: project.ID, Revision: revision, Start: start})
 		must(t, err)
 		runCycle(t, engine)
+		return revision
 	}
-	checkBoards := func(paused bool, stage, reason, reviewerID string) {
+	checkBoards := func(revision, stage, reason, reviewerID string) {
 		t.Helper()
 		for _, scope := range []string{"", project.ID} {
 			board, err := engine.Board(ctx, scope)
 			must(t, err)
 			current, card := board.Projects[project.ID], board.Tasks[run.TaskKey]
-			if current.Paused != paused || current.HoldNewStarts != paused || (reviewerID == "" && current.ReviewTurn != nil) ||
-				card.Status != Review || card.RunID != run.ID || board.ReviewStage[run.TaskKey] != stage ||
+			if current.Paused || current.HoldNewStarts || current.Revision != revision || current.PlanningSession != planning.ID ||
+				board.Plans[project.ID].PublishedRevision != revision || board.Plans[project.ID].NeedsReview ||
+				card.Status != Review || card.RunID != run.ID || board.Runs[run.ID].SessionID != run.SessionID || board.ReviewStage[run.TaskKey] != stage ||
 				board.Blocked[run.TaskKey] != reason || board.ReviewerSessions[run.TaskKey] != reviewerID {
-				t.Errorf("scope %q has pause %t/%t, stage %q, reason %q, and reviewer %q", scope, current.Paused, current.HoldNewStarts,
+				t.Errorf("scope %q has revision %q, paused %t, review stage %q, reason %q, and reviewer %q", scope, current.Revision, current.Paused,
 					board.ReviewStage[run.TaskKey], board.Blocked[run.TaskKey], board.ReviewerSessions[run.TaskKey])
 			}
 		}
 	}
 
-	publish("Notes for the next revision")
-	checkBoards(true, "queued", "Project paused after Publish Plan. Select Run to resume review.", "")
-	paused := false
-	_, err = api.invoke(ctx, apiRequest{Action: "projectRunState", ProjectID: project.ID, Paused: &paused})
-	must(t, err)
-	runCycle(t, engine)
+	checkBoards(revisionOf(original), "queued", "Ready for the reviewer", "")
+	revision := publish("Notes for the next revision", false)
 	reviewer := requireReviewTurn(t, engine, project, run)
 	if reviewer.Result.RunID != run.ID || reviewer.Result.Commit != commit || len(fixture.prompts(reviewer.Turn.SessionID)) != 1 {
-		t.Fatal("Run did not send the original result to its reviewer once")
+		t.Fatal("publication did not send the original result to its reviewer once")
 	}
-	checkBoards(false, "checking", "The reviewer is checking the worker result", reviewer.Turn.SessionID)
+	checkBoards(revision, "checking", "The reviewer is checking the worker result", reviewer.Turn.SessionID)
 
 	const question = "Which result should the reviewer use?"
 	fixture.finish(t, reviewer.Turn.SessionID, blockingInputMarker+"\n"+question, 0)
-	publish("Notes while the reviewer is waiting")
-	checkBoards(true, "decision", question, reviewer.Turn.SessionID)
+	runCycle(t, engine)
+	session := sessionKey(CodexAgent, reviewer.Turn.SessionID)
+	pending := readState(t, engine.store).Sessions[session].Input
+	if !pending.pending() {
+		t.Fatal("the reviewer did not save its pending request")
+	}
+	revision = publish("Notes while the reviewer is waiting", false)
+	checkBoards(revision, "decision", question, reviewer.Turn.SessionID)
+	must(t, engine.SetProjectPaused(ctx, project.ID, true))
+	revision = publish("Notes before starting again", true)
+	checkBoards(revision, "decision", question, reviewer.Turn.SessionID)
+	if input := readState(t, engine.store).Sessions[session].Input; input == nil || *input != *pending {
+		t.Fatalf("publication changed the pending request: %+v", input)
+	}
 }

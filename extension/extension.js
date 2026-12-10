@@ -379,6 +379,18 @@ class Dashboard {
     return vscode.window.showTextDocument(document, { viewColumn: vscode.ViewColumn.One, ...options });
   }
 
+  async openProjectPlan(project, edit) {
+    const filename = path.join(project.path, 'PLAN.md');
+    try {
+      await fs.access(filename);
+    } catch (error) {
+      if (error.code !== 'ENOENT') throw error;
+      throw new Error(`No PLAN.md found for ${project.name}.`);
+    }
+    if (edit) return this.openFile(filename);
+    return vscode.commands.executeCommand('markdown.showPreview', vscode.Uri.file(filename));
+  }
+
   async openFolder(filename) {
     await fs.access(filename);
     return vscode.commands.executeCommand('vscode.openFolder', vscode.Uri.file(filename), { forceNewWindow: true });
@@ -1023,7 +1035,8 @@ class Dashboard {
           connection.detail = null;
         }
         break;
-      case 'plan': if (project) await this.openFile(path.join(project.path, 'PLAN.md')); break;
+      case 'plan':
+      case 'editPlan': if (project) await this.openProjectPlan(project, msg.type === 'editPlan'); break;
       case 'projectBoard': if (project) await this.openProjectBoard(project); break;
       case 'planning': if (project) await this.planning(project); break;
       case 'planningInstructions': if (project) await this.showPlanningInstructions(project); break;
