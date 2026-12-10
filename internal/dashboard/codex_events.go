@@ -19,6 +19,7 @@ var codexApprovalDecisions = []string{"accept", "decline", "cancel"}
 type codexActivityEvents struct {
 	FinishedTurns map[string]bool `json:"finishedTurns,omitempty"`
 	ResolvedItems map[string]bool `json:"resolvedItems,omitempty"`
+	ObservedTurns map[string]bool `json:"observedTurns,omitempty"`
 }
 
 func (s Session) activityEvents() codexActivityEvents {
@@ -29,6 +30,27 @@ func (s Session) activityEvents() codexActivityEvents {
 }
 
 func (s Session) turnFinished(id string) bool { return s.activityEvents().FinishedTurns[id] }
+
+func (s Session) supersededTurn(id string) bool {
+	return id != "" && s.TurnID != "" && id != s.TurnID &&
+		(s.turnFinished(id) || s.activityEvents().ObservedTurns[id])
+}
+
+func (s *Session) rememberObservedTurn(id string) {
+	if id == "" || s.Agent != CodexAgent || !s.Managed || !s.Owned {
+		return
+	}
+	events := s.activityEvents()
+	if events.ObservedTurns[id] || events.FinishedTurns[id] {
+		return
+	}
+	events.ObservedTurns = maps.Clone(events.ObservedTurns)
+	if events.ObservedTurns == nil {
+		events.ObservedTurns = make(map[string]bool)
+	}
+	events.ObservedTurns[id] = true
+	s.ActivityEvents = &events
+}
 
 func (s *Session) rememberActivityEvent(turn, item string) {
 	events := s.activityEvents()
@@ -294,8 +316,8 @@ func (c *Codex) replayedActivityEvent(threadID, turnID, itemID string, started, 
 		return false
 	}
 	live := session.Status == SessionActive || session.Status == SessionWaiting
-	return session.turnFinished(turnID) || session.activityEvents().ResolvedItems[itemID] ||
-		(started && turnID != "" && session.TurnID == turnID && session.Status != SessionUnknown) ||
+	return session.turnFinished(turnID) || session.supersededTurn(turnID) || session.activityEvents().ResolvedItems[itemID] ||
+		(started && turnID != "" && session.TurnID == turnID) ||
 		(requireCurrentTurn && turnID != "" && session.TurnID != "" && session.TurnID != turnID && live && !session.turnFinished(session.TurnID))
 }
 

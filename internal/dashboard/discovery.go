@@ -43,11 +43,16 @@ func (e *Engine) applySnapshot(ctx context.Context, snapshot providerSnapshot) e
 			}
 		}
 		seen := map[string]bool{}
-		for _, session := range snapshot.sessions {
-			key := sessionKey(session.Agent, session.ID)
+		for _, observed := range snapshot.sessions {
+			key := sessionKey(observed.Agent, observed.ID)
 			seen[key] = true
-			session, current := mergeObservation(session, state.Sessions[key])
+			previous := state.Sessions[key]
+			session, current := mergeObservation(observed, previous)
 			if !current {
+				if observed.activeTime.hasSavedNativeTime() {
+					previous.activeTime = observed.activeTime
+					previous.activeTime.timestampsOnly = true
+				}
 				continue
 			}
 			if session.FromHook && session.activeTime.hookEvent == "" {
@@ -155,6 +160,9 @@ func mergeObservation(session Session, previous *Session) (Session, bool) {
 		session.FromHook, session.Status, session.Reason, session.Updated = true, previous.Status, previous.Reason, previous.Updated
 	}
 	if session.Updated < previous.Updated && (previous.Owned || (session.FromHook && previous.FromHook)) {
+		return *previous, false
+	}
+	if previous.Owned && previous.Managed && previous.supersededTurn(session.TurnID) {
 		return *previous, false
 	}
 	if previous.ActivityEvents != nil {

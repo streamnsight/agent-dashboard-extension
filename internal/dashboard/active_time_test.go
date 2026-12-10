@@ -366,6 +366,12 @@ func TestActiveTimeUsesSavedEndAfterIdle(t *testing.T) {
 			if scenario == "next turn" {
 				time.Sleep(2 * time.Millisecond)
 				notify("turn/started", `{"threadId":"thread","turn":{"id":"next","status":"inProgress"}}`)
+				before := readState(t, store).Runs["attempt"].ActiveTime[workerTime]
+				notify("turn/started", started)
+				after := readState(t, store)
+				if !reflect.DeepEqual(after.Runs["attempt"].ActiveTime[workerTime], before) || after.Sessions["codex:thread"].TurnID != "next" {
+					t.Fatalf("a prior start changed the current turn before completion: %+v", after.Sessions["codex:thread"])
+				}
 			}
 			if scenario == "next session" {
 				time.Sleep(2 * time.Millisecond)
@@ -410,6 +416,98 @@ func TestActiveTimeUsesSavedEndAfterIdle(t *testing.T) {
 				t.Fatalf("late completion changed the newer session: %+v", log)
 			}
 		})
+	}
+}
+
+func TestActiveTimeUsesSavedEndAfterConfirmationLoss(t *testing.T) {
+	for _, cause := range []string{"newer inventory", "older saved inventory", "missing inventory", "restart"} {
+		t.Run(cause, func(t *testing.T) {
+			ctx := context.Background()
+			store, createProvider, client := activeTimeCodexFixture(t)
+			codex := createProvider()
+			notify := func(method, raw string) {
+				t.Helper()
+				codex.event(client, rpcMessage{Method: method, Params: json.RawMessage(raw)})
+			}
+			inventory := func(turn codexTurn) {
+				t.Helper()
+				known := *readState(t, store).Sessions["codex:thread"]
+				thread := codexThread{ID: known.ID, Turns: []codexTurn{turn}}
+				thread.Status.Type = "active"
+				must(t, NewEngine(store, ProviderConfig{}).applySnapshot(ctx, providerSnapshot{
+					agent: CodexAgent, sessions: []Session{codex.threadSession(thread, known)},
+				}))
+			}
+			start := time.Now().Unix() - 20
+			started := fmt.Sprintf(`{"threadId":"thread","turn":{"id":"first","status":"inProgress","startedAt":%d}}`, start)
+			notify("turn/started", started)
+			switch cause {
+			case "restart":
+				must(t, store.Close())
+				reopened, err := OpenStore(store.dataDir)
+				must(t, err)
+				t.Cleanup(func() { _ = reopened.Close() })
+				store = reopened
+				codex = createProvider()
+				codex.store = store
+			case "missing inventory":
+				must(t, NewEngine(store, ProviderConfig{}).applySnapshot(ctx, providerSnapshot{agent: CodexAgent, started: nowMillis()}))
+			default:
+				time.Sleep(2 * time.Millisecond)
+				inventory(codexTurn{ID: "next", Status: "inProgress"})
+			}
+
+			before := readState(t, store).Runs["attempt"].ActiveTime[workerTime]
+			if len(before.Intervals) != 1 || !before.Incomplete {
+				t.Fatalf("expected a closed interval after losing confirmation: %+v", before)
+			}
+			notify("turn/started", started)
+			if after := readState(t, store).Runs["attempt"].ActiveTime[workerTime]; !reflect.DeepEqual(after, before) {
+				t.Fatalf("a replayed start changed timing after confirmation was lost: %+v", after)
+			}
+
+			completion := fmt.Sprintf(`{"threadId":"thread","turn":{"id":"first","status":"completed","completedAt":%d}}`, start+5)
+			if cause == "older saved inventory" {
+				inventory(codexTurn{ID: "first", Status: "completed", StartedAt: start, CompletedAt: start + 5})
+			} else {
+				notify("turn/completed", completion)
+			}
+			check := func() {
+				t.Helper()
+				state := readState(t, store)
+				log := state.Runs["attempt"].ActiveTime[workerTime]
+				want := []activeInterval{{start * 1_000, (start + 5) * 1_000}}
+				if !reflect.DeepEqual(log.Intervals, want) || !reflect.DeepEqual(log.Open, before.Open) {
+					t.Fatalf("late completion should correct only the closed interval: got %+v, want %v", log, want)
+				}
+				if before.Open != nil && state.Sessions["codex:thread"].TurnID != "next" {
+					t.Fatalf("late completion replaced the newer turn: %+v", state.Sessions["codex:thread"])
+				}
+			}
+			check()
+			notify("turn/completed", completion)
+			check()
+		})
+	}
+}
+
+func TestActiveTimeSavedEndCapsEverySpanOfItsTurn(t *testing.T) {
+	store, createProvider, client := activeTimeCodexFixture(t)
+	codex := createProvider()
+	event := func(method, id, raw string) {
+		t.Helper()
+		codex.event(client, rpcMessage{Method: method, ID: json.RawMessage(id), Params: json.RawMessage(raw)})
+	}
+	start := time.Now().Unix() - 20
+	event("turn/started", "", fmt.Sprintf(`{"threadId":"thread","turn":{"id":"work","status":"inProgress","startedAt":%d}}`, start))
+	event("item/tool/requestUserInput", `"question"`, `{"threadId":"thread","turnId":"work","itemId":"decision","questions":[{"id":"input","question":"Proceed?"}]}`)
+	time.Sleep(2 * time.Millisecond)
+	event("serverRequest/resolved", "", `{"threadId":"thread","requestId":"question"}`)
+	event("turn/completed", "", fmt.Sprintf(`{"threadId":"thread","turn":{"id":"work","status":"completed","completedAt":%d}}`, start+5))
+	log := readState(t, store).Runs["attempt"].ActiveTime[workerTime]
+	if want := (activeInterval{start * 1_000, (start + 5) * 1_000}); log.Open != nil || len(log.Intervals) != 2 ||
+		log.Intervals[0] != want || log.Intervals[1].Start != log.Intervals[1].End {
+		t.Fatalf("expected a total of 5000 ms after capping all spans at the saved end: %+v", log)
 	}
 }
 

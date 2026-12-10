@@ -406,12 +406,13 @@ func (c *Codex) threadSession(thread codexThread, known Session) Session {
 				!known.turnFinished(last.ID) && last.ID != "" {
 				result.rememberActivityEvent(last.ID, "")
 			}
+			if result.Managed && result.Owned && last.ID != "" {
+				result.activeTime.nativeTurn = last.ID
+				result.activeTime.start = last.StartedAt * 1000
+				result.activeTime.end = last.CompletedAt * 1000
+			}
 			if thread.Status.Type != "active" && result.taskStatus() != SessionWaiting {
 				result.activeTime.status, result.activeTime.end = SessionDone, last.CompletedAt*1000
-				if result.Managed && result.Owned && last.ID != "" {
-					result.activeTime.nativeTurn = last.ID
-					result.activeTime.start = last.StartedAt * 1000
-				}
 			}
 		}
 		if result.Status == SessionIdle || result.Status == SessionUnknown {

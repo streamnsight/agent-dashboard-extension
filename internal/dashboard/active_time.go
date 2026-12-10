@@ -3,6 +3,8 @@
 
 package dashboard
 
+import "strings"
+
 const (
 	workerTime   = "worker"
 	repairTime   = "repair"
@@ -33,6 +35,7 @@ type nativeTimeBoundaries struct {
 	StartInterval int    `json:"startInterval,omitempty"`
 	StartAfter    int64  `json:"startAfter,omitempty"`
 	EndInterval   int    `json:"endInterval,omitempty"`
+	EarlierEnds   []int  `json:"earlierEnds,omitempty"`
 	EndAt         int64  `json:"endAt,omitempty"`
 }
 
@@ -55,6 +58,15 @@ func (obs activeTimeObservation) hasSavedNativeTime() bool {
 func (log *activeTimeLog) close(end int64) {
 	interval := *log.Open
 	interval.End = max(interval.Start, end)
+	if log.Turn != "" && strings.HasPrefix(log.Session, CodexAgent+":") {
+		// Keep the turn that owned this span, including when a restart or
+		// replacement turn forced it to close without a native completion.
+		bounds := log.nativeBoundaries(log.Session, log.Turn)
+		if bounds.EndInterval > 0 {
+			bounds.EarlierEnds = append(bounds.EarlierEnds, bounds.EndInterval)
+		}
+		bounds.EndInterval = len(log.Intervals) + 1
+	}
 	log.Intervals = append(log.Intervals, interval)
 	log.Open = nil
 	log.StartAfter, log.AwaitingHook = 0, false
@@ -118,15 +130,17 @@ func (log *activeTimeLog) refineNativeTime(key string, obs activeTimeObservation
 		}
 	}
 	if bounds.EndInterval > 0 && obs.end > 0 && obs.end <= obs.at {
-		interval := &log.Intervals[bounds.EndInterval-1]
-		// Idle already established an upper bound. A delayed completion can
-		// shorten it while preserving earlier waits and all other turns.
-		interval.End = max(interval.Start, min(interval.End, obs.end))
-		if bounds.StartInterval == bounds.EndInterval && obs.end < interval.Start {
-			// Keep the saved stop in case a later start replaces the estimate.
-			bounds.EndAt = obs.end
+		// A saved completion can shorten any span of this turn without
+		// filling a wait or extending activity across lost confirmation.
+		for _, index := range append(bounds.EarlierEnds, bounds.EndInterval) {
+			interval := &log.Intervals[index-1]
+			interval.End = max(interval.Start, min(interval.End, obs.end))
+			if bounds.StartInterval == index && obs.end < interval.Start {
+				// Reuse this stop if a later saved start replaces the estimate.
+				bounds.EndAt = obs.end
+			}
 		}
-		bounds.EndInterval = 0
+		bounds.EndInterval, bounds.EarlierEnds = 0, nil
 	}
 	if bounds.StartInterval == 0 && bounds.EndInterval == 0 {
 		delete(log.Native, obs.nativeTurn)
@@ -178,9 +192,6 @@ func (run *Run) observeActiveTime(role string, session *Session, eligible bool) 
 		case status != SessionActive && obs.at != 0:
 			log.bindTurn(key, session, native)
 			end := obs.at
-			if native && (status == SessionIdle || status == SessionDone || status == SessionFailed || obs.end > 0) {
-				log.nativeBoundaries(key, session.TurnID).EndInterval = len(log.Intervals) + 1
-			}
 			if !obs.hasSavedNativeTime() {
 				log.useSavedStart(obs)
 				if obs.end > 0 && obs.end <= end {
@@ -277,6 +288,7 @@ func (state *State) recordActiveTime() {
 	// Apply saved timestamps after recording the status transition. The
 	// measured interval can belong to a session that the card has since left.
 	for key, session := range state.Sessions {
+		session.rememberObservedTurn(session.TurnID)
 		if session.activeTime.hasSavedNativeTime() {
 			for _, run := range state.Runs {
 				for _, log := range run.ActiveTime {
@@ -297,6 +309,11 @@ func (state *State) restoreActiveTime() {
 					log.AwaitingHook = true
 				} else {
 					log.loseConfirmation()
+				}
+			}
+			for turn, bounds := range log.Native {
+				if session := state.Sessions[bounds.Session]; session != nil {
+					session.rememberObservedTurn(turn)
 				}
 			}
 		}
