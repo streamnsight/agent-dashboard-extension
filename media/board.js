@@ -533,7 +533,7 @@ function renderPreview(preview) {
   const body = showDrawer('Plan Preview', 'preview', title || state?.projects[project]?.name);
   const repair = plan.issues.length > 0;
   const importTasks = !repair && plan.tasks.length === 0;
-  const startPlanning = importTasks && !plan.publishedRevision;
+  const startPlanning = importTasks && !plan.publishedRevision && !plan.needsReview;
   if (repair) {
     const issues = node('ul', 'issues');
     for (const issue of plan.issues) issues.append(node('li', '', `Line ${issue.line}${issue.task ? ` · ${issue.task}` : ''} · ${issue.reason}`));

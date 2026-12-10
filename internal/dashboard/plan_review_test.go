@@ -67,7 +67,13 @@ func TestPlanReviewFollowsSavedDraft(t *testing.T) {
 	}
 
 	write(t, plan, draft)
-	_, err := store.Publish(ctx, project.ID, revision, false)
+	// Chat intake can queue a card before the first publication.
+	_, err := store.QueueTask(ctx, project.ID, "APP-01", revision)
+	must(t, err)
+	write(t, plan, "")
+	check("", 1, 1, false, true)
+	write(t, plan, draft)
+	_, err = store.Publish(ctx, project.ID, revision, false)
 	must(t, err)
 	check(draft, 0, 0, false, false)
 	// Removing all tasks is a reviewable change to a published plan.
