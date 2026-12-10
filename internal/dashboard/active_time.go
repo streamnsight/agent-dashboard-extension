@@ -52,25 +52,32 @@ type nativeTimeBoundaries struct {
 	EndInterval   int    `json:"endInterval,omitempty"`
 	EarlierEnds   []int  `json:"earlierEnds,omitempty"`
 	EndAt         int64  `json:"endAt,omitempty"`
+	WaitAt        int64  `json:"waitAt,omitempty"` // First wait since activity was last confirmed for this turn.
+}
+
+type nativeTurnTiming struct {
+	activeInterval
+	completion string
 }
 
 // An observation belongs to a single store update. Updated on a Session can
 // also reflect metadata, so it is only a timing boundary for saved hooks.
 type activeTimeObservation struct {
-	at, start, end int64
-	missingBefore  int64
-	status         string
-	runID          string
-	taskKey        string
-	hookEvent      string
-	nativeTurn     string
-	waitTurn       string
-	timestampsOnly bool
-	savedTurns     *map[string]activeInterval // Keep Session comparable.
+	at, start, end   int64
+	missingBefore    int64
+	status           string
+	runID            string
+	taskKey          string
+	hookEvent        string
+	nativeTurn       string
+	nativeCompletion string
+	waitTurn         string
+	timestampsOnly   bool
+	savedTurns       *map[string]nativeTurnTiming // Keep Session comparable.
 }
 
 func (obs activeTimeObservation) hasSavedNativeTime() bool {
-	return obs.savedTurns != nil || (obs.nativeTurn != "" && (obs.start > 0 || obs.end > 0))
+	return obs.savedTurns != nil || (obs.nativeTurn != "" && (obs.start > 0 || obs.end > 0 || obs.nativeCompletion != ""))
 }
 
 func (obs activeTimeObservation) savedNativeEnd(turn string) int64 {
@@ -349,7 +356,9 @@ func (log *activeTimeLog) bindTurn(key string, session *Session, native bool) {
 }
 
 func (log *activeTimeLog) refineNativeTime(key string, obs activeTimeObservation) {
-	log.refineNativeTurn(key, obs.nativeTurn, obs.at, activeInterval{Start: obs.start, End: obs.end})
+	log.refineNativeTurn(key, obs.nativeTurn, obs.at, nativeTurnTiming{
+		activeInterval: activeInterval{Start: obs.start, End: obs.end}, completion: obs.nativeCompletion,
+	})
 	if obs.savedTurns == nil {
 		return
 	}
@@ -361,10 +370,17 @@ func (log *activeTimeLog) refineNativeTime(key string, obs activeTimeObservation
 	}
 }
 
-func (log *activeTimeLog) refineNativeTurn(key, turn string, at int64, saved activeInterval) {
+func (log *activeTimeLog) refineNativeTurn(key, turn string, at int64, saved nativeTurnTiming) {
 	bounds := log.Native[turn]
 	if bounds == nil || bounds.Session != key {
 		return
+	}
+	if bounds.WaitAt > 0 && saved.completion != "" && at > bounds.WaitAt && saved.End <= at {
+		// A successful turn can finish after a wait without a measured resume.
+		if saved.completion == "completed" && (saved.End == 0 || saved.End > bounds.WaitAt) {
+			log.Incomplete = true
+		}
+		bounds.WaitAt = 0
 	}
 	if bounds.StartInterval > 0 && saved.Start > bounds.StartAfter && saved.Start <= at {
 		var interval *activeInterval
@@ -394,7 +410,7 @@ func (log *activeTimeLog) refineNativeTurn(key, turn string, at int64, saved act
 		}
 		bounds.EndInterval, bounds.EarlierEnds = 0, nil
 	}
-	if bounds.StartInterval == 0 && bounds.EndInterval == 0 {
+	if bounds.StartInterval == 0 && bounds.EndInterval == 0 && bounds.WaitAt == 0 {
 		delete(log.Native, turn)
 	}
 }
@@ -420,6 +436,13 @@ func (run *Run) noteUnmeasuredWait(role, key string, session *Session) {
 		measured := log.Session == key && (log.Turn == waitTurn ||
 			(log.Open != nil && (log.Turn == "" || waitTurn == "") && !session.turnFinished(log.Turn)))
 		log.Incomplete = log.Incomplete || !measured
+		if measured && waitTurn != "" && log.Turn == waitTurn && session.Agent == CodexAgent &&
+			session.Managed && session.Owned && !session.turnFinished(waitTurn) {
+			bounds := log.nativeBoundaries(key, waitTurn)
+			if bounds.WaitAt == 0 {
+				bounds.WaitAt = session.activeTime.at
+			}
+		}
 		return
 	}
 	// The first wait can end in a different turn or session before this
@@ -530,6 +553,11 @@ func (state *State) observeActiveTime(run *Run, role string, session *Session, e
 	log.Open.End = obs.at
 	log.bindTurn(key, session, native)
 	log.Observed = obs.at
+	if native {
+		if bounds := log.Native[session.TurnID]; bounds != nil && obs.at >= bounds.WaitAt {
+			bounds.WaitAt = 0
+		}
+	}
 	if obs.hookEvent != "" {
 		log.HookActiveAt, log.HookStartPending = obs.at, false
 	}
@@ -649,6 +677,21 @@ func (state *State) recordActiveTime() {
 	}
 }
 
+func (log *activeTimeLog) restoreNativeWait(session *Session) {
+	if log.Open != nil || session == nil || session.Agent != CodexAgent || !session.Managed || !session.Owned ||
+		session.taskStatus() != SessionWaiting || log.Observed == 0 {
+		return
+	}
+	events := session.activityEvents()
+	if log.Turn != events.LastWaitTurn || log.Observed > events.LastWaitAt {
+		return
+	}
+	// Earlier stores recorded the wait on the session and closed the timed span.
+	if bounds := log.Native[log.Turn]; bounds != nil && bounds.Session == log.Session && bounds.WaitAt == 0 && bounds.EndInterval > 0 {
+		bounds.WaitAt = log.Observed
+	}
+}
+
 func (state *State) restoreActiveTime() {
 	for _, session := range state.Sessions {
 		if session.activityEvents().LastWaitAt == 0 && session.taskStatus() == SessionWaiting {
@@ -659,13 +702,14 @@ func (state *State) restoreActiveTime() {
 	}
 	for _, run := range state.Runs {
 		for _, log := range run.ActiveTime {
+			session := state.Sessions[log.Session]
+			log.restoreNativeWait(session)
 			for i := range log.HookEnds {
 				if log.HookEnds[i].ResumeThrough != 0 {
 					log.HookEnds[i].AwaitingHook = true
 				}
 			}
 			if log.Open != nil {
-				session := state.Sessions[log.Session]
 				if session != nil && session.FromHook && session.Updated == log.Observed && session.taskStatus() == SessionActive {
 					// Hooks can save the rest of this turn while the runner is offline.
 					log.AwaitingHook = true

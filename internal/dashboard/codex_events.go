@@ -144,6 +144,7 @@ func (c *Codex) event(client *rpcSocket, message rpcMessage) {
 		observed.start = event.Turn.StartedAt * 1000
 		if completed {
 			observed.end = event.Turn.CompletedAt * 1000
+			observed.nativeCompletion = event.Turn.Status
 		}
 	}
 	if (started || completed || (request && (eventTurn != "" || event.ItemID != ""))) &&

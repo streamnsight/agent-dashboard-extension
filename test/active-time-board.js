@@ -16,7 +16,8 @@ test('both boards show card-scoped active time and details break it down by atte
       'other:APP-01': { key: 'other:APP-01', projectId: 'other', runId: 'other', status: 'done', spec: { id: 'APP-01', title: 'Other work' } },
       'p:APP-02': { key: 'p:APP-02', projectId: 'p', runId: 'legacy', status: 'done', spec: { id: 'APP-02', title: 'Legacy work' } },
       'p:APP-03': { key: 'p:APP-03', projectId: 'p', status: 'todo', spec: { id: 'APP-03', title: 'Queued work' } },
-      'p:APP-04': { key: 'p:APP-04', projectId: 'p', runId: 'waiting-review', status: 'review', spec: { id: 'APP-04', title: 'Waiting reviewer' } }
+      'p:APP-04': { key: 'p:APP-04', projectId: 'p', runId: 'waiting-review', status: 'review', spec: { id: 'APP-04', title: 'Waiting reviewer' } },
+      'p:APP-05': { key: 'p:APP-05', projectId: 'p', runId: 'offline-resume', status: 'review', spec: { id: 'APP-05', title: 'Resumed offline' } }
     };
     const runs = {
       first: { id: 'first', created: 1, taskKey: 'p:APP-01', agent: 'codex', sessionId: 'first-thread', phase: 'review', activeTime: {
@@ -32,7 +33,10 @@ test('both boards show card-scoped active time and details break it down by atte
       } },
       legacy: { id: 'legacy', taskKey: 'p:APP-02', agent: 'codex', sessionId: 'legacy-thread', phase: 'done', created: 1, updated: 200000 },
       'waiting-review': { id: 'waiting-review', taskKey: 'p:APP-04', agent: 'codex', sessionId: 'waiting-thread', phase: 'review',
-        activeTime: { worker: { intervals: [{ start: 1000, end: 6000 }] } }, activeTimeMissing: { reviewer: true } }
+        activeTime: { worker: { intervals: [{ start: 1000, end: 6000 }] } }, activeTimeMissing: { reviewer: true } },
+      'offline-resume': { id: 'offline-resume', taskKey: 'p:APP-05', agent: 'codex', sessionId: 'offline-thread', phase: 'review', activeTime: {
+        worker: { intervals: [{ start: 1000, end: 4000 }], incomplete: true }
+      } }
     };
     const fixture = {
       tasks, runs, projects: { p: { id: 'p', name: 'Project', defaultAgent: 'codex' },
@@ -62,6 +66,13 @@ test('both boards show card-scoped active time and details break it down by atte
       await card('Legacy work').getByRole('button', { name: 'Details', exact: true }).click();
       await page.getByRole('dialog', { name: 'Legacy work' }).getByText('Total · Unavailable', { exact: true }).waitFor();
       await page.getByRole('dialog', { name: 'Legacy work' }).getByRole('button', { name: 'Close details' }).click();
+      const offlineCard = card('Resumed offline');
+      await offlineCard.getByText('Active time · 3s recorded', { exact: true }).waitFor();
+      await offlineCard.getByRole('button', { name: 'Review', exact: true }).click();
+      const offline = page.getByRole('dialog', { name: 'Resumed offline' });
+      await offline.getByText('Total · 3s recorded', { exact: true }).waitFor();
+      await offline.getByText('Some historical activity could not be measured.', { exact: true }).waitFor();
+      await offline.getByRole('button', { name: 'Close details' }).click();
       const waitingCard = card('Waiting reviewer');
       await waitingCard.getByText('Active time · 5s recorded', { exact: true }).waitFor();
       await waitingCard.getByRole('button', { name: 'Review', exact: true }).click();
