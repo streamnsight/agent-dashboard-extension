@@ -228,6 +228,65 @@ func (log *activeTimeLog) canResumeHook(key string, index int, through int64, ca
 	return canOpen && log.Session == key && log.Open == nil && index == len(log.Intervals) && log.Observed == through
 }
 
+type markedPromptTiming struct {
+	interval     activeInterval
+	observed     int64
+	open         bool
+	awaitingHook bool
+}
+
+// Move the latest poll-confirmed span when a saved prompt identifies its card.
+func (log *activeTimeLog) takeMarkedPrompt(at int64, active bool) (markedPromptTiming, bool) {
+	timing := markedPromptTiming{observed: log.Observed}
+	if log.Open != nil {
+		timing.interval = activeInterval{Start: at, End: log.Open.End}
+		timing.open, timing.awaitingHook = active, log.AwaitingHook
+		switch {
+		case log.HookStartPending && at > log.StartAfter && at <= log.Open.Start:
+			log.Open = nil
+			log.StartAfter, log.AwaitingHook, log.HookActiveAt, log.HookStartPending = 0, false, 0, false
+		case log.HookActiveAt > 0 && at > log.HookActiveAt && at <= log.Open.End:
+			// The prior hook still confirms earlier work for the original card.
+			log.Open.End = log.HookActiveAt
+			log.loseConfirmation()
+		default:
+			return markedPromptTiming{}, false
+		}
+	} else {
+		last := len(log.Intervals) - 1
+		index := slices.IndexFunc(log.HookEnds, func(pending hookTimeBoundary) bool {
+			return pending.Session == log.Session && pending.Index == last && pending.StartAfter != nil &&
+				at > *pending.StartAfter && at <= log.Intervals[last].Start
+		})
+		if index < 0 {
+			return markedPromptTiming{}, false
+		}
+		pending := log.HookEnds[index]
+		timing.interval = activeInterval{Start: at, End: log.Intervals[last].End}
+		timing.open, timing.awaitingHook = active && pending.AwaitingHook, pending.AwaitingHook
+		log.Intervals = log.Intervals[:last]
+		log.HookEnds = slices.Delete(log.HookEnds, index, index+1)
+	}
+	log.Observed = 0
+	if last := len(log.Intervals) - 1; last >= 0 {
+		log.Observed = log.Intervals[last].End
+	}
+	return timing, true
+}
+
+func (log *activeTimeLog) addMarkedPrompt(key string, timing markedPromptTiming) {
+	if log.Open != nil {
+		log.loseConfirmation()
+	}
+	log.Session, log.Turn, log.Observed = key, "", timing.observed
+	if timing.open {
+		log.Open, log.HookActiveAt, log.AwaitingHook = &timing.interval, timing.interval.Start, timing.awaitingHook
+		return
+	}
+	log.HookEnds = append(log.HookEnds, hookTimeBoundary{Session: key, Index: len(log.Intervals), ActiveAt: timing.interval.Start})
+	log.Intervals = append(log.Intervals, timing.interval)
+}
+
 func (log *activeTimeLog) insertInterval(index int, interval activeInterval) {
 	log.Intervals = slices.Insert(log.Intervals, index, interval)
 	for i := range log.HookEnds {

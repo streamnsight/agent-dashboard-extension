@@ -100,6 +100,130 @@ func TestActiveTimeSharedChatUsesSelectedAttempt(t *testing.T) {
 	}
 }
 
+func TestActiveTimeDelayedMarkedPromptUsesPlanCard(t *testing.T) {
+	for _, scenario := range []struct {
+		name         string
+		restart      bool
+		stillActive  bool
+		waitObserved bool
+		idleObserved bool
+		sameTime     bool
+	}{
+		{name: "active poll before marked prompt"},
+		{name: "restart after active poll", restart: true},
+		{name: "previous task still has an open interval", stillActive: true},
+		{name: "wait poll before marked prompt", waitObserved: true},
+		{name: "idle poll before marked prompt", idleObserved: true},
+		{name: "active poll at the prompt timestamp", sameTime: true},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			ctx := context.Background()
+			store, root := testStore(t)
+			project := registerTestProject(t, store, filepath.Join(root, "app"), CodexAgent)
+			engine := NewEngine(store, ProviderConfig{})
+			const chat = "delayed-task-marker"
+			key := sessionKey(CodexAgent, chat)
+			planKey, outsideKey := projectTaskKey(project.ID, "APP-01"), "external:"+key
+			base := (time.Now().Unix() - 30) * 1_000
+			at := func(seconds int64) int64 { return base + seconds*1_000 }
+			spec := TaskSpec{ID: "APP-01", Title: "Accepted work"}
+			accepted := Run{ID: "accepted", TaskKey: planKey, Agent: CodexAgent, SessionID: chat, Imported: true, Phase: phaseDone, AcceptedAt: base, Spec: spec}
+			must(t, store.Change(ctx, func(state *State) error {
+				state.Tasks[planKey] = &Task{Key: planKey, ProjectID: project.ID, Source: "plan", RunID: accepted.ID, Published: true, Status: Done, Spec: spec}
+				state.Runs[accepted.ID] = &accepted
+				return nil
+			}))
+			hook := func(event, prompt string, seconds int64) {
+				t.Helper()
+				writeActiveTimeHook(t, store, HookEvent{Event: event, Prompt: prompt, SessionID: chat, CWD: project.Path, Timestamp: at(seconds)})
+				engine.readHooks(ctx)
+			}
+			poll := func(status string, seconds int64, flags ...string) {
+				t.Helper()
+				known := *readState(t, store).Sessions[key]
+				thread := codexThread{ID: chat, CWD: project.Path, UpdatedAt: at(seconds) / 1_000}
+				thread.Status.Type, thread.Status.Flags = status, flags
+				session := engine.providers[CodexAgent].(*Codex).threadSession(thread, known)
+				session.activeTime.at = at(seconds)
+				must(t, engine.applySnapshot(ctx, providerSnapshot{agent: CodexAgent, sessions: []Session{session}}))
+			}
+			restart := func() {
+				t.Helper()
+				must(t, store.Close())
+				reopened, err := OpenStore(store.dataDir)
+				must(t, err)
+				t.Cleanup(func() { _ = reopened.Close() })
+				store, engine = reopened, NewEngine(reopened, ProviderConfig{})
+			}
+			hook("UserPromptSubmit", "Unrelated work", 1)
+			if scenario.stillActive {
+				hook("PreToolUse", "", 3)
+			} else {
+				hook("Stop", "", 3)
+			}
+			outsideRunID := readState(t, store).Tasks[outsideKey].RunID
+			pollAt := int64(7)
+			if scenario.sameTime {
+				pollAt = 5
+			}
+			poll("active", pollAt)
+			if scenario.waitObserved {
+				poll("active", 8, "waitingOnApproval")
+			}
+			if scenario.idleObserved {
+				poll("idle", 10)
+			}
+			if scenario.restart {
+				restart()
+			}
+			const marker = "Dashboard task APP-01\nCheck the accepted result again"
+			before := readState(t, store).Sessions[key]
+			hook("UserPromptSubmit", marker, 5)
+			state := readState(t, store)
+			followUpID := state.Tasks[planKey].RunID
+			if followUpID == accepted.ID || !state.Runs[followUpID].ExplicitAssociation || !reflect.DeepEqual(before, state.Sessions[key]) {
+				t.Fatalf("delayed marker failed to associate the follow-up while preserving the live session: %+v, %+v", state.Tasks[planKey], state.Sessions[key])
+			}
+			if state.Tasks[outsideKey].Status != Review {
+				t.Fatalf("the unrelated card retained the current work: %+v", state.Tasks[outsideKey])
+			}
+			want := []activeInterval{{at(5), at(9)}}
+			if scenario.waitObserved {
+				if state.Runs[followUpID].Phase != phaseWaiting {
+					t.Fatal("the follow-up lost the current input wait")
+				}
+				hook("PostToolUse", "", 12)
+				hook("Stop", "", 15)
+				want = []activeInterval{{at(5), at(8)}, {at(12), at(15)}}
+			} else {
+				hook("Stop", "", 9)
+			}
+			restart()
+			hook("UserPromptSubmit", marker, 5)
+			state = readState(t, store)
+			if state.Tasks[planKey].RunID != followUpID || state.Tasks[planKey].Status != Review || !reflect.DeepEqual(state.Runs[accepted.ID], &accepted) {
+				t.Fatalf("replay changed the follow-up or the accepted run: %+v", state.Tasks[planKey])
+			}
+			if state.Tasks[outsideKey].RunID != outsideRunID {
+				t.Fatal("reassignment changed the unrelated attempt")
+			}
+			for _, scope := range []string{"", project.ID} {
+				board, err := engine.Board(ctx, scope)
+				must(t, err)
+				for _, check := range []struct {
+					task string
+					want []activeInterval
+				}{{planKey, want}, {outsideKey, []activeInterval{{at(1), at(3)}}}} {
+					log := board.Runs[board.Tasks[check.task].RunID].ActiveTime[workerTime]
+					if log == nil || log.Open != nil || !reflect.DeepEqual(log.Intervals, check.want) {
+						t.Fatalf("board %q, task %q: timing = %+v, want %v", scope, check.task, log, check.want)
+					}
+				}
+			}
+		})
+	}
+}
+
 func TestActiveTimeRecoversSavedHookStopAfterRestart(t *testing.T) {
 	store, root := testStore(t)
 	engine := NewEngine(store, ProviderConfig{})

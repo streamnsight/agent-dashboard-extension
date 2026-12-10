@@ -51,7 +51,20 @@ func (e *Engine) applySnapshot(ctx context.Context, snapshot providerSnapshot) e
 			timing := observed.activeTime
 			savedHookTime := timing.hasSavedHookTime()
 			// Session.Updated can lag a live poll that already measured more work.
-			if !current || (previous != nil && savedHookTime && state.latestTimingObservation(key) > timing.at) {
+			var measuredThrough int64
+			if previous != nil && savedHookTime {
+				measuredThrough = state.latestTimingObservation(key)
+				if timing.hookEvent == "UserPromptSubmit" && timing.at <= measuredThrough && observed.TaskID != "" {
+					associated, err := associateDelayedPrompt(state, *previous, projectIDs[observed.CWD], observed.TaskID, timing.at)
+					if err != nil {
+						return err
+					}
+					if associated {
+						continue
+					}
+				}
+			}
+			if !current || (savedHookTime && measuredThrough > timing.at) {
 				if timing.hasSavedNativeTime() || savedHookTime {
 					if timing.isSavedHookStart() && observed.TaskID != "" {
 						timing.taskKey = projectTaskKey(projectIDs[observed.CWD], observed.TaskID)
@@ -192,6 +205,54 @@ func isCurrent(session Session) bool {
 		(session.Status == SessionUnknown && fresh(session.Updated))
 }
 
+func associateDelayedPrompt(state *State, current Session, projectID, taskID string, at int64) (bool, error) {
+	if !current.acceptsCodexHooks() || projectID == "" {
+		return false, nil
+	}
+	for _, project := range state.Projects {
+		if (project.PlanningAgent == current.Agent && project.PlanningSession == current.ID) || project.ownsReviewer(current.ID) {
+			return false, nil
+		}
+	}
+	key := sessionKey(current.Agent, current.ID)
+	task := state.Tasks[projectTaskKey(projectID, taskID)]
+	outside := state.Tasks["external:"+key]
+	if task == nil || task.Source != "plan" || outside == nil {
+		return false, nil
+	}
+	linked, discovered := state.Runs[task.RunID], state.Runs[outside.RunID]
+	if linked == nil || !linked.Imported || linked.SessionID != current.ID || linked.Agent != current.Agent ||
+		!linked.Spec.equal(task.Spec) || at <= linked.AcceptedAt || discovered == nil || !discovered.Imported ||
+		discovered.SessionID != current.ID || discovered.Agent != current.Agent || discovered.Phase == phaseDone {
+		return false, nil
+	}
+	log := discovered.ActiveTime[workerTime]
+	if log == nil || log.Session != key || log.Turn != "" || log.Observed != state.latestTimingObservation(key) {
+		return false, nil
+	}
+	timing, ok := log.takeMarkedPrompt(at, current.taskStatus() == SessionActive)
+	if !ok {
+		return false, nil
+	}
+	// The prompt identifies the follow-up. Keep the latest status for that chat.
+	if linked.Phase == phaseDone {
+		var err error
+		linked, err = newImportedFollowUp(state, task, linked)
+		if err != nil {
+			return false, err
+		}
+	}
+	linked.timeLog(workerTime).addMarkedPrompt(key, timing)
+	current.activeTime = activeTimeObservation{timestampsOnly: true}
+	if err := observeRun(state, task, linked, current, projectID, true); err != nil {
+		return false, err
+	}
+	if discovered.Phase == phaseActive || discovered.Phase == phaseWaiting {
+		updateRunFromSession(state, outside, discovered, Session{Status: SessionDone})
+	}
+	return true, nil
+}
+
 func recordObservation(state *State, session Session, projectID string) error {
 	key := sessionKey(session.Agent, session.ID)
 	if session.ID == "" {
@@ -303,19 +364,28 @@ func recordObservation(state *State, session Session, projectID string) error {
 	return nil
 }
 
+func newImportedFollowUp(state *State, task *Task, previous *Run) (*Run, error) {
+	id, err := newID()
+	if err != nil {
+		return nil, err
+	}
+	run := &Run{ID: id, TaskKey: task.Key, Spec: task.Spec, Revision: task.Revision, Agent: previous.Agent,
+		SessionID: previous.SessionID, Worktree: previous.Worktree, Imported: true, Created: nowMillis()}
+	resetTask(task)
+	state.Runs[id], task.RunID = run, id
+	return run, nil
+}
+
 func observeRun(state *State, task *Task, run *Run, session Session, projectID string, explicit bool) error {
 	if run.Imported && task.Source == "imported" && task.ProjectID == "" {
 		task.ProjectID = projectID
 	}
 	if run.Imported && run.Phase == phaseDone && (session.Status == SessionActive || (explicit && session.Status == SessionWaiting)) {
-		id, err := newID()
+		var err error
+		run, err = newImportedFollowUp(state, task, run)
 		if err != nil {
 			return err
 		}
-		run = &Run{ID: id, TaskKey: task.Key, Spec: task.Spec, Revision: task.Revision, Agent: run.Agent,
-			SessionID: run.SessionID, Worktree: run.Worktree, Imported: true, Created: nowMillis()}
-		resetTask(task)
-		state.Runs[id], task.RunID = run, id
 	}
 	if explicit {
 		run.ExplicitAssociation = true
