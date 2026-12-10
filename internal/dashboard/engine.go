@@ -705,7 +705,7 @@ func (e *Engine) Board(ctx context.Context, projectID string) (Board, error) {
 				project.reviewForTask(key) == nil && !board.ReviewInPlanning[key] {
 				board.Blocked[key] += " · " + projectPausedReason
 			}
-		} else if run != nil && run.Phase == phasePaused {
+		} else if run != nil && run.Phase == phasePaused && task.ReviewKind != "input" && board.Blocked[key] == "" {
 			reason := pausedWorkerHold(state, task, run, slots)
 			if reason == "" && board.Available == 0 {
 				reason = "Ready · waiting for a slot"

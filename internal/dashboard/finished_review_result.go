@@ -116,7 +116,9 @@ func (e *Engine) confirmFinishedReview(ctx context.Context, codex *Codex, projec
 		// Keep the ticket and checkout while its turn or a question is pending.
 	case native.ID == "":
 		if observed.Status != SessionActive && nowMillis()-ticket.Turn.Started >= 15000 {
-			if threadFound && ticket.Turn.NativeID == "" && len(thread.Turns) == 0 && thread.Status.Type == "idle" {
+			if threadFound && ticket.Turn.NativeID == "" && len(thread.Turns) == 0 &&
+				(thread.Status.Type == "idle" || thread.Status.Type == "notLoaded") {
+				// A saved empty thread can be resumed before submitting the review.
 				requeue = true
 			} else {
 				result.Reason, retry = "The reviewer turn could not be confirmed.", true

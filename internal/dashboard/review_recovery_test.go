@@ -15,8 +15,20 @@ import (
 )
 
 func TestReviewRecoveryResumesPreparedReviewer(t *testing.T) {
-	ctx := context.Background()
 	engine, fixture, project, _, run, source := reviewWorkerFixture(t, "auto_review", "pilot")
+	ticket := prepareReviewerForRecovery(t, engine, project, run, source)
+	engine = fixture.restart(t, engine)
+	runCycle(t, engine)
+	active := requireReviewTurn(t, engine, project, run)
+	if active.Turn.ID != ticket.Turn.ID || active.Turn.SessionID != ticket.Turn.SessionID || active.Result.PreparedCommit != source ||
+		len(fixture.prompts(ticket.Turn.SessionID)) != 1 {
+		t.Fatal("the runner replaced the prepared attempt or its original reviewer session")
+	}
+}
+
+func prepareReviewerForRecovery(t *testing.T, engine *Engine, project Project, run *Run, source string) finishedReviewTurn {
+	t.Helper()
+	ctx := context.Background()
 	var ticket finishedReviewTurn
 	must(t, engine.store.Change(ctx, func(state *State) error {
 		claims, err := engine.reserveFinishedReviews(state)
@@ -33,10 +45,9 @@ func TestReviewRecoveryResumesPreparedReviewer(t *testing.T) {
 	must(t, err)
 	must(t, os.MkdirAll(filepath.Dir(ticket.Turn.Directory), 0o700))
 	must(t, result.prepareCheckout(ctx, project, run.Base, ticket.Turn.Directory))
-	var sessionID string
 	codex := engine.providers[CodexAgent].(*Codex)
 	must(t, codex.Start(ctx, Launch{Directory: ticket.Turn.Directory, project: &project}, func(session Session) error {
-		sessionID = session.ID
+		ticket.Turn.SessionID = session.ID
 		return engine.store.Change(ctx, func(state *State) error {
 			saved := state.Projects[project.ID].ReviewTurn
 			saved.Result, saved.Turn.SessionID = *result, session.ID
@@ -44,12 +55,38 @@ func TestReviewRecoveryResumesPreparedReviewer(t *testing.T) {
 			return nil
 		})
 	}))
+	return ticket
+}
+
+func TestReviewRecoveryResumesUnloadedReviewerAfterInterruptedSend(t *testing.T) {
+	ctx := context.Background()
+	engine, fixture, project, _, run, source := reviewWorkerFixture(t, "auto_review", "pilot")
+	ticket := prepareReviewerForRecovery(t, engine, project, run, source)
+	must(t, engine.store.Change(ctx, func(state *State) error {
+		turn := state.Projects[project.ID].reviewCodexTurn()
+		// The runner saved its send attempt before turn/start reached Codex.
+		turn.Phase, turn.Started = coordinationSending, nowMillis()-(20*time.Second).Milliseconds()
+		return nil
+	}))
+	fixture.setStatus(ticket.Turn.SessionID, "notLoaded")
+	must(t, engine.SetProjectPaused(ctx, project.ID, true))
 	engine = fixture.restart(t, engine)
 	runCycle(t, engine)
+	state := readState(t, engine.store)
+	queued := state.Projects[project.ID].reviewForTask(run.TaskKey)
+	if queued == nil || queued.Turn.Phase != finishedReviewQueued || queued.Turn.ID != ticket.Turn.ID || queued.Turn.SessionID != ticket.Turn.SessionID ||
+		len(state.Runs[run.ID].ProjectReviews) != 0 || len(fixture.prompts(ticket.Turn.SessionID)) != 0 {
+		t.Fatal("restart did not preserve the unsent review while the project was paused")
+	}
+	must(t, engine.SetProjectPaused(ctx, project.ID, false))
+	runCycle(t, engine)
+	runCycle(t, engine)
 	active := requireReviewTurn(t, engine, project, run)
-	if active.Turn.ID != ticket.Turn.ID || active.Turn.SessionID != sessionID || active.Result.PreparedCommit != source ||
-		len(fixture.prompts(sessionID)) != 1 {
-		t.Fatal("the runner replaced the prepared attempt or its original reviewer session")
+	prompts := fixture.prompts(ticket.Turn.SessionID)
+	if active.Turn.ID != ticket.Turn.ID || active.Turn.SessionID != ticket.Turn.SessionID || active.Turn.Directory != ticket.Turn.Directory ||
+		active.Result.PreparedCommit != source || gitMust(t, active.Turn.Directory, "rev-parse", "HEAD") != source ||
+		len(prompts) != 1 || !strings.HasPrefix(prompts[0], ticket.marker()) {
+		t.Fatal("Run did not submit the prepared review once in the original unloaded session and checkout")
 	}
 }
 
@@ -264,5 +301,68 @@ func TestReviewRecoveryRetriesUndeliveredRepairInUnloadedSession(t *testing.T) {
 	runCycle(t, engine)
 	if len(fixture.prompts(run.SessionID)) != 2 {
 		t.Fatal("the original session received the feedback more than once")
+	}
+}
+
+func TestReviewRecoveryPreservesPausedRepairAndItsFindings(t *testing.T) {
+	ctx := context.Background()
+	engine, fixture, project, _, run, candidate := reviewWorkerFixture(t, "auto_review", "pilot")
+	runCycle(t, engine)
+	reviewer := requireReviewTurn(t, engine, project, run)
+	report := failingCandidateReview(t, reviewer, candidate)
+	finishReview(t, fixture, reviewer, report, 0)
+	runCycle(t, engine)
+	repair := readState(t, engine.store).Runs[run.ID].currentRepair()
+	if repair == nil || repair.State != repairSent {
+		t.Fatal("expected a confirmed repair before pausing")
+	}
+	checkBoards := func(phase, reason string, projectActive, globalActive int) {
+		t.Helper()
+		for scope, running := range map[string]int{"": globalActive, project.ID: projectActive} {
+			board, err := engine.Board(ctx, scope)
+			must(t, err)
+			card, worker := board.Tasks[run.TaskKey], board.Runs[run.ID]
+			if card.Status != InProgress || card.RunID != run.ID || worker.Phase != phase ||
+				worker.SessionID != run.SessionID || worker.Worktree != run.Worktree ||
+				board.ReviewStage[run.TaskKey] != "changes" || board.Running != running ||
+				board.Blocked[run.TaskKey] != reason+" · "+report.Summary {
+				t.Fatalf("scope %q has %s/%s with %d active and reason %q", scope, card.Status, worker.Phase, board.Running, board.Blocked[run.TaskKey])
+			}
+		}
+	}
+	checkBoards(phaseActive, "Repairing in the original session", 1, 1)
+	must(t, engine.SetProjectPaused(ctx, project.ID, true))
+	runCycle(t, engine)
+	runCycle(t, engine)
+	checkBoards(phasePaused, projectPausedReason, 0, 0)
+	engine = fixture.restart(t, engine)
+	engine.restoreApprovalRepairs(ctx)
+	runCycle(t, engine)
+	checkBoards(phasePaused, projectPausedReason, 0, 0)
+
+	other := registerTestProject(t, engine.store, filepath.Join(t.TempDir(), "other project"), CodexAgent)
+	write(t, filepath.Join(other.Path, "PLAN.md"), "## Tasks\n"+taskMarkdown("OTHER-01", "none", CodexAgent))
+	must(t, engine.Settings(ctx, Settings{MaxConcurrent: 1}))
+	publishTestPlan(t, engine.store, other)
+	runCycle(t, engine)
+	must(t, engine.SetProjectPaused(ctx, project.ID, false))
+	runCycle(t, engine)
+	checkBoards(phasePaused, "Waiting for an agent slot", 0, 1)
+	state := readState(t, engine.store)
+	otherRun := state.Runs[state.Tasks[projectTaskKey(other.ID, "OTHER-01")].RunID]
+	fixture.finish(t, otherRun.SessionID, blockingInputMarker+"\nShould the other project continue?", 0)
+	runCycle(t, engine)
+	runCycle(t, engine)
+	checkBoards(phaseActive, "Repairing in the original session", 1, 1)
+	prompts := fixture.prompts(run.SessionID)
+	if len(prompts) != 3 || !strings.Contains(prompts[1], repair.marker()) || strings.Contains(prompts[2], repair.marker()) {
+		t.Fatal("Run did not resume the original worker without redelivering the findings")
+	}
+	revised := commitReviewFile(t, run.Worktree, "verified worker correction after resuming\n")
+	fixture.finish(t, run.SessionID, "Finished the repair after resuming.", 0)
+	runCycle(t, engine)
+	fresh := requireReviewTurn(t, engine, project, run)
+	if fresh.Turn.ID == reviewer.Turn.ID || fresh.Result.Commit != revised {
+		t.Fatal("the resumed repair did not send the revised result through fresh review")
 	}
 }

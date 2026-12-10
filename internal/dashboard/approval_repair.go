@@ -334,6 +334,13 @@ func (r *approvalRepair) outcome(state State, task *Task, run *Run, slots projec
 		status = firstNonempty(r.Reason, "Waiting for the original session to confirm delivery")
 	case repairSent:
 		status = "Repairing in the original session"
+		if run.Phase == phasePaused {
+			status = pausedWorkerHold(state, task, run, slots)
+			if status == "" && remainingCapacity(state) == 0 {
+				status = "Waiting for an agent slot"
+			}
+			status = firstNonempty(status, "Waiting to resume repair in the original session")
+		}
 	case repairManual:
 		status = r.Reason
 		if r.Failure.Operation == projectReviewOperation {
