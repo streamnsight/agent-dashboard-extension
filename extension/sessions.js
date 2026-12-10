@@ -98,7 +98,7 @@ class Sessions {
   }
 
   async openClaude(session, runtime, options) {
-    const fresh = session.launcher === 'claude-new';
+    const reserved = session.launcher === 'claude-new';
     const background = session.launcher === 'claude-background';
     const live = session.pid > 0 || ['active', 'waiting'].includes(session.status) ||
       (session.status === 'unknown' && (background || session.fromHook));
@@ -115,6 +115,11 @@ class Sessions {
 
     const canUseTerminal = background || !live;
     const native = !options.terminal && vscode.extensions.getExtension(claudeExtension);
+    const historyEnv = this.claudeHistoryEnvironment();
+    const canOpenHistory = !live || session.launcher === 'claude-vscode';
+    const saved = canOpenHistory && (native || !background) && await this.hasClaudeHistory(session, historyEnv);
+    // A terminal can save the reserved chat and exit between Agent View polls.
+    const fresh = reserved && !saved && !await this.hasClaudeHistory(session, process.env);
     let reason;
     if (background && live) {
       reason = 'The Claude Code chat panel cannot attach to a live Agent View job. Open in Terminal to attach to the original job and see any pending requests.';
@@ -128,7 +133,7 @@ class Sessions {
       reason = 'The Claude Code extension assigns its own ID to new chats. Open in Terminal to start the reserved Planning Chat with its pinned ID and planning instructions.';
     } else {
       // The extension can start a fresh conversation if the requested history is missing.
-      if (claudeSessionId.test(session.id) && await this.hasClaudeHistory(session)) {
+      if (saved) {
         try {
           if (options.boardColumn && options.boardColumn === vscode.window.tabGroups.activeTabGroup.viewColumn) {
             const beside = options.boardColumn === vscode.ViewColumn.One ?
@@ -159,18 +164,33 @@ class Sessions {
     const args = background ? ['attach', terminalId] :
       [fresh ? '--session-id' : '--resume', session.id, '--permission-mode', 'manual'];
     if (fresh && options.planningInstructions) args.push('--append-system-prompt', options.planningInstructions);
-    return this.terminal({ ...session, id: terminalId }, runtime.claude, args);
+    return this.terminal({ ...session, id: terminalId }, runtime.claude, args, undefined,
+      saved && !background ? historyEnv : undefined);
   }
 
-  async hasClaudeHistory(session) {
+  claudeHistoryEnvironment() {
     const settings = vscode.workspace.getConfiguration('claudeCode').get('environmentVariables');
-    const override = Array.isArray(settings) ? settings.find(variable => variable?.name === 'CLAUDE_CONFIG_DIR')?.value : settings?.CLAUDE_CONFIG_DIR;
-    const config = [override, process.env.CLAUDE_CONFIG_DIR].find(value => typeof value === 'string' && path.isAbsolute(value)) ||
-      path.join(os.homedir(), '.claude');
-    const projects = path.join(config, 'projects');
-    const bucket = session.cwd.replace(/[^a-zA-Z0-9]/g, '-');
+    const value = name => Array.isArray(settings) ? settings.find(variable => variable?.name === name)?.value : settings?.[name];
+    const projectDirectory = value('CLAUDE_CODE_PROJECT_DIR_NAME');
+    return {
+      CLAUDE_CONFIG_DIR: [value('CLAUDE_CONFIG_DIR'), process.env.CLAUDE_CONFIG_DIR]
+        .find(directory => typeof directory === 'string' && path.isAbsolute(directory)) ?? null,
+      CLAUDE_CODE_PROJECT_DIR_NAME: typeof projectDirectory === 'string' ? projectDirectory : process.env.CLAUDE_CODE_PROJECT_DIR_NAME ?? null
+    };
+  }
+
+  async hasClaudeHistory(session, env = this.claudeHistoryEnvironment()) {
+    if (!claudeSessionId.test(session.id) || !session.cwd) return false;
+    const config = env.CLAUDE_CONFIG_DIR;
+    const configured = config && path.isAbsolute(config);
+    const projects = path.join(configured ? config : path.join(os.homedir(), '.claude'), 'projects');
     const filename = `${session.id.toLowerCase()}.jsonl`;
     const hasTranscript = directory => fs.stat(path.join(projects, directory, filename)).then(info => info.isFile() && info.size > 0, () => false);
+    const name = env.CLAUDE_CODE_PROJECT_DIR_NAME;
+    if (configured && typeof name === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(name) && !/^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])$/i.test(name)) {
+      return hasTranscript(name);
+    }
+    const bucket = session.cwd.replace(/[^a-zA-Z0-9]/g, '-');
     if (await hasTranscript(bucket)) return true;
     // Claude shortens long project directory names and appends a hash.
     if (bucket.length <= 200) return false;
@@ -243,7 +263,7 @@ class Sessions {
       runtime.claude, ['--permission-mode', 'manual']);
   }
 
-  terminal(session, shellPath, shellArgs, onLaunchFailure) {
+  terminal(session, shellPath, shellArgs, onLaunchFailure, historyEnv) {
     const key = `${session.agent}:${session.id}`;
     let terminal = this.terminals.get(key);
     if (!terminal || terminal.exitStatus) {
@@ -255,6 +275,7 @@ class Sessions {
     }
     if (!terminal) {
       const env = session.agent === 'claude' ? {
+        ...historyEnv,
         ANTHROPIC_API_KEY: null, ANTHROPIC_AUTH_TOKEN: null, ANTHROPIC_BASE_URL: null, CLAUDE_CODE_OAUTH_TOKEN: null,
         CLAUDE_CODE_USE_BEDROCK: null, CLAUDE_CODE_USE_VERTEX: null, CLAUDE_CODE_USE_FOUNDRY: null, CLAUDECODE: null
       } : { OPENAI_API_KEY: null, CODEX_API_KEY: null, OPENAI_BASE_URL: null };

@@ -181,18 +181,20 @@ test('managed task cards open the exact thread only when this window shares its 
 const claudeId = 'f0f95163-c4e9-4d9d-96c6-9de763817689';
 const claudeRuntime = { claude: '/bin/claude' };
 
-async function claudeWindow(t, { installed = true, history = true, choice, failLink = false, longDirectory = false } = {}) {
+async function claudeWindow(t, { installed = true, history = true, choice, failLink = false, longDirectory = false, projectDirectory } = {}) {
   const config = await fs.mkdtemp(path.join(os.tmpdir(), 'dashboard-claude-'));
   t.after(() => fs.rm(config, { force: true, recursive: true }));
   const root = await fs.realpath(config);
   const cwd = longDirectory ? path.join(root, 'checkout', 'worktree'.repeat(28)) : root;
   if (history) {
     const bucket = cwd.replace(/[^a-zA-Z0-9]/g, '-');
-    const directory = path.join(config, 'projects', longDirectory ? `${bucket.slice(0, 200)}-hash` : bucket);
+    const directory = path.join(config, 'projects', projectDirectory || (longDirectory ? `${bucket.slice(0, 200)}-hash` : bucket));
     await fs.mkdir(directory, { recursive: true });
     await fs.writeFile(path.join(directory, `${claudeId}.jsonl`), '{"type":"user"}\n');
   }
   const terminals = [], calls = [];
+  const environment = [{ name: 'CLAUDE_CONFIG_DIR', value: config }];
+  if (projectDirectory) environment.push({ name: 'CLAUDE_CODE_PROJECT_DIR_NAME', value: projectDirectory });
   const vscode = {
     window: {
       terminals,
@@ -206,14 +208,14 @@ async function claudeWindow(t, { installed = true, history = true, choice, failL
         return terminal;
       }
     },
-    workspace: { getConfiguration: () => ({ get: () => [{ name: 'CLAUDE_CONFIG_DIR', value: config }] }) },
+    workspace: { getConfiguration: () => ({ get: () => environment }) },
     extensions: { getExtension: id => id === 'anthropic.claude-code' && installed },
     commands: { async executeCommand(...args) { calls.push(args); if (failLink && args[0] === 'vscode.open') throw new Error('handler failed'); } },
     Uri: { parse: uri => uri },
     env: { uriScheme: 'vscode-insiders', asExternalUri: async uri => `${uri}&windowId=3` },
     ViewColumn: { Beside: -2 }
   };
-  return { launcher: createLauncher(vscode), chat: { id: claudeId, agent: 'claude', cwd, status: 'idle' }, calls, terminals };
+  return { launcher: createLauncher(vscode), chat: { id: claudeId, agent: 'claude', cwd, status: 'idle' }, calls, terminals, config };
 }
 
 test('Claude saved sessions and stopped managed jobs open by full ID in the native chat', async t => {
@@ -249,7 +251,7 @@ test('a live foreground terminal keeps its request, and a live Claude editor cha
 });
 
 test('a new Claude Planning Chat requires consent and starts with the pinned ID and instructions', async t => {
-  const { launcher, chat, calls } = await claudeWindow(t);
+  const { launcher, chat, calls } = await claudeWindow(t, { history: false });
   const planned = { ...chat, launcher: 'claude-new' };
   const options = { planning: true, planningInstructions: 'Use the project plan.' };
   assert.equal(await launcher.open(planned, claudeRuntime, options), undefined);
@@ -258,6 +260,24 @@ test('a new Claude Planning Chat requires consent and starts with the pinned ID 
   assert.equal(calls.length, 1);
   assert.equal(await launcher.open(planned, claudeRuntime, { ...options, terminal: true }), true);
   assert.deepEqual(calls[1], ['terminal', chat.cwd, ['--session-id', claudeId, '--permission-mode', 'manual', '--append-system-prompt', options.planningInstructions]]);
+});
+
+test('a reserved Claude pin with saved history in a named project directory opens by its UUID', async t => {
+  const { launcher, chat, calls } = await claudeWindow(t, { projectDirectory: 'planning_history' });
+  const savedPin = { ...chat, launcher: 'claude-new', status: 'unknown' };
+  assert.equal(await launcher.open(savedPin, claudeRuntime, { planning: true }), true);
+  assert.deepEqual(calls, [['vscode.open', `vscode-insiders://anthropic.claude-code/open?session=${claudeId}&windowId=3`]]);
+});
+
+test('the terminal fallback resumes a saved Claude pin in the same named project directory', async t => {
+  const { launcher, chat, calls, terminals, config } = await claudeWindow(t, {
+    installed: false, projectDirectory: 'planning_history', choice: 'Open in Terminal'
+  });
+  const savedPin = { ...chat, launcher: 'claude-new', status: 'unknown' };
+  assert.equal(await launcher.open(savedPin, claudeRuntime, { planning: true, planningInstructions: 'Use the project plan.' }), true);
+  assert.deepEqual(calls[1], ['terminal', chat.cwd, ['--resume', claudeId, '--permission-mode', 'manual']]);
+  assert.equal(terminals[0].creationOptions.env.CLAUDE_CONFIG_DIR, config);
+  assert.equal(terminals[0].creationOptions.env.CLAUDE_CODE_PROJECT_DIR_NAME, 'planning_history');
 });
 
 test('missing extension, missing history and rejected native links offer exact terminal resume', async t => {

@@ -28,13 +28,16 @@ async function verifyClaudeSessions(runner, first, worktree) {
     await planningButton(global).click();
     const owner = await projectWindow(browser, first, master);
     await chooseTerminal(owner, native ? /assigns its own ID/ : /Install or enable/, started);
-    const kickoff = await receipt(started);
+    const kickoff = await closedTerminalReceipt(started, pin.id);
     assert.equal(kickoff.cwd, project.path);
     assert.match(kickoff.instructions, /Review Plan/);
     assert.equal(kickoff.sessionId, pin.id);
     assert.equal((await runner.call('resolveProject', { path: first })).planningSession, kickoff.sessionId);
     const planningPrompt = 'Claude fixture saved the original Planning Chat';
     await saveHistory(kickoff.sessionId, kickoff.cwd, planningPrompt);
+    const savedPin = await runner.call('planning', { projectId: project.id, agent: 'claude' });
+    assert.equal(savedPin.launcher, 'claude-new', 'Agent View missed the quick terminal exit');
+    assert.equal(savedPin.id, pin.id);
     console.log('New Planning Chat used the reserved ID and planning instructions in the project terminal');
 
     await master.bringToFront();
@@ -55,7 +58,7 @@ async function verifyClaudeSessions(runner, first, worktree) {
         await assert.rejects(fs.access(resumed), { code: 'ENOENT' });
       } else {
         await chooseTerminal(owner, /Install or enable/, resumed);
-        assert.deepEqual(await receipt(resumed), { sessionId: kickoff.sessionId, cwd: kickoff.cwd });
+        assert.deepEqual(await closedTerminalReceipt(resumed, kickoff.sessionId), { sessionId: kickoff.sessionId, cwd: kickoff.cwd });
       }
     }
     assert.equal((await runner.call('resolveProject', { path: first })).planningSession, kickoff.sessionId);
@@ -86,7 +89,7 @@ async function verifyClaudeSessions(runner, first, worktree) {
         await assert.rejects(fs.access(resumed), { code: 'ENOENT' });
       } else {
         await chooseTerminal(worker, /Install or enable/, resumed);
-        assert.deepEqual(await receipt(resumed), { sessionId: imported.sessionId, cwd: imported.cwd });
+        assert.deepEqual(await closedTerminalReceipt(resumed, imported.sessionId), { sessionId: imported.sessionId, cwd: imported.cwd });
       }
     }
     console.log('Global and Project Board opened the exact saved session in the original worktree');
@@ -114,7 +117,7 @@ async function verifyClaudeSessions(runner, first, worktree) {
     await openCard('global', 'Managed Claude fixture');
     const worker = await projectWindow(browser, job.cwd, master);
     await chooseTerminal(worker, /cannot attach to a live Agent View job/, attach);
-    assert.deepEqual(await receipt(attach), { id: job.token, cwd: job.cwd });
+    assert.deepEqual(await closedTerminalReceipt(attach, job.token), { id: job.token, cwd: job.cwd });
     assert.equal((await workerSession()).reason, waitingFor);
     assert.equal(await fs.readFile(history, 'utf8'), original);
     await assert.rejects(fs.access(resumed), { code: 'ENOENT' });
@@ -159,6 +162,26 @@ async function receipt(filename) {
   return JSON.parse(value);
 }
 
+function watchClaudeTerminalCloses() {
+  const actions = new Map([['--session-id', 'planning-started'], ['--resume', 'planning-resumed'], ['attach', 'attached']]);
+  vscode.window.onDidCloseTerminal(terminal => {
+    const args = terminal.creationOptions.shellArgs;
+    const action = Array.isArray(args) && actions.get(args[0]);
+    if (action) {
+      const filename = `${process.env.AGENT_DASHBOARD_TEST_CLAUDE_STATE}.${action}.closed`;
+      void fs.writeFile(filename, JSON.stringify({ id: args[1], code: terminal.exitStatus?.code }));
+    }
+  });
+}
+
+async function closedTerminalReceipt(filename, id) {
+  const launch = await receipt(filename);
+  const closed = `${filename}.closed`;
+  assert.deepEqual(await receipt(closed), { id, code: 0 });
+  await fs.rm(closed);
+  return launch;
+}
+
 async function changeInventory(filename, update) {
   const rows = JSON.parse(await fs.readFile(filename, 'utf8'));
   update(rows);
@@ -168,7 +191,8 @@ async function changeInventory(filename, update) {
 }
 
 async function saveHistory(sessionId, cwd, prompt) {
-  const project = path.join(process.env.CLAUDE_CONFIG_DIR, 'projects', cwd.replace(/[^a-zA-Z0-9]/g, '-'));
+  const bucket = process.env.CLAUDE_CODE_PROJECT_DIR_NAME || cwd.replace(/[^a-zA-Z0-9]/g, '-');
+  const project = path.join(process.env.CLAUDE_CONFIG_DIR, 'projects', bucket);
   await fs.mkdir(project, { recursive: true });
   const filename = path.join(project, `${sessionId}.jsonl`);
   const user = { uuid: randomUUID(), parentUuid: null, type: 'user', message: { role: 'user', content: prompt } };
@@ -182,4 +206,4 @@ async function saveHistory(sessionId, cwd, prompt) {
   return filename;
 }
 
-module.exports = { verifyClaudeSessions };
+module.exports = { verifyClaudeSessions, watchClaudeTerminalCloses };
