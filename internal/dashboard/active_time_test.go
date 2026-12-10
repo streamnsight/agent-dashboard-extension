@@ -631,6 +631,142 @@ func TestActiveTimeUsesSavedStartAfterLaunchReceipt(t *testing.T) {
 	}
 }
 
+func TestActiveTimeLateNativeStartPreservesWait(t *testing.T) {
+	for _, scenario := range []struct {
+		name                      string
+		restart, replay, nextTurn bool
+	}{
+		{name: "same runner"},
+		{name: "restart with request replay", restart: true, replay: true},
+		{name: "restart before request replay", restart: true},
+		{name: "new turn replaces the old wait", nextTurn: true},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			store, createProvider, client := activeTimeCodexFixture(t)
+			codex := createProvider()
+			event := func(method, id, raw string) {
+				codex.event(client, rpcMessage{Method: method, ID: json.RawMessage(id), Params: json.RawMessage(raw)})
+			}
+			const question = `{"threadId":"thread","turnId":"work","itemId":"decision","questions":[{"id":"input","question":"Proceed?"}]}`
+			event("item/tool/requestUserInput", `"question"`, question)
+			if scenario.restart {
+				must(t, store.Close())
+				reopened, err := OpenStore(store.dataDir)
+				must(t, err)
+				t.Cleanup(func() { _ = reopened.Close() })
+				store = reopened
+				codex = createProvider()
+				codex.store = reopened
+				if scenario.replay {
+					event("item/tool/requestUserInput", `"question"`, question)
+				}
+			}
+			start := time.Now().Unix() - 20
+			if scenario.nextTurn {
+				event("turn/started", "", `{"threadId":"thread","turn":{"id":"next","status":"inProgress"}}`)
+				state := readState(t, store)
+				session := state.Sessions["codex:thread"]
+				log := state.Runs["attempt"].ActiveTime[workerTime]
+				if session.taskStatus() != SessionActive || log == nil || log.Open == nil || log.Turn != "next" ||
+					len(codex.withPendingRequests(SessionDetails{Session: *session}).Requests) != 0 {
+					t.Fatalf("a distinct turn should replace the old wait: session=%+v, timing=%+v", session, log)
+				}
+				return
+			}
+			event("turn/started", "", fmt.Sprintf(`{"threadId":"thread","turn":{"id":"work","status":"inProgress","startedAt":%d}}`, start))
+			state := readState(t, store)
+			session := state.Sessions["codex:thread"]
+			if log := state.Runs["attempt"].ActiveTime[workerTime]; session.taskStatus() != SessionWaiting || session.TurnID != "work" ||
+				(log != nil && (log.Open != nil || len(log.Intervals) != 0)) {
+				t.Fatalf("a late start should identify the waiting turn without opening an interval: session=%+v, timing=%+v", session, log)
+			}
+			if scenario.restart && !scenario.replay {
+				event("item/tool/requestUserInput", `"question"`, question)
+			}
+			if requests := codex.withPendingRequests(SessionDetails{Session: *session}).Requests; len(requests) != 1 {
+				t.Fatalf("the question should still be answerable: %+v", requests)
+			}
+			thread := codexThread{ID: session.ID, Turns: []codexTurn{{ID: "work", Status: "inProgress"}}}
+			thread.Status.Type = "active"
+			if snapshot := codex.threadSession(thread, *session); snapshot.taskStatus() != SessionWaiting {
+				t.Fatalf("the pending request should still block an active inventory result: %+v", snapshot)
+			}
+			answerAt := nowMillis()
+			event("serverRequest/resolved", "", `{"threadId":"thread","requestId":"question"}`)
+			resumed := readState(t, store)
+			log := resumed.Runs["attempt"].ActiveTime[workerTime]
+			if resumed.Sessions["codex:thread"].taskStatus() != SessionActive || log == nil || log.Open == nil ||
+				log.Open.Start < answerAt || len(log.Intervals) != 0 {
+				t.Fatalf("the answer should start the first active interval: %+v", log)
+			}
+		})
+	}
+}
+
+func TestActiveTimeUsesLiveWaitFlagsDespiteCachedActiveStatus(t *testing.T) {
+	store, createProvider, client := activeTimeCodexFixture(t)
+	codex := createProvider()
+	engine := NewEngine(store, ProviderConfig{})
+	codex.event(client, rpcMessage{Method: "turn/started", Params: json.RawMessage(`{"threadId":"thread","turn":{"id":"work","status":"inProgress"}}`)})
+	first := readState(t, store).Runs["attempt"].ActiveTime[workerTime]
+	if first == nil || first.Open == nil {
+		t.Fatal("the native start should open the first interval")
+	}
+	start := first.Open.Start
+	observe := func(at int64, status, turnStatus string, flags ...string) {
+		t.Helper()
+		known := *readState(t, store).Sessions["codex:thread"]
+		thread := codexThread{ID: known.ID, Turns: []codexTurn{{ID: "work", Status: turnStatus}}}
+		thread.Status.Type, thread.Status.Flags = status, flags
+		session := codex.threadSession(thread, known)
+		session.activeTime.at, session.Updated = at, at
+		must(t, engine.applySnapshot(context.Background(), providerSnapshot{agent: CodexAgent, sessions: []Session{session}}))
+	}
+	observe(start+1_000, "active", "inProgress", "waitingOnUserInput")
+	observe(start+11_000, "active", "inProgress", "waitingOnApproval")
+	waiting := readState(t, store)
+	log := waiting.Runs["attempt"].ActiveTime[workerTime]
+	want := []activeInterval{{start, start + 1_000}}
+	if waiting.Sessions["codex:thread"].taskStatus() != SessionWaiting || log.Open != nil || !reflect.DeepEqual(log.Intervals, want) {
+		t.Fatalf("the first live wait should close the interval: got %+v, want %v", log, want)
+	}
+	codex.event(client, rpcMessage{Method: "thread/status/changed", Params: json.RawMessage(`{"threadId":"thread","status":{"type":"active","activeFlags":["waitingOnApproval"]}}`)})
+	observe(start+12_000, "active", "inProgress")
+	observe(start+15_000, "idle", "completed")
+	log = readState(t, store).Runs["attempt"].ActiveTime[workerTime]
+	want = append(want, activeInterval{start + 12_000, start + 15_000})
+	if log.Open != nil || !reflect.DeepEqual(log.Intervals, want) {
+		t.Fatalf("clearing the wait flags should start a separate interval: got %+v, want %v", log, want)
+	}
+}
+
+func TestActiveTimeRepairReceiptPreservesNativeWait(t *testing.T) {
+	store, createProvider, client := activeTimeCodexFixture(t)
+	codex := createProvider()
+	engine := NewEngine(store, ProviderConfig{})
+	must(t, store.Change(context.Background(), func(state *State) error {
+		run, session := state.Runs["attempt"], state.Sessions["codex:thread"]
+		run.Phase = phaseRepairStarting
+		run.ApprovalRepairs = []approvalRepair{{ID: "repair", State: repairSending, WorkerTurn: "prior"}}
+		session.Status, session.TurnID = SessionDone, "prior"
+		return nil
+	}))
+	codex.event(client, rpcMessage{Method: "item/tool/requestUserInput", ID: json.RawMessage(`"question"`),
+		Params: json.RawMessage(`{"threadId":"thread","turnId":"repair","itemId":"decision","questions":[{"id":"input","question":"Proceed?"}]}`)})
+	engine.settleApprovalRepair(*readState(t, store).Runs["attempt"], "repair", nil)
+	waiting := readState(t, store)
+	session, run := waiting.Sessions["codex:thread"], waiting.Runs["attempt"]
+	if session.taskStatus() != SessionWaiting || run.Phase != phaseWaiting || run.ActiveTime[repairTime] != nil {
+		t.Fatalf("the repair receipt should preserve the active question: session=%+v, run=%+v", session, run)
+	}
+	codex.event(client, rpcMessage{Method: "serverRequest/resolved", Params: json.RawMessage(`{"threadId":"thread","requestId":"question"}`)})
+	resumed := readState(t, store).Runs["attempt"]
+	log := resumed.ActiveTime[repairTime]
+	if resumed.Phase != phaseActive || log == nil || log.Open == nil || log.Turn != "repair" || len(log.Intervals) != 0 {
+		t.Fatalf("the answer should start the repair interval: run=%+v, timing=%+v", resumed, log)
+	}
+}
+
 func TestActiveTimeIgnoresRequestFromInterruptedTurn(t *testing.T) {
 	store, createProvider, client := activeTimeCodexFixture(t)
 	codex := createProvider()

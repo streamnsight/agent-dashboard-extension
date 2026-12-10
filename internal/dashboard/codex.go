@@ -28,6 +28,7 @@ type codexRequest struct {
 	data    json.RawMessage
 	client  *rpcSocket
 	itemID  string
+	turnID  string
 	replied bool
 }
 
@@ -384,18 +385,19 @@ func (c *Codex) threadSession(thread codexThread, known Session) Session {
 	if result.Status == SessionUnknown && known.Input.pending() {
 		result.Status, result.Reason = known.Status, known.Reason
 	}
-	keepDisconnected := result.Status == SessionWaiting
-	if keepDisconnected && known.Status == SessionWaiting {
+	liveWaiting := result.Status == SessionWaiting
+	if liveWaiting && known.Status == SessionWaiting {
 		result.Reason = firstNonempty(known.Reason, result.Reason)
 	}
 	c.eventsMu.Lock()
 	if event := c.events[result.ID]; event != nil {
-		if event.status != "" && (event.client == nil || !event.client.closed()) &&
+		if thread.Status.Type != "active" && event.status != "" && (event.client == nil || !event.client.closed()) &&
 			(result.Status != SessionActive || event.status == SessionWaiting) {
 			result.Status, result.Reason = event.status, event.reason
 		}
-		if status, reason := event.requestStatus(keepDisconnected); status != "" {
+		if status, reason, turnID := event.requestStatus(liveWaiting); status != "" {
 			result.Status, result.Reason = status, reason
+			result.activeTime.waitTurn = turnID
 		}
 	}
 	c.eventsMu.Unlock()

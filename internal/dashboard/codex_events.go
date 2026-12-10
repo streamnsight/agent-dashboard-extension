@@ -33,6 +33,18 @@ func (s Session) activityEvents() codexActivityEvents {
 
 func (s Session) turnFinished(id string) bool { return s.activityEvents().FinishedTurns[id] }
 
+func (s Session) awaitsTurnInput(turnID string, startedAt int64) bool {
+	if s.Agent != CodexAgent || s.Status != SessionWaiting {
+		return false
+	}
+	events := s.activityEvents()
+	if waitingTurn := firstNonempty(events.LastWaitTurn, s.TurnID); waitingTurn != "" && !s.turnFinished(waitingTurn) {
+		return turnID == "" || turnID == waitingTurn
+	}
+	// Without a turn ID, a late start can only supersede a wait if it began after it.
+	return startedAt == 0 || startedAt <= events.LastWaitAt
+}
+
 func (s Session) supersededTurn(id string) bool {
 	return id != "" && s.TurnID != "" && id != s.TurnID &&
 		(s.turnFinished(id) || s.activityEvents().ObservedTurns[id])
@@ -80,7 +92,7 @@ func (c *Codex) completionPending(threadID string) bool {
 	if entry == nil {
 		return false
 	}
-	status, _ := entry.requestStatus(false)
+	status, _, _ := entry.requestStatus(false)
 	return status != "" || entry.status == SessionActive || entry.status == SessionWaiting || entry.status == SessionFailed
 }
 
@@ -153,6 +165,7 @@ func (c *Codex) event(client *rpcSocket, message rpcMessage) {
 	if request {
 		request := requestFrom(message, client)
 		request.itemID = event.ItemID
+		request.turnID = firstNonempty(event.TurnID, entry.turnID)
 		for id, pending := range entry.requests {
 			if request.itemID != "" && request.itemID == pending.itemID && pending.client != client {
 				delete(entry.requests, id)
@@ -163,11 +176,20 @@ func (c *Codex) event(client *rpcSocket, message rpcMessage) {
 	} else {
 		switch message.Method {
 		case "turn/started":
-			clear(entry.requests)
-			entry.turnID, entry.lastAssistant = event.Turn.ID, ""
+			turnID = event.Turn.ID
+			if turnID != "" {
+				for id, pending := range entry.requests {
+					if pending.turnID == "" {
+						pending.turnID = turnID
+						entry.requests[id] = pending
+					} else if pending.turnID != turnID {
+						delete(entry.requests, id)
+					}
+				}
+			}
+			entry.turnID, entry.lastAssistant = turnID, ""
 			entry.status, entry.reason = SessionActive, ""
 			updateStatus = true
-			turnID = event.Turn.ID
 			updateInput = func(input *codexInput) *codexInput { return inputAfterTurnStart(input, event.Turn.ID) }
 		case "turn/completed":
 			if entry.client == client && entry.turnID != "" && event.Turn.ID != "" && event.Turn.ID != entry.turnID {
@@ -258,14 +280,16 @@ func (c *Codex) event(client *rpcSocket, message rpcMessage) {
 		if observed.status == SessionIdle && status == "" {
 			status = SessionIdle
 		}
-		if requestStatus, requestReason := entry.requestStatus(true); requestStatus != "" {
+		if requestStatus, requestReason, requestTurn := entry.requestStatus(true); requestStatus != "" {
 			status, reason = requestStatus, requestReason
+			observed.waitTurn = requestTurn
 		}
 	}
 	c.eventsMu.Unlock()
 	if updateStatus || updateInput != nil {
 		c.persistWorkerObservation(event.ThreadID, observed, func(session *Session) {
-			if status != "" {
+			keepWaiting := started && status == SessionActive && session.awaitsTurnInput(turnID, observed.start)
+			if status != "" && !keepWaiting {
 				session.Status, session.Reason = status, reason
 			}
 			if turnID != "" {
@@ -338,7 +362,8 @@ func (c *Codex) recordWorkerObservation(ctx context.Context, threadID string, ti
 		}
 		observation := *session
 		update(&observation)
-		if observation.TurnID != session.TurnID || observation.taskStatus() != session.taskStatus() || timing.hasSavedNativeTime() {
+		newWaitTurn := timing.waitTurn != "" && timing.waitTurn != session.activityEvents().LastWaitTurn
+		if observation.TurnID != session.TurnID || observation.taskStatus() != session.taskStatus() || timing.hasSavedNativeTime() || newWaitTurn {
 			observation.activeTime = timing
 		}
 		observation.Updated = max(timing.at, session.Updated+1)
@@ -348,7 +373,7 @@ func (c *Codex) recordWorkerObservation(ctx context.Context, threadID string, ti
 
 // A disconnected client can still have a request that will be replayed on resume.
 // Prefer the live connection when both clients have reported a question.
-func (e *codexEvents) requestStatus(keepDisconnected bool) (string, string) {
+func (e *codexEvents) requestStatus(keepDisconnected bool) (status, reason, turnID string) {
 	var first, disconnected codexRequest
 	for id, request := range e.requests {
 		if request.client.closed() {
@@ -367,9 +392,9 @@ func (e *codexEvents) requestStatus(keepDisconnected bool) (string, string) {
 		if len(first.Questions) != 0 {
 			reason += " · " + first.Questions[0].Text
 		}
-		return SessionWaiting, firstNonempty(bounded(reason, 650), "Waiting for Codex input")
+		return SessionWaiting, firstNonempty(bounded(reason, 650), "Waiting for Codex input"), first.turnID
 	}
-	return "", ""
+	return "", "", ""
 }
 
 // The caller holds eventsMu.

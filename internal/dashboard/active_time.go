@@ -48,6 +48,7 @@ type activeTimeObservation struct {
 	runID          string
 	hookEvent      string
 	nativeTurn     string
+	waitTurn       string
 	timestampsOnly bool
 }
 
@@ -55,15 +56,23 @@ func (obs activeTimeObservation) hasSavedNativeTime() bool {
 	return obs.nativeTurn != "" && (obs.start > 0 || obs.end > 0)
 }
 
-func (session *Session) rememberObservedWait(at int64) {
+func (session *Session) rememberObservedWait(at int64, turnID string) {
 	if session.Agent != CodexAgent || !session.Managed || !session.Owned || session.taskStatus() != SessionWaiting {
 		return
 	}
 	events := session.activityEvents()
-	if at > events.LastWaitAt {
-		events.LastWaitAt, events.LastWaitTurn = at, session.TurnID
-		session.ActivityEvents = &events
+	if at == 0 || at < events.LastWaitAt {
+		return
 	}
+	turnID = firstNonempty(turnID, session.TurnID)
+	if turnID == "" || session.turnFinished(turnID) {
+		turnID = events.LastWaitTurn
+		if session.turnFinished(turnID) {
+			turnID = ""
+		}
+	}
+	events.LastWaitAt, events.LastWaitTurn = at, turnID
+	session.ActivityEvents = &events
 }
 
 func (log *activeTimeLog) close(end int64) {
@@ -306,7 +315,7 @@ func (state *State) recordActiveTime() {
 	for key, session := range state.Sessions {
 		session.rememberObservedTurn(session.TurnID)
 		if !session.activeTime.timestampsOnly {
-			session.rememberObservedWait(session.activeTime.at)
+			session.rememberObservedWait(session.activeTime.at, session.activeTime.waitTurn)
 		}
 		if session.activeTime.hasSavedNativeTime() {
 			for _, run := range state.Runs {
@@ -323,7 +332,7 @@ func (state *State) restoreActiveTime() {
 		if session.activityEvents().LastWaitAt == 0 && session.taskStatus() == SessionWaiting {
 			// Older state can retain a wait without its receipt time. The
 			// restart boundary keeps that wait outside any backfill.
-			session.rememberObservedWait(nowMillis())
+			session.rememberObservedWait(nowMillis(), "")
 		}
 	}
 	for _, run := range state.Runs {
