@@ -745,6 +745,76 @@ async function verifyReviewWorktree(runner, projectPath) {
   }
 }
 
+async function verifyOpenPlanWorkbench(runner, first, second) {
+  const browser = await connectWorkbench();
+  try {
+    await vscode.commands.executeCommand('agentDashboard.startRunner');
+    const site = await runner.call('register', { path: first, agent: 'codex' });
+    const tool = await runner.call('register', { path: second, agent: 'codex' });
+    const heading = project => `${project.name} fixture plan`;
+    const planFile = project => path.join(project.path, 'PLAN.md');
+    for (const project of [site, tool]) {
+      await fs.writeFile(planFile(project), `# ${heading(project)}\n\n## Tasks\n`);
+    }
+
+    const planAction = async (page, scope, project, action) => {
+      await page.bringToFront();
+      const title = scope ? `${project.name} Board` : 'Global Board';
+      await page.getByRole('tab', { name: new RegExp(`^${title}\\b`) }).click();
+      const { frame } = await findBoard(browser, page, scope);
+      const projectLane = lane(frame, project.name);
+      await projectLane.getByText('More', { exact: true }).click();
+      // A runner refresh can rebuild the lane and close More between actions.
+      await projectLane.getByRole('button', { name: action, exact: true, includeHidden: true }).evaluate(button => button.click());
+      return frame;
+    };
+    const verifyPlan = async (page, scope, project) => {
+      const filename = planFile(project);
+      const original = await fs.readFile(filename, 'utf8');
+      await planAction(page, scope, project, 'Open Plan');
+      await page.getByRole('tab', { name: /^Preview PLAN\.md\b/, selected: true }).waitFor();
+      await until(async () => {
+        for (const frame of page.frames()) {
+          if (await frame.getByRole('heading', { name: heading(project), level: 1, exact: true }).isVisible().catch(() => false)) return true;
+        }
+        return false;
+      }, `Markdown preview did not render the plan for ${project.name}`);
+
+      await planAction(page, scope, project, 'Edit Plan');
+      await page.getByRole('tab', { name: /^PLAN\.md\b/, selected: true }).waitFor();
+      await page.locator('.view-lines:visible').getByText(`# ${heading(project)}`, { exact: true }).click();
+      await page.keyboard.insertText(' (edited in the workbench)');
+      await page.keyboard.press('ControlOrMeta+s');
+      await until(async () => (await fs.readFile(filename, 'utf8')).includes(' (edited in the workbench)'),
+        `Edit Plan did not save to ${filename}`);
+      await fs.writeFile(filename, original);
+    };
+
+    await vscode.commands.executeCommand('agentDashboard.openGlobalBoard');
+    const { page: sitePage } = await findBoard(browser, undefined, '');
+    await verifyPlan(sitePage, '', site);
+    await verifyPlan(sitePage, '', tool);
+    await vscode.commands.executeCommand('agentDashboard.openBoard');
+    await verifyPlan(sitePage, site.id, site);
+
+    await vscode.commands.executeCommand('agentDashboard.openGlobalBoard');
+    const { frame: global } = await findBoard(browser, sitePage, '');
+    await lane(global, tool.name).getByRole('button', { name: tool.name, exact: true }).click();
+    const { page: toolPage } = await findProjectBoard(browser, tool);
+    await verifyPlan(toolPage, tool.id, tool);
+
+    await fs.unlink(planFile(tool));
+    for (const [page, scope, action] of [[sitePage, '', 'Open Plan'], [toolPage, tool.id, 'Edit Plan']]) {
+      const frame = await planAction(page, scope, tool, action);
+      await frame.locator('#notice.error').filter({ hasText: `No PLAN.md found for ${tool.name}.` }).waitFor();
+      await assert.rejects(fs.access(planFile(tool)), { code: 'ENOENT' });
+    }
+    console.log('Both boards rendered the built-in Markdown preview and saved edits for two registered projects. Missing plans showed a board error.');
+  } finally {
+    await browser.close();
+  }
+}
+
 async function verifyBoardRouting(runner, first, second, worktree) {
   const browser = await connectWorkbench();
   try {
@@ -767,14 +837,16 @@ async function verifyBoardRouting(runner, first, second, worktree) {
     await siteLane.getByRole('button', { name: 'Sample task', exact: true }).waitFor();
     await capture(master, 'board-routing-global.png');
     assert.equal(await siteLane.getByRole('button', { name: 'Open Project Window', exact: true }).count(), 0);
-    assert.deepEqual(await siteLane.locator('.more-options button').allTextContents(), ['Open Plan', 'Planning Instructions', 'Mark Project Complete']);
+    assert.deepEqual(await siteLane.locator('.more-options button').allTextContents(),
+      ['Open Plan', 'Edit Plan', 'Planning Instructions', 'Mark Project Complete']);
+
     await siteLane.getByText('More', { exact: true }).click();
     // A runner refresh can rebuild the lane and close More between actions.
-    await siteLane.getByRole('button', { name: 'Open Plan', exact: true, includeHidden: true }).evaluate(button => button.click());
+    await siteLane.getByRole('button', { name: 'Edit Plan', exact: true, includeHidden: true }).evaluate(button => button.click());
     await until(async () => {
       const opened = vscode.window.activeTextEditor?.document.uri;
       return opened?.scheme === 'file' && await fs.realpath(opened.fsPath) === path.join(site.path, 'PLAN.md');
-    }, 'Open Plan did not open the registered project plan');
+    }, 'Edit Plan did not open the registered project plan source');
     await verifyBoardLaunchers(master, document);
 
     const showProject = async (page, project) => {
@@ -843,7 +915,7 @@ async function verifyBoardRouting(runner, first, second, worktree) {
     const { frame: siteBoard } = await clickTitle(master, site, sitePage);
     await verifyPinnedChat(sitePage, 3);
     const projectLane = lane(siteBoard, site.name);
-    assert.deepEqual(await projectLane.locator('.more-options button').allTextContents(), ['Open Plan', 'Planning Instructions']);
+    assert.deepEqual(await projectLane.locator('.more-options button').allTextContents(), ['Open Plan', 'Edit Plan', 'Planning Instructions']);
     await projectLane.getByRole('button', { name: 'Planning Chat', exact: true }).click();
     await verifyPinnedChat(sitePage, 4);
     await siteBoard.getByRole('button', { name: 'Sample task', exact: true }).waitFor();
@@ -2476,7 +2548,7 @@ async function until(condition, message = 'the real VS Code webview did not load
 }
 
 module.exports = {
-  verifyBoardRouting, verifyChatIntakeWorkbench, verifyPackageSmoke, verifyWorkerInputWorkbench,
+  verifyBoardRouting, verifyOpenPlanWorkbench, verifyChatIntakeWorkbench, verifyPackageSmoke, verifyWorkerInputWorkbench,
   verifyProjectRunWorkbench, verifyProjectCompletion, verifyProjectAgentLimit, verifyProjectActivityWorkbench,
   verifyPlanReviewWorkbench, verifyWorkbench, verifyPlanningReopen,
   verifyPlanningChatFailure, verifyReviewPolicy, verifyReviewWorktree, verifyReviewRecoveryWorkbench, until, importedFixtureId
