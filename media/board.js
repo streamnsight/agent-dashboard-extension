@@ -425,7 +425,7 @@ function card(task, project) {
     footer.append(button('Open Review Session', () => send('reviewSession', { taskKey: task.key, sessionId: reviewer }), 'text-button'));
   }
   if (run?.sessionId && reviewStage === 'changes') {
-    footer.append(button('Open Worker Session', () => send('session', { taskKey: task.key, terminal: run.agent === 'codex' }), 'text-button'));
+    footer.append(button('Open Worker Session', openSession, 'text-button'));
   } else if (opensProject && (run?.sessionId || task.reviewKind === 'trust')) {
     footer.append(button('Open Session', openSession, 'text-button'));
   }
@@ -764,12 +764,14 @@ function renderDetails(task, run, details) {
   }
   const actions = node('div', 'actions detail-actions');
   const session = details?.session;
-  const live = ['active', 'waiting'].includes(session?.status) || !!session?.input?.question;
+  const live = ['active', 'waiting'].includes(session?.status) || !!session?.input?.question ||
+    (session?.fromHook && session.status === 'unknown');
   const managedCodex = run?.agent === 'codex' && !run.imported;
+  const savedCodexIDE = session?.launcher === 'codex-vscode' && ['idle', 'done', 'failed'].includes(session.status);
   if (openPlanning) actions.append(button('Open Planning Chat', () => send('planning', { projectId: task.projectId })));
   if (reviewer) actions.append(button('Open Review Session', () => send('reviewSession', { taskKey: task.key, sessionId: reviewer })));
-  if ((run?.sessionId && (!managedCodex || details?.codexSidebar)) || task.reviewKind === 'trust') actions.append(button(task.reviewKind === 'trust' ? 'Open Claude Code to Trust Worktree' : 'Open Session', () => send('session', { taskKey: task.key }), 'primary'));
-  if ((managedCodex && run.sessionId) || (session?.launcher === 'codex-vscode' && !live)) {
+  if (run?.sessionId || task.reviewKind === 'trust') actions.append(button(task.reviewKind === 'trust' ? 'Open Claude Code to Trust Worktree' : 'Open Session', () => send('session', { taskKey: task.key }), 'primary'));
+  if ((managedCodex && run.sessionId) || (savedCodexIDE && !live)) {
     actions.append(button('Open in Terminal', () => send('session', { taskKey: task.key, terminal: true })));
   }
   if (run?.worktree) actions.append(
