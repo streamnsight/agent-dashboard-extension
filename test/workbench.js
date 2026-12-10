@@ -11,6 +11,7 @@ const { execFile, execFileSync } = require('node:child_process');
 const { isDeepStrictEqual, promisify } = require('node:util');
 const { chromium } = require('playwright-core');
 const vscode = require('vscode');
+const { reviewFixtureTurn } = require('./fixtures/review-turn');
 
 const draft = '# Test project\n\n## Tasks\n\n### TEST-01 Sample task\n\nDraft text.\n\n#### Acceptance criteria\n\n- The test passes.\n';
 const importedFixtureId = '2b31aad7-18c5-41aa-a7f8-6b64c8a61c24';
@@ -714,23 +715,6 @@ async function verifyReviewRecoveryWorkbench(runner, first, second, socket) {
   } finally {
     await browser.close();
   }
-}
-
-function reviewFixtureTurn(socketPath, data) {
-  return new Promise((resolve, reject) => {
-    const request = http.request({ socketPath, path: '/turn', method: 'POST', timeout: 3000 }, response => {
-      response.setEncoding('utf8');
-      let body = '';
-      response.on('data', chunk => { body += chunk; });
-      response.on('end', () => {
-        if (response.statusCode === 200) resolve(JSON.parse(body));
-        else reject(new Error(`Fixture turn ${data.thread} returned HTTP ${response.statusCode}\n${body}`));
-      });
-    });
-    request.on('error', reject);
-    request.on('timeout', () => request.destroy(new Error('Fixture turn timed out')));
-    request.end(JSON.stringify(data));
-  });
 }
 
 async function verifyReviewWorktree(runner, projectPath) {
