@@ -140,6 +140,9 @@ type Session struct {
 	FromHook     bool   `json:"fromHook,omitempty"`
 	QuotaLimited bool   `json:"quotaLimited,omitempty"`
 
+	// A Dashboard-created Claude chat may still need the guide when launched.
+	PlanningGuidePending bool `json:"planningGuidePending,omitempty"`
+
 	Input           *codexInput `json:"input,omitempty"`
 	TurnID          string      `json:"turnId,omitempty"`
 	TurnInterrupted bool        `json:"turnInterrupted,omitempty"`

@@ -1468,7 +1468,7 @@ async function verifyPlanReviewWorkbench(runner, first, second) {
   const browser = await connectWorkbench();
   try {
     const { page, frame: global } = await findBoard(browser, undefined, '');
-    const { site, projectPage } = await verifyNewProjectPlanning(runner, browser, page, global, first);
+    const { site, projectPage, guide } = await verifyNewProjectPlanning(runner, browser, page, global, first);
     const column = (frame, project) => lane(frame, project.name).locator('.column.review');
     const card = (frame, project) => column(frame, project).getByRole('button', { name: 'Review Plan', exact: true });
     const control = (frame, project, name) => lane(frame, project.name).getByRole('button', { name, exact: true });
@@ -1518,11 +1518,12 @@ async function verifyPlanReviewWorkbench(runner, first, second) {
     for (const frame of [global, projectBoard]) assert.match(await control(frame, site, 'Planning Chat').getAttribute('class'), /\bprimary\b/);
     const brief = 'Plan a sample task for this test project.';
     const fixture = path.join(path.dirname(planningReceiptFile('resumed')), 'claude-fixture');
-    execFileSync(fixture, ['--resume', site.planningSession, '--print'], { cwd: site.path, input: brief });
+    execFileSync(fixture, ['--resume', site.planningSession, '--append-system-prompt', guide, '--print'], { cwd: site.path, input: brief });
     assert.equal(await fs.readFile(sitePlan, 'utf8'), draft);
     await verifyCard(global, site, 1);
     await verifyCard(projectBoard, site, 1);
-    await verifyPlanningButton(projectBoard, runner, site, site.path, 'resumed', projectPage);
+    const continued = await verifyPlanningButton(projectBoard, runner, site, site.path, 'resumed', projectPage);
+    assert.equal(continued.instructions, undefined);
     const inventory = JSON.parse(await fs.readFile(process.env.AGENT_DASHBOARD_TEST_CLAUDE_STATE, 'utf8'));
     const planning = inventory.filter(session => session.sessionId === site.planningSession);
     assert.deepEqual(planning.map(session => session.brief), [brief]);
@@ -2169,7 +2170,8 @@ async function verifyNewProjectPlanning(runner, browser, page, frame, folder) {
     assert.ok(guide.includes(text), `the planning guide includes ${text}`);
   }
   await page.bringToFront();
-  await verifyPlanningButton(frame, runner, site, folder, 'resumed', projectPage);
+  const prebrief = await verifyPlanningButton(frame, runner, site, folder, 'resumed', projectPage);
+  assert.equal(prebrief.instructions, guide, 'the local-only transcript should resume with the planning guide');
   assert.equal(await projectWindow(browser, site.path), projectPage);
   const inventory = JSON.parse(await fs.readFile(process.env.AGENT_DASHBOARD_TEST_CLAUDE_STATE, 'utf8'));
   assert.equal(inventory.filter(session => session.cwd === site.path && session.name === 'Test planning chat').length, 1);
@@ -2447,6 +2449,7 @@ async function verifyPlanningButton(frame, runner, project, folder, action, owne
   assert.equal(planning.sessionId, projects[project.id].planningSession);
   assert.equal(planning.cwd, await fs.realpath(folder));
   await fs.rm(planningReceiptFile(action), { force: true });
+  return planning;
 }
 
 function lane(frame, project) {

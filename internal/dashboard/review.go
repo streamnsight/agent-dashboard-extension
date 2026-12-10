@@ -27,23 +27,7 @@ func (e *Engine) Planning(ctx context.Context, projectID, agent, id, instruction
 	}
 	if !replace && id == "" && project.PlanningSession != "" {
 		if session := state.Sessions[sessionKey(project.PlanningAgent, project.PlanningSession)]; session != nil {
-			if session.Launcher == "claude-new" {
-				// The terminal may have started the session since the last inventory poll.
-				observed, _ := e.providers[ClaudeAgent].Inventory(ctx, nil)
-				for _, candidate := range observed {
-					if candidate.ID == session.ID {
-						current, _ := mergeObservation(candidate, session)
-						return current, nil
-					}
-				}
-				// A closed session may have saved turns before it appeared in Agent View.
-				if claudeTranscriptPath(*session) != "" {
-					saved := *session
-					saved.Launcher, saved.Status = "claude-interactive", SessionIdle
-					return saved, nil
-				}
-			}
-			return *session, nil
+			return e.planningLaunch(ctx, *session), nil
 		}
 		return Session{Agent: project.PlanningAgent, ID: project.PlanningSession, CWD: project.Path, Title: project.Name + " planning"}, nil
 	}
@@ -99,14 +83,19 @@ func (e *Engine) Planning(ctx context.Context, projectID, agent, id, instruction
 		return session, err
 	}
 	if id != "" {
-		return pin(Session{ID: id, Agent: agent})
+		session, err := pin(Session{ID: id, Agent: agent})
+		if err != nil {
+			return session, err
+		}
+		return e.planningLaunch(ctx, session), nil
 	}
 	if agent == ClaudeAgent {
 		id, err := newID()
 		if err != nil {
 			return Session{}, err
 		}
-		session := Session{ID: id, Agent: agent, Title: project.Name + " planning", CWD: project.Path, Status: SessionUnknown, Launcher: "claude-new"}
+		session := Session{ID: id, Agent: agent, Title: project.Name + " planning", CWD: project.Path,
+			Status: SessionUnknown, Launcher: "claude-new", PlanningGuidePending: true}
 		return pin(session)
 	}
 	launch := Launch{Title: project.Name + " planning", Directory: project.Path, project: project}
@@ -120,6 +109,30 @@ func (e *Engine) Planning(ctx context.Context, projectID, agent, id, instruction
 		return err
 	})
 	return session, err
+}
+
+func (e *Engine) planningLaunch(ctx context.Context, session Session) Session {
+	if session.Launcher == "claude-new" {
+		session.PlanningGuidePending = true
+		// The terminal may have started the session since the last inventory poll.
+		observed, _ := e.providers[ClaudeAgent].Inventory(ctx, nil)
+		for _, candidate := range observed {
+			if candidate.ID == session.ID {
+				session, _ = mergeObservation(candidate, &session)
+				break
+			}
+		}
+	}
+	if session.PlanningGuidePending {
+		if path := claudeTranscriptPath(session); path != "" {
+			// A closed session may have saved a transcript before it appeared in Agent View.
+			if session.Launcher == "claude-new" {
+				session.Launcher, session.Status = "claude-interactive", SessionIdle
+			}
+			session.PlanningGuidePending = !claudeHasModelReply(ctx, path, session.ID)
+		}
+	}
+	return session
 }
 
 func (e *Engine) prepareCodexPlanning(ctx context.Context, project *Project, codex *Codex, launch Launch, instructions string, pin func(Session) (Session, error)) (Session, error) {

@@ -139,6 +139,7 @@ func mergeObservation(session Session, previous *Session) (Session, bool) {
 	session.Token = firstNonempty(session.Token, previous.Token)
 	session.Launcher = firstNonempty(session.Launcher, previous.Launcher)
 	session.Managed, session.Owned = session.Managed || previous.Managed, session.Owned || previous.Owned
+	session.PlanningGuidePending = session.PlanningGuidePending || previous.PlanningGuidePending || previous.Launcher == "claude-new"
 	if previous.FromHook && !session.FromHook && session.Status == SessionUnknown && fresh(previous.Updated) {
 		session.FromHook, session.Status, session.Reason, session.Updated = true, previous.Status, previous.Reason, previous.Updated
 	}
