@@ -237,7 +237,7 @@ test('a saved Claude session in a long worktree path opens with the original ID'
 });
 
 test('a saved Claude worktree session can use history stored in its registered checkout', async t => {
-  const { launcher, chat, calls } = await claudeWindow(t);
+  const { launcher, chat, calls, config } = await claudeWindow(t);
   const worktree = path.join(chat.cwd, 'linked worktree');
   const unrelated = path.join(chat.cwd, 'unrelated repo');
   const git = (...args) => execFileSync('git', args, { cwd: chat.cwd });
@@ -249,7 +249,13 @@ test('a saved Claude worktree session can use history stored in its registered c
 
   assert.equal(await launcher.hasClaudeHistory({ ...chat, cwd: unrelated }), false);
   assert.equal(await launcher.open({ ...chat, cwd: worktree }, claudeRuntime), true);
-  assert.deepEqual(calls, [['vscode.open', `vscode-insiders://anthropic.claude-code/open?session=${claudeId}&windowId=3`]]);
+  const bucket = chat.cwd.replace(/[^a-zA-Z0-9]/g, '-');
+  await fs.writeFile(path.join(config, 'projects', bucket, `${chat.id}.jsonl`),
+    JSON.stringify({ sessionId: chat.id, cwd: worktree, type: 'user' }) + '\n');
+  const token = chat.id.slice(0, 8);
+  const legacy = { ...chat, id: token, token, cwd: worktree, launcher: 'claude-background', agentViewMissing: true };
+  assert.equal(await launcher.open(legacy, claudeRuntime), true);
+  assert.deepEqual(calls, Array(2).fill(['vscode.open', `vscode-insiders://anthropic.claude-code/open?session=${claudeId}&windowId=3`]));
 });
 
 test('a live Agent View job only attaches after the terminal choice, with the original token after UUID discovery', async t => {
@@ -272,6 +278,47 @@ test('a stopped Agent View job resumes the saved UUID in the terminal', async t 
   assert.deepEqual(calls[1], ['terminal', chat.cwd, ['--resume', chat.id, '--permission-mode', 'manual']]);
   assert.equal(terminals[0].creationOptions.env.CLAUDE_CONFIG_DIR, config);
   assert.equal(terminals[0].creationOptions.env.CLAUDE_CODE_PROJECT_DIR_NAME, 'job_history');
+});
+
+test('a stopped job stored by its short token resumes its saved UUID', async t => {
+  const { launcher, chat, calls, config, terminals } = await claudeWindow(t, {
+    installed: false, history: false, projectDirectory: 'job_history', choice: 'Open in Terminal'
+  });
+  const directory = path.join(config, 'projects', 'job_history');
+  await fs.mkdir(directory, { recursive: true });
+  const snapshot = JSON.stringify({ type: 'file-history-snapshot', contents: '.'.repeat(300 * 1024) });
+  const message = JSON.stringify({ sessionId: chat.id, cwd: chat.cwd, type: 'user' });
+  await fs.writeFile(path.join(directory, `${chat.id}.jsonl`), [snapshot, message, snapshot, ''].join('\n'));
+  const token = chat.id.slice(0, 8);
+  const job = { ...chat, id: token, token, launcher: 'claude-background', status: 'unknown', agentViewMissing: true, managed: true };
+  assert.equal(await launcher.open(job, claudeRuntime), true);
+  assert.deepEqual(calls.find(([type]) => type === 'terminal'),
+    ['terminal', chat.cwd, ['--resume', chat.id, '--permission-mode', 'manual']]);
+  assert.equal(terminals[0].creationOptions.env.CLAUDE_CODE_PROJECT_DIR_NAME, 'job_history');
+});
+
+test('an absent short-token job requires a unique transcript in the owning worktree', async t => {
+  const { launcher, chat, calls, config } = await claudeWindow(t, {
+    history: false, projectDirectory: 'job_history', choice: 'Open in Terminal'
+  });
+  const directory = path.join(config, 'projects', 'job_history');
+  const token = chat.id.slice(0, 8);
+  const job = { ...chat, id: token, token, launcher: 'claude-background', status: 'unknown', agentViewMissing: true };
+  const save = (id, cwd) => fs.writeFile(path.join(directory, `${id}.jsonl`),
+    JSON.stringify({ sessionId: id, cwd, type: 'user' }) + '\n');
+  await fs.mkdir(directory, { recursive: true });
+  assert.equal(await launcher.open(job, claudeRuntime), undefined);
+  await save(chat.id, path.join(chat.cwd, 'another-worktree'));
+  assert.equal(await launcher.open(job, claudeRuntime), undefined);
+  await save(chat.id, chat.cwd);
+  await save(`${token}-0000-4000-8000-000000000000`, chat.cwd);
+  assert.equal(await launcher.open(job, claudeRuntime), undefined);
+  assert.equal(calls.length, 3);
+  for (const [type, message, ...actions] of calls) {
+    assert.equal(type, 'warning');
+    assert.match(message, /could not identify its saved UUID/);
+    assert.deepEqual(actions, []);
+  }
 });
 
 test('a terminal choice after an Agent View job exits resumes its UUID', async t => {

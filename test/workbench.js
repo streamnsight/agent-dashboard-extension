@@ -388,10 +388,9 @@ async function verifyReviewCompletion(browser, frame, runner, site, tool, setPro
   const clipboard = await vscode.env.clipboard.readText();
   let prompt;
   try {
+    await clearPlanningReceipt('resumed');
     await review.getByRole('button', { name: 'Open Original Session with Repair' }).click();
-    await acceptClaudeFallback(review.page(), `${inventoryFile}.attached`);
-    await until(async () => JSON.parse(await fs.readFile(`${inventoryFile}.attached`, 'utf8').catch(() => '{}')).id === run.sessionId.slice(0, 8),
-      'the verification repair did not open the original worker');
+    await verifyClaudeJobResume(review.page(), run);
     prompt = await vscode.env.clipboard.readText();
     assert.match(prompt, /does not contain the expected fixture result/);
   } finally {
@@ -892,20 +891,19 @@ async function verifyBoardRouting(runner, first, second, worktree) {
 
     const state = await runner.call('board');
     const run = state.runs[state.tasks[`${empty.id}:TEST-01`].runId];
-    const session = state.sessions[`claude:${run.sessionId}`];
-    const receipt = process.env.AGENT_DASHBOARD_TEST_CLAUDE_STATE + '.attached';
+    const closed = planningReceiptFile('resumed.closed');
     for (const [page, control] of [
       [master, taskCard((await findBoard(browser, master, '')).frame, empty).getByRole('button', { name: 'Open Session', exact: true })],
       [emptyPage, taskCard(toolBoard, empty).getByRole('button', { name: 'Sample task', exact: true })]
     ]) {
-      await fs.rm(receipt, { force: true });
+      await clearPlanningReceipt('resumed');
+      await fs.rm(closed, { force: true });
       await page.bringToFront();
       await control.click();
-      await acceptClaudeFallback(page, receipt);
-      await until(async () => {
-        const attached = JSON.parse(await fs.readFile(receipt, 'utf8').catch(() => '{}'));
-        return attached.id === session.token && attached.cwd === run.worktree;
-      }, 'the card did not reopen its Claude fixture session');
+      await verifyClaudeJobResume(page, run);
+      let terminal;
+      await until(async () => (terminal = await fs.readFile(closed, 'utf8').catch(() => '')), 'the Claude resume terminal did not close');
+      assert.deepEqual(JSON.parse(terminal), { id: run.sessionId, code: 0 });
     }
     console.log('Global task title, Details and Review opened the matching project drawer. Native session and Planning Chat actions remained available.');
 
@@ -1789,21 +1787,16 @@ async function verifyApprovalRepair(frame, runner, repo, review, run, source, ha
   await recovery.getByText(`Integration target main at ${target}`, { exact: false }).waitFor();
   await recovery.getByText(handoff, { exact: true }).waitFor();
   const fixtureState = process.env.AGENT_DASHBOARD_TEST_CLAUDE_STATE;
-  const attached = `${fixtureState}.attached`;
   const clipboard = await vscode.env.clipboard.readText();
   try {
+    await clearPlanningReceipt('resumed');
     await review.getByRole('button', { name: 'Open Original Session with Repair' }).click();
-    await acceptClaudeFallback(review.page(), attached);
-    await until(async () => {
-      const receipt = await fs.readFile(attached, 'utf8').catch(() => '{}');
-      return JSON.parse(receipt).id === run.sessionId.slice(0, 8);
-    }, 'the repair did not open the original Claude fixture session');
-    assert.equal(JSON.parse(await fs.readFile(attached, 'utf8')).cwd, run.worktree);
+    await verifyClaudeJobResume(review.page(), run);
     const prompt = await vscode.env.clipboard.readText();
     for (const text of ['CONFLICT (add/add)', 'verified.txt', run.branch, source, target]) assert.ok(prompt.includes(text), text);
   } finally {
     await vscode.env.clipboard.writeText(clipboard);
-    await fs.rm(attached, { force: true });
+    await clearPlanningReceipt('resumed');
   }
   assert.equal(git(repo, 'rev-parse', 'HEAD'), target);
   assert.equal(await fs.readFile(path.join(repo, 'PLAN.md'), 'utf8'), savedPlan);
@@ -2166,7 +2159,7 @@ async function draftInSelectedChat(browser, page, project, preview, action, work
   await clearPlanningReceipt('resumed');
   try {
     await preview.getByRole('button', { name: action, exact: true }).click();
-    const owner = await projectWindow(browser, project.path, page, planningStartupTimeout);
+    const owner = await projectWindow(browser, workingDirectory, undefined, planningStartupTimeout);
     const opened = await planningReceipt('resumed', owner);
     assert.equal(opened.sessionId, project.planningSession);
     assert.equal(opened.cwd, workingDirectory);
@@ -2277,7 +2270,9 @@ async function projectWindow(browser, directory, source, timeout) {
       }
     }
   }, `VS Code did not open a folder window rooted at ${root}`, timeout && Math.ceil(timeout / pollInterval));
-  await target.locator('.explorer-folders-view').getByText('PLAN.md', { exact: true }).waitFor({ timeout });
+  if (await fs.access(path.join(root, 'PLAN.md')).then(() => true, () => false)) {
+    await target.locator('.explorer-folders-view').getByText('PLAN.md', { exact: true }).waitFor({ timeout });
+  }
   return target;
 }
 
@@ -2331,6 +2326,13 @@ async function verifyPlanningButton(frame, runner, project, folder, action, owne
   assert.equal(planning.sessionId, projects[project.id].planningSession);
   assert.equal(planning.cwd, await fs.realpath(folder));
   await fs.rm(planningReceiptFile(action), { force: true });
+}
+
+async function verifyClaudeJobResume(page, run) {
+  const owner = await projectWindow(page.context().browser(), run.worktree, undefined, planningStartupTimeout);
+  const resumed = await planningReceipt('resumed', owner);
+  assert.equal(resumed.sessionId, run.sessionId);
+  assert.equal(resumed.cwd, await fs.realpath(run.worktree));
 }
 
 async function acceptClaudeFallback(source, receipt, failure) {

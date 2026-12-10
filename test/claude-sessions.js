@@ -148,6 +148,30 @@ async function verifyClaudeSessions(runner, first, worktree) {
     await assert.rejects(fs.access(`${attach}.closed`), { code: 'ENOENT' });
     assert.equal(await fs.readFile(history, 'utf8'), original);
 
+    const legacyId = randomUUID();
+    const legacy = { id: legacyId.slice(0, 8), name: 'Saved legacy job', cwd: imported.cwd, kind: 'background', state: 'blocked' };
+    const legacyPrompt = 'Original history for the job recorded by its short token';
+    const legacyHistory = await saveHistory(legacyId, legacy.cwd, legacyPrompt);
+    const legacyContents = await fs.readFile(legacyHistory, 'utf8');
+    await changeInventory(stateFile, rows => rows.push(legacy));
+    const legacyKey = `claude:${legacy.id}`;
+    await until(async () => (await getBoard()).sessions[legacyKey]?.status === 'waiting', 'the legacy token was not discovered');
+    await changeInventory(stateFile, rows => rows.splice(rows.findIndex(row => row.id === legacy.id), 1));
+    await until(async () => (await getBoard()).sessions[legacyKey]?.agentViewMissing, 'the legacy job did not leave Agent View');
+    await fs.rm(resumed, { force: true });
+    await openCard('global', legacy.name);
+    const legacyWindow = await projectWindow(browser, legacy.cwd, master);
+    if (native) {
+      await expectChat(legacyWindow, legacyPrompt);
+      await assert.rejects(fs.access(resumed), { code: 'ENOENT' });
+    } else {
+      await chooseTerminal(legacyWindow, /Install or enable/, resumed);
+      assert.deepEqual(await closedTerminalReceipt(resumed, legacyId), { sessionId: legacyId, cwd: legacy.cwd });
+    }
+    assert.equal(await fs.readFile(legacyHistory, 'utf8'), legacyContents);
+    assert.equal((await getBoard()).sessions[legacyKey]?.id, legacy.id);
+    console.log('The stopped legacy job reopened its original saved UUID in the owning worktree');
+
     const latePin = await runner.call('planning', { projectId: project.id, agent: 'claude', replace: true });
     await fs.rm(started);
     await fs.rm(resumed, { force: true });

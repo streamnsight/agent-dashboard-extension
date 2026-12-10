@@ -24,6 +24,27 @@ function workspaceContains(directory) {
 const claudeExtension = 'anthropic.claude-code';
 const claudeSessionId = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 
+async function claudeTranscriptInFolder(filename, id, cwd) {
+  const file = await fs.open(filename, 'r').catch(() => undefined);
+  if (!file) return false;
+  try {
+    if (!(await file.stat()).isFile()) return false;
+    for await (const line of file.readLines()) {
+      let entry;
+      try { entry = JSON.parse(line); } catch { continue; }
+      if (entry?.isSidechain || !['user', 'assistant'].includes(entry?.type) ||
+          typeof entry.sessionId !== 'string' || entry.sessionId.toLowerCase() !== id ||
+          typeof entry.cwd !== 'string' || !path.isAbsolute(entry.cwd)) continue;
+      if (entry.cwd === cwd || await fs.realpath(entry.cwd).catch(() => undefined) === cwd) return true;
+    }
+    return false;
+  } catch {
+    return false;
+  } finally {
+    await file.close();
+  }
+}
+
 class Sessions {
   constructor(context) {
     this.terminals = new Map();
@@ -106,9 +127,16 @@ class Sessions {
     const background = session.launcher === 'claude-background';
     const live = session.pid > 0 || (!session.agentViewMissing &&
       (['active', 'waiting'].includes(session.status) || (session.status === 'unknown' && (background || session.fromHook))));
-    // Older jobs can still be recorded with only their Agent View token.
-    const useAttach = background && (live || !claudeSessionId.test(session.id));
-    const terminalId = useAttach ? session.token || session.id : session.id;
+    const historyEnv = this.claudeHistoryEnvironment();
+    const legacy = background && !claudeSessionId.test(session.id);
+    const recoveredId = legacy && !live && await this.legacyClaudeSessionId(session, historyEnv);
+    if (legacy && !live && session.agentViewMissing && !recoveredId) {
+      void vscode.window.showWarningMessage(`Claude Code no longer lists job ${session.token || session.id}, and Dashboard could not identify its saved UUID. Check Claude Code session history in the original worktree for the saved conversation.`);
+      return;
+    }
+    const id = recoveredId || session.id;
+    const useAttach = background && (live || (legacy && !recoveredId));
+    const terminalId = useAttach ? session.token || session.id : id;
     const terminalKey = useAttach ? `attach:${terminalId}` : terminalId;
     const existing = this.terminals.get(`claude:${terminalKey}`) || vscode.window.terminals?.find(candidate => {
       const launch = candidate.creationOptions;
@@ -122,9 +150,8 @@ class Sessions {
 
     const canUseTerminal = background || !live;
     const native = !options.terminal && vscode.extensions.getExtension(claudeExtension);
-    const historyEnv = this.claudeHistoryEnvironment();
     const canOpenHistory = !live || session.launcher === 'claude-vscode';
-    const saved = canOpenHistory && await this.hasClaudeHistory(session, historyEnv);
+    const saved = canOpenHistory && (Boolean(recoveredId) || await this.hasClaudeHistory(session, historyEnv));
     // A terminal can save the reserved chat and exit between Agent View polls.
     const fresh = reserved && options.allowNewSession !== false && !saved && !await this.hasClaudeHistory(session, process.env);
     // Claude can rebuild its system prompt after compaction or when snapshots are disabled.
@@ -151,7 +178,7 @@ class Sessions {
               'workbench.action.focusSecondEditorGroup' : 'workbench.action.focusFirstEditorGroup';
             await vscode.commands.executeCommand(beside);
           }
-          const uri = vscode.Uri.parse(`${vscode.env.uriScheme}://${claudeExtension}/open?session=${encodeURIComponent(session.id)}`);
+          const uri = vscode.Uri.parse(`${vscode.env.uriScheme}://${claudeExtension}/open?session=${encodeURIComponent(id)}`);
           await vscode.commands.executeCommand('vscode.open', await vscode.env.asExternalUri(uri));
           return true;
         } catch {
@@ -177,7 +204,7 @@ class Sessions {
     }
 
     const args = useAttach ? ['attach', terminalId] :
-      [fresh ? '--session-id' : '--resume', session.id, '--permission-mode', 'manual'];
+      [fresh ? '--session-id' : '--resume', id, '--permission-mode', 'manual'];
     const instructions = fresh ? options.planningInstructions : planningGuide;
     if (instructions) args.push('--append-system-prompt', instructions);
     return this.terminal({ ...session, id: terminalKey }, runtime.claude, args, undefined, saved ? historyEnv : undefined);
@@ -196,40 +223,68 @@ class Sessions {
 
   async hasClaudeHistory(session, env = this.claudeHistoryEnvironment()) {
     if (!claudeSessionId.test(session.id) || !session.cwd) return false;
+    const filename = `${session.id.toLowerCase()}.jsonl`;
+    for await (const directory of this.claudeHistoryDirectories(session.cwd, env)) {
+      if (await fs.stat(path.join(directory, filename)).then(info => info.isFile() && info.size > 0, () => false)) return true;
+    }
+    return false;
+  }
+
+  async legacyClaudeSessionId(session, env) {
+    const token = (session.token || session.id).toLowerCase();
+    if (!/^[0-9a-f]{8}$/.test(token) || !session.cwd) return;
+    const cwd = await fs.realpath(session.cwd).catch(() => undefined);
+    if (!cwd) return;
+    let candidate;
+    let confirmed = false;
+    for await (const directory of this.claudeHistoryDirectories(cwd, env)) {
+      const entries = await fs.readdir(directory, { withFileTypes: true }).catch(() => []);
+      for (const entry of entries) {
+        if (!entry.isFile() || !entry.name.endsWith('.jsonl')) continue;
+        const id = entry.name.slice(0, -6);
+        if (!id.startsWith(token) || id !== id.toLowerCase() || !claudeSessionId.test(id)) continue;
+        if (candidate && candidate !== id) return;
+        candidate = id;
+        confirmed ||= await claudeTranscriptInFolder(path.join(directory, entry.name), id, cwd);
+      }
+    }
+    return confirmed ? candidate : undefined;
+  }
+
+  async *claudeHistoryDirectories(cwd, env) {
     const config = env.CLAUDE_CONFIG_DIR;
     const configured = config && path.isAbsolute(config);
     const projects = path.join(configured ? config : path.join(os.homedir(), '.claude'), 'projects');
-    const filename = `${session.id.toLowerCase()}.jsonl`;
-    const hasTranscript = directory => fs.stat(path.join(projects, directory, filename)).then(info => info.isFile() && info.size > 0, () => false);
     const name = env.CLAUDE_CODE_PROJECT_DIR_NAME;
     if (configured && typeof name === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(name) && !/^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])$/i.test(name)) {
-      return hasTranscript(name);
+      yield path.join(projects, name);
+      return;
     }
     let directories;
-    const hasCheckoutTranscript = async checkout => {
+    const checkoutDirectories = async function* (checkout) {
       const bucket = checkout.replace(/[^a-zA-Z0-9]/g, '-');
-      if (await hasTranscript(bucket)) return true;
+      yield path.join(projects, bucket);
       // Claude shortens long project directory names and appends a hash.
-      if (bucket.length <= 200) return false;
+      if (bucket.length <= 200) return;
       const prefix = `${bucket.slice(0, 200)}-`;
       directories ??= await fs.readdir(projects).catch(() => []);
-      const matches = directories.filter(name => name.startsWith(prefix));
-      return (await Promise.all(matches.map(hasTranscript))).some(Boolean);
+      for (const directory of directories) {
+        if (directory.startsWith(prefix)) yield path.join(projects, directory);
+      }
     };
-    if (await hasCheckoutTranscript(session.cwd)) return true;
+    yield* checkoutDirectories(cwd);
 
     // Claude can save a worktree session under a related checkout's project directory.
     const gitEnv = { ...process.env };
     for (const name of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_CONFIG_COUNT']) delete gitEnv[name];
     const { stdout } = await run('git', ['worktree', 'list', '--porcelain', '-z'], {
-      cwd: session.cwd, env: gitEnv, timeout: 5000, windowsHide: true
+      cwd, env: gitEnv, timeout: 5000, windowsHide: true
     }).catch(() => ({ stdout: '' }));
     for (const field of stdout.split('\0')) {
       if (!field.startsWith('worktree ')) continue;
       const checkout = field.slice('worktree '.length);
-      if (checkout !== session.cwd && await hasCheckoutTranscript(checkout)) return true;
+      if (checkout !== cwd) yield* checkoutDirectories(checkout);
     }
-    return false;
   }
 
   async sharedCodex(runtime) {
