@@ -4,6 +4,7 @@
 'use strict';
 
 const assert = require('node:assert/strict');
+const { EventEmitter, once } = require('node:events');
 const { test } = require('node:test');
 const { chromium } = require('playwright-core');
 const { loadBoard } = require('./fixtures/board-webview');
@@ -66,5 +67,54 @@ test('review shows the current blocker and only offers approval for human review
     }
   } finally {
     await browser.close();
+  }
+});
+
+test('both board scopes route saved session links and reserve the terminal override for Open in Terminal', async t => {
+  const project = { id: 'site', name: 'Site', planningAgent: 'codex', planningSession: 'planning' };
+  const task = { key: `${project.id}:TEST-01`, projectId: project.id, runId: 'run', status: 'in_progress',
+    spec: { id: 'TEST-01', title: 'Repair the worker result' } };
+  const run = { id: task.runId, taskKey: task.key, agent: 'codex', sessionId: 'original-worker', worktree: '/worker-checkout' };
+  const reviewer = 'dedicated-reviewer';
+  const session = { id: run.sessionId, agent: 'codex', owned: true, status: 'idle' };
+  const state = { projects: { [project.id]: project }, tasks: { [task.key]: task }, runs: { [run.id]: run },
+    blocked: {}, reviewStage: { [task.key]: 'changes' }, reviewerSessions: { [task.key]: reviewer },
+    sessions: { [`codex:${run.sessionId}`]: session }, running: 0, waiting: 0, available: 1, settings: { maxConcurrent: 1 } };
+  const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_EXECUTABLE_PATH });
+  t.after(() => browser.close());
+
+  for (const scope of ['', project.id]) {
+    const page = await browser.newPage();
+    const messages = new EventEmitter();
+    await loadBoard(page, state, scope, async message => {
+      if (message.type === 'ready') return page.evaluate(state => window.postMessage({ type: 'board', state }, '*'), state);
+      messages.emit('message', message);
+      if (message.type === 'details' && scope) {
+        // A scoped board receives the task drawer even when it has no connected Codex sidebar.
+        const details = { type: 'details', open: true, key: task.key, task, run, details: { session } };
+        return page.evaluate(details => window.postMessage(details, '*'), details);
+      }
+    });
+    const button = (view, name) => view.getByRole('button', { name, exact: true });
+    const click = async (control, expected) => {
+      const [[message]] = await Promise.all([once(messages, 'message', { signal: AbortSignal.timeout(10_000) }), control.click()]);
+      assert.deepEqual(message, expected);
+    };
+    const card = page.locator('article.card');
+    const openSession = { type: 'session', taskKey: task.key };
+    const openReview = { type: 'reviewSession', taskKey: task.key, sessionId: reviewer };
+    const openDetails = { type: 'details', taskKey: task.key };
+    await click(button(card, 'Open Worker Session'), openSession);
+    await click(button(card, 'Open Review Session'), openReview);
+    await click(button(page, 'Planning Chat'), { type: 'planning', projectId: project.id });
+    await click(button(card, task.spec.title), scope ? openSession : openDetails);
+    if (scope) {
+      await click(button(card, 'Details'), openDetails);
+      const dialog = page.getByRole('dialog', { name: task.spec.title });
+      await click(button(dialog, 'Open Session'), openSession);
+      await click(button(dialog, 'Open Review Session'), openReview);
+      await click(button(dialog, 'Open in Terminal'), { ...openSession, terminal: true });
+    }
+    await page.close();
   }
 });

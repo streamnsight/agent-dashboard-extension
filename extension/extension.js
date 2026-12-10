@@ -18,7 +18,8 @@ const reviewedPatchScheme = 'agent-dashboard-review';
 const reviewSetting = 'agentDashboard.requireReviewOfFinishedWork';
 const agentLimitSetting = 'agentDashboard.maximumConcurrentProjectAgents';
 const projectPreferenceSettings = [reviewSetting, agentLimitSetting];
-const windowOpenKinds = ['project-settings', 'planning', 'board', 'review-session'];
+const taskSessionReloadKeys = { 'worker-session': 'workerSessionReload', 'review-session': 'reviewSessionReload' };
+const windowOpenKinds = ['project-settings', 'planning', 'board', ...Object.keys(taskSessionReloadKeys)];
 const projectSettingsSearch = setting => ({ query: `@id:${setting}` });
 const agents = [{ label: 'Codex', id: 'codex' }, { label: 'Claude Code', id: 'claude' }];
 
@@ -504,12 +505,14 @@ class Dashboard {
       await this.refresh(board);
       return board;
     }
-    if (project.planningAgent === 'codex' && project.planningSession && vscode.extensions.getExtension('openai.chatgpt')) {
+    const terminal = this.prefersCodexTerminal();
+    if (project.planningAgent === 'codex' && project.planningSession && (terminal || vscode.extensions.getExtension('openai.chatgpt'))) {
       const runtime = await this.runner.health();
       if (!runtime) return board;
       const session = await this.runner.call('codexPlanningSession', { projectId: project.id, sessionId: project.planningSession });
-      if (session?.owned) await this.sessions.openManagedCodexSidebar(session.id, runtime);
-      else if (session) await this.sessions.codexSidebar(session.id);
+      if (session?.id === project.planningSession) {
+        await this.sessions.open(session, runtime, { planning: true, terminal, sidebar: !terminal, projectPath: project.path }).catch(() => {});
+      }
     }
     return board;
   }
@@ -552,15 +555,16 @@ class Dashboard {
         this.context.subscriptions.push(watcher, watcher.onDidCreate(resume), watcher.onDidChange(resume));
       }
     }
-    const pending = this.context.workspaceState.get('planningReload');
-    if (pending) {
+    const planning = this.context.workspaceState.get('planningReload');
+    if (planning) {
       await this.context.workspaceState.update('planningReload', undefined);
-      if (pending.path === root) await this.showPlanning({ path: root }, pending.request);
+      if (planning.path === root) await this.showPlanning({ path: root }, planning.request);
     }
-    const review = this.context.workspaceState.get('reviewSessionReload');
-    if (review) {
-      await this.context.workspaceState.update('reviewSessionReload', undefined);
-      if (review.path === root) await this.showReviewSession(root, review.request);
+    for (const [kind, key] of Object.entries(taskSessionReloadKeys)) {
+      const pending = this.context.workspaceState.get(key);
+      if (!pending) continue;
+      await this.context.workspaceState.update(key, undefined);
+      if (pending.path === root) await this.showTaskCodexSession(kind, root, pending.request);
     }
     await this.resumeWindowOpens();
   }
@@ -586,7 +590,7 @@ class Dashboard {
       const project = await this.resolveRegisteredProject(root, request.projectId);
       return this.showProjectBoard(project, request.taskKey);
     }
-    if (kind === 'review-session') return this.showReviewSession(root, request, { showBoard: true });
+    if (Object.hasOwn(taskSessionReloadKeys, kind)) return this.showTaskCodexSession(kind, root, request, true);
     await this.showPlanning({ path: root }, request);
   }
 
@@ -687,7 +691,7 @@ class Dashboard {
       let session = request.session;
       if (session.agent === 'codex') {
         session = await this.runner.call('codexPlanningSession', { projectId: project.id, sessionId: session.id });
-        if (!session) {
+        if (session?.id !== request.session.id) {
           return this.planningLaunchError(`The pinned Codex chat ${request.session.id} is unavailable.`, retry, async () => {
             const current = await this.resolveRegisteredProject(project.path, project.id);
             const choice = await this.choosePlanning(current, { confirm: true, unavailableSession: request.session.id });
@@ -698,21 +702,48 @@ class Dashboard {
       if (showPlan) await this.openFile(path.join(project.path, 'PLAN.md'), { preview: false });
       if (showPlan || session.id !== project.planningSession || selection.sessionId) await this.showPlanningInstructions(project);
       if (draftRequest) await vscode.env.clipboard.writeText(`${draftRequest}\n\n${instructions}`);
-      if (!terminal && session.agent === 'codex' && session.owned && vscode.extensions.getExtension('openai.chatgpt')) {
-        const opened = await this.sessions.openManagedCodexSidebar(session.id, runtime).catch(() => false);
-        if (opened) return this.planningOpened(session, true, draftRequest);
-        if (codexBundle) return this.reconnectCodexSidebar(runtime, 'pinned Planning Chat',
-          () => this.showPlanning(project, request, true),
-          () => this.context.workspaceState.update('planningReload', { path: project.path, request }));
-      }
-      const opened = await this.sessions.open(session, runtime, {
-        planning: true, terminal, projectPath: project.path, planningInstructions: instructions,
-        onLaunchFailure: session.agent === 'codex' ? reason => this.guard(() => this.planningLaunchError(reason, retry)) : undefined
-      });
-      this.planningOpened(session, opened, draftRequest);
+      const options = { planning: true, projectPath: project.path, planningInstructions: instructions };
+      const opened = session.agent === 'codex' ? await this.openCodexSession(session, runtime, {
+        ...options, label: 'Planning Chat', terminal,
+        retry: (terminalChoice = terminal) => this.showPlanning(project, request, terminalChoice),
+        save: () => this.context.workspaceState.update('planningReload', { path: project.path, request }),
+        onLaunchFailure: reason => this.guard(() => this.planningLaunchError(reason, retry))
+      }) : await this.sessions.open(session, runtime, options);
+      if (opened !== undefined) this.planningOpened(session, opened, draftRequest);
     } catch (error) {
       return this.planningLaunchError(error.message, retry);
     }
+  }
+
+  prefersCodexTerminal() {
+    return vscode.workspace.getConfiguration('agentDashboard').inspect('openCodexSessionsIn')?.globalValue === 'terminal';
+  }
+
+  async openCodexSession(session, runtime, { label, terminal, retry, save, ...options }) {
+    if (terminal || this.prefersCodexTerminal()) return this.sessions.open(session, runtime, { ...options, terminal: true });
+    const openTerminal = this.sessions.canOpenCodexTerminal(session) ? () => retry(true) : undefined;
+    try {
+      if (session.owned && !vscode.extensions.getExtension('openai.chatgpt')) {
+        throw new Error('The Codex extension is unavailable in this window.');
+      }
+      if (await this.sessions.open(session, runtime, { ...options, sidebar: true })) return true;
+      if (!session.owned && !openTerminal) return false;
+      if (session.owned && codexBundle && save) {
+        await this.reconnectCodexSidebar(runtime, label, openTerminal, save);
+        return;
+      }
+      throw new Error(session.owned && !codexBundle ? 'The shared Codex sidebar connection is unavailable on this platform.' :
+        'The Codex sidebar is unavailable for this session.');
+    } catch (error) {
+      await this.sessionLaunchError(label, error.message, retry, openTerminal);
+    }
+  }
+
+  async sessionLaunchError(label, detail, retry, openTerminal) {
+    const actions = openTerminal ? ['Retry', 'Open in Terminal'] : ['Retry'];
+    const action = await vscode.window.showErrorMessage(`Could not open ${label}.`, { modal: true, detail }, ...actions);
+    if (action === 'Retry') return retry();
+    if (action === 'Open in Terminal' && openTerminal) return openTerminal();
   }
 
   async reconnectCodexSidebar(runtime, chat, openTerminal, save) {
@@ -907,15 +938,13 @@ class Dashboard {
     connection.fetchingDetail = detail;
     try {
       const session = run?.sessionId ? connection.state.sessions[`${run.agent}:${run.sessionId}`] : null;
-      const codexSidebar = session?.agent === 'codex' && session.owned && await this.sessions.sharedCodex(await this.runner.health());
-      if (connection.detail !== detail) return;
-      if (open) await this.post(connection, { type: 'details', open: true, key, drawerId, task, run, details: { session, codexSidebar } });
+      if (open) await this.post(connection, { type: 'details', open: true, key, drawerId, task, run, details: { session } });
       const refreshCost = open && Object.values(connection.state.runs).some(attempt =>
         attempt.taskKey === key && attempt.agent === 'codex' && !attempt.imported && attempt.sessionId);
       const details = run?.sessionId || refreshCost
         ? await this.runner.call('details', { taskKey: key, refreshCost }).catch(error =>
           ({ session, importedReview: run?.imported ? { blocker: error.message } : undefined })) : {};
-      if (connection.detail === detail) await this.post(connection, { type: 'details', key, drawerId, task, run, details: { ...details, codexSidebar } });
+      if (connection.detail === detail) await this.post(connection, { type: 'details', key, drawerId, task, run, details });
     } finally {
       if (connection.fetchingDetail === detail) connection.fetchingDetail = false;
     }
@@ -931,47 +960,54 @@ class Dashboard {
   }
 
   async openNativeSession(connection, task, session, runtime, terminal = false) {
+    if (!session || !runtime) return false;
     const run = connection.state?.runs[task.runId];
-    const projectPath = run?.imported ? connection.state?.projects[task.projectId]?.path : undefined;
-    return session && runtime && this.sessions.open(session, runtime, {
-      terminal, card: true, projectPath, boardColumn: connection.panel.viewColumn,
-      watchCodex: () => this.runner.call('watchCodex', { taskKey: task.key })
+    const project = connection.state?.projects[task.projectId];
+    const options = { terminal, projectPath: run?.imported ? project?.path : undefined, boardColumn: connection.panel.viewColumn };
+    if (session.agent !== 'codex') return this.sessions.open(session, runtime, options);
+    if (session.owned && project) {
+      await this.openTaskCodexSession(project, 'worker-session', { taskKey: task.key, sessionId: session.id, terminal }, run?.worktree);
+      return true;
+    }
+    const opened = await this.openCodexSession(session, runtime, {
+      ...options, label: 'Codex Session', retry: (terminalChoice = terminal) =>
+        this.openNativeSession(connection, task, session, runtime, terminalChoice)
     });
+    return opened !== false;
   }
 
   async openReviewSession(project, taskKey, sessionId) {
-    const request = { projectId: project.id, taskKey, sessionId };
-    if (await this.projectWindowRoot() === project.path) return this.showReviewSession(project.path, request);
-    return this.openProjectFolder(project, 'review-session', request);
+    return this.openTaskCodexSession(project, 'review-session', { taskKey, sessionId });
   }
 
-  async showReviewSession(directory, request, { terminal = false, showBoard = false } = {}) {
-    const retry = () => this.showReviewSession(directory, request, { terminal, showBoard });
-    const openTerminal = () => this.showReviewSession(directory, request, { terminal: true });
-    let canOpenTerminal = false;
+  async openTaskCodexSession(project, kind, request, worktree) {
+    const root = await this.projectWindowRoot();
+    if (root && (root === project.path || (worktree && root === await fs.realpath(worktree).catch(() => undefined)))) {
+      return this.showTaskCodexSession(kind, root, { ...request, projectId: project.id });
+    }
+    return this.openProjectFolder(project, kind, request);
+  }
+
+  async showTaskCodexSession(kind, directory, request, showBoard = false) {
+    const reviewer = kind === 'review-session';
+    const label = reviewer ? 'Review Session' : 'Worker Session';
+    const retry = (terminal = request.terminal) => this.showTaskCodexSession(kind, directory, { ...request, terminal });
     try {
       const runtime = await this.runner.health();
       if (!runtime) throw new Error('Start the Agent Dashboard runner and retry.');
-      const project = await this.resolveRegisteredProject(directory, request.projectId);
+      const project = await this.runner.call('resolveProject', { path: directory });
+      if (project?.id !== request.projectId) throw new Error('The project folder or worktree is unavailable.');
       if (showBoard) await this.open(project.id);
       const { taskKey, sessionId } = request;
-      const session = await this.runner.call('watchCodex', { taskKey, sessionId });
-      if (session?.id !== sessionId) throw new Error('The runner did not return the saved reviewer session. Restart the runner and retry.');
-      if (terminal) {
-        const cwd = session.cwd && await fs.stat(session.cwd).then(info => info.isDirectory() ? session.cwd : undefined, () => undefined);
-        return await this.sessions.open({ ...session, cwd: cwd || project.path }, runtime, { terminal: true });
-      }
-      canOpenTerminal = true;
-      if (!vscode.extensions.getExtension('openai.chatgpt')) throw new Error('The Codex extension is unavailable in this window.');
-      if (await this.sessions.openManagedCodexSidebar(session.id, runtime)) return;
-      if (!codexBundle) throw new Error('The shared Codex sidebar connection is unavailable on this platform.');
-      return await this.reconnectCodexSidebar(runtime, 'Review Session', openTerminal,
-        () => this.context.workspaceState.update('reviewSessionReload', { path: directory, request }));
+      const session = await this.runner.call('watchCodex', reviewer ? { taskKey, sessionId } : { taskKey });
+      if (session?.id !== sessionId) throw new Error(`The saved ${label.toLowerCase()} changed. Reopen the current session from the board.`);
+      const cwd = session.cwd && await fs.stat(session.cwd).then(info => info.isDirectory() ? session.cwd : undefined, () => undefined);
+      return await this.openCodexSession({ ...session, cwd: cwd || project.path }, runtime, {
+        label, terminal: request.terminal, retry,
+        save: () => this.context.workspaceState.update(taskSessionReloadKeys[kind], { path: directory, request })
+      });
     } catch (error) {
-      const actions = canOpenTerminal ? ['Retry', 'Open in Terminal'] : ['Retry'];
-      const action = await vscode.window.showErrorMessage('Could not open Review Session.', { modal: true, detail: error.message }, ...actions);
-      if (action === 'Retry') return retry();
-      if (action === 'Open in Terminal') return openTerminal();
+      return this.sessionLaunchError(label, error.message, retry);
     }
   }
 
