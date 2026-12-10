@@ -35,8 +35,9 @@ async function verifyClaudeSessions(runner, first, worktree) {
     assert.equal((await runner.call('resolveProject', { path: first })).planningSession, kickoff.sessionId);
     const planningPrompt = 'Claude fixture saved the original Planning Chat';
     await saveHistory(kickoff.sessionId, kickoff.cwd, planningPrompt);
+    const { sessions } = await runner.call('board');
+    assert.equal(sessions[`claude:${pin.id}`]?.launcher, 'claude-new', 'Agent View missed the quick terminal exit');
     const savedPin = await runner.call('planning', { projectId: project.id, agent: 'claude' });
-    assert.equal(savedPin.launcher, 'claude-new', 'Agent View missed the quick terminal exit');
     assert.equal(savedPin.id, pin.id);
     console.log('New Planning Chat used the reserved ID and planning instructions in the project terminal');
 
