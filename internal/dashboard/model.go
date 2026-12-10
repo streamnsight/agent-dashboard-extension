@@ -132,6 +132,9 @@ type Session struct {
 	FromHook     bool   `json:"fromHook,omitempty"`
 	QuotaLimited bool   `json:"quotaLimited,omitempty"`
 
+	// A successful Agent View inventory omitted this recorded background job.
+	AgentViewMissing bool `json:"agentViewMissing,omitempty"`
+
 	Input           *codexInput `json:"input,omitempty"`
 	TurnID          string      `json:"turnId,omitempty"`
 	TurnInterrupted bool        `json:"turnInterrupted,omitempty"`

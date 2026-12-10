@@ -271,6 +271,15 @@ test('a stopped Agent View job resumes the saved UUID in the terminal', async t 
   assert.equal(terminals[0].creationOptions.env.CLAUDE_CODE_PROJECT_DIR_NAME, 'job_history');
 });
 
+test('an unknown Claude job opens its saved UUID only after Agent View confirms it is absent', async t => {
+  const { launcher, chat, calls } = await claudeWindow(t);
+  const job = { ...chat, launcher: 'claude-background', status: 'unknown', token: chat.id.slice(0, 8), managed: true };
+  assert.equal(await launcher.open(job, claudeRuntime), undefined);
+  assert.match(calls[0][1], /live Agent View job/);
+  assert.equal(await launcher.open({ ...job, agentViewMissing: true }, claudeRuntime), true);
+  assert.deepEqual(calls[1], ['vscode.open', `vscode-insiders://anthropic.claude-code/open?session=${chat.id}&windowId=3`]);
+});
+
 test('a live foreground terminal keeps its request, and a live Claude editor chat uses its exact saved ID', async t => {
   const { launcher, chat, calls } = await claudeWindow(t, { choice: 'Open in Terminal' });
   assert.equal(await launcher.open({ ...chat, launcher: 'claude-interactive', pid: 123 }, claudeRuntime, { terminal: true }), undefined);

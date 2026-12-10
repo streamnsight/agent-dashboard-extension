@@ -104,8 +104,8 @@ class Sessions {
   async openClaude(session, runtime, options) {
     const reserved = session.launcher === 'claude-new';
     const background = session.launcher === 'claude-background';
-    const live = session.pid > 0 || ['active', 'waiting'].includes(session.status) ||
-      (session.status === 'unknown' && (background || session.fromHook));
+    const live = session.pid > 0 || (!session.agentViewMissing &&
+      (['active', 'waiting'].includes(session.status) || (session.status === 'unknown' && (background || session.fromHook))));
     // Older jobs can still be recorded with only their Agent View token.
     const useAttach = background && (live || !claudeSessionId.test(session.id));
     const terminalId = useAttach ? session.token || session.id : session.id;

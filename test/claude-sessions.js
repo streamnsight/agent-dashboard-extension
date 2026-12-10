@@ -123,12 +123,12 @@ async function verifyClaudeSessions(runner, first, worktree) {
     await assert.rejects(fs.access(resumed), { code: 'ENOENT' });
     console.log('A waiting managed job kept its original token, working directory, transcript, and pending request');
 
-    await changeInventory(stateFile, rows => Object.assign(rows.find(row => row.sessionId === job.id), {
-      state: 'done', status: 'idle', waitingFor: ''
-    }));
-    await until(async () => (await workerSession())?.status === 'done');
     await fs.rm(attach);
     await changeInventory(stateFile, rows => rows.splice(rows.findIndex(row => row.sessionId === job.id), 1));
+    await until(async () => {
+      const session = await workerSession();
+      return session?.agentViewMissing && !session.pid;
+    }, 'the runner did not observe the job leaving Agent View');
     await openCard('project', 'Managed Claude fixture');
     if (native) {
       await expectChat(worker, jobPrompt);

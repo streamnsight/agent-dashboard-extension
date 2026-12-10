@@ -43,9 +43,13 @@ func (e *Engine) applySnapshot(ctx context.Context, snapshot providerSnapshot) e
 			}
 		}
 		seen := map[string]bool{}
+		seenTokens := map[string]bool{}
 		for _, session := range snapshot.sessions {
 			key := sessionKey(session.Agent, session.ID)
 			seen[key] = true
+			if session.Agent == ClaudeAgent && session.Token != "" {
+				seenTokens[session.Token] = true
+			}
 			session, current := mergeObservation(session, state.Sessions[key])
 			if !current {
 				continue
@@ -55,6 +59,19 @@ func (e *Engine) applySnapshot(ctx context.Context, snapshot providerSnapshot) e
 			}
 		}
 		if snapshot.err == nil {
+			if snapshot.agent == ClaudeAgent {
+				for _, job := range snapshot.tracked {
+					if job.Launcher != "claude-background" {
+						continue
+					}
+					key := sessionKey(ClaudeAgent, job.ID)
+					session := state.Sessions[key]
+					// Only the job known when the poll started can be marked absent.
+					if session != nil && session.Launcher == job.Launcher && session.Token == job.Token && session.Updated == job.Updated {
+						session.AgentViewMissing = !seen[key] && !seenTokens[session.Token]
+					}
+				}
+			}
 			for _, task := range state.Tasks {
 				run := state.Runs[task.RunID]
 				if run == nil || run.Agent != snapshot.agent || run.Phase == phaseDone || seen[sessionKey(run.Agent, run.SessionID)] {

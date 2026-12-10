@@ -13,6 +13,47 @@ import (
 	"testing"
 )
 
+func TestClaudeAgentViewMissingJob(t *testing.T) {
+	ctx := context.Background()
+	store, root := testStore(t)
+	engine, _, _ := simulatedEngine(store)
+	job := Session{ID: "f0f95163-c4e9-4d9d-96c6-9de763817689", Agent: ClaudeAgent, CWD: root,
+		Launcher: "claude-background", Token: "f0f95163", Managed: true, Status: SessionWaiting,
+		Reason: "Approve the original request", PID: 1234, Updated: nowMillis()}
+	newJob := job
+	newJob.ID, newJob.Token = "0d61a19e-d8b0-41da-97b8-f56236f853f9", "0d61a19e"
+	key, newKey := sessionKey(ClaudeAgent, job.ID), sessionKey(ClaudeAgent, newJob.ID)
+	must(t, store.Change(ctx, func(state *State) error {
+		state.Sessions[key], state.Sessions[newKey] = &job, &newJob
+		return nil
+	}))
+
+	snapshot := providerSnapshot{agent: ClaudeAgent, tracked: []Session{job}, err: context.DeadlineExceeded}
+	must(t, engine.applySnapshot(ctx, snapshot))
+	if observed := readState(t, store).Sessions[key]; observed.AgentViewMissing || observed.PID != job.PID {
+		t.Fatalf("failed inventory changed the last observation: %+v", observed)
+	}
+
+	snapshot.err = nil
+	must(t, engine.applySnapshot(ctx, snapshot))
+	state := readState(t, store)
+	if observed := state.Sessions[key]; !observed.AgentViewMissing || observed.PID != 0 ||
+		observed.Status != job.Status || observed.Reason != job.Reason || observed.Token != job.Token {
+		t.Fatalf("successful omission did not preserve the recorded job and request: %+v", observed)
+	}
+	if state.Sessions[newKey].AgentViewMissing {
+		t.Fatal("a poll marked a job it did not yet track as missing")
+	}
+
+	tokenOnly := job
+	tokenOnly.ID = job.Token
+	snapshot.sessions = []Session{tokenOnly}
+	must(t, engine.applySnapshot(ctx, snapshot))
+	if readState(t, store).Sessions[key].AgentViewMissing {
+		t.Fatal("a job present by its Agent View token was still marked missing")
+	}
+}
+
 func TestLinkedADE14StaysDoneWhenOriginalChatIsReused(t *testing.T) {
 	ctx := context.Background()
 	store, root := testStore(t)

@@ -87,6 +87,7 @@ func (e *Engine) Loop(ctx context.Context) {
 type providerSnapshot struct {
 	agent    string
 	health   ProviderHealth
+	tracked  []Session
 	sessions []Session
 	err      error
 }
@@ -110,7 +111,7 @@ func (e *Engine) reconcile(ctx context.Context) {
 			defer cancel()
 			sessions, err := provider.Inventory(poll, tracked)
 			health := provider.Check(poll, "")
-			observation <- providerSnapshot{agent: agent, sessions: sessions, health: health, err: err}
+			observation <- providerSnapshot{agent: agent, tracked: tracked, sessions: sessions, health: health, err: err}
 		}()
 	}
 	for range e.providers {
