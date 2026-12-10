@@ -20,6 +20,7 @@ let overlay = '';
 let previewDrawer;
 let detailKey;
 let detailDrawerId;
+let detailReply;
 let lastDetails;
 
 const send = (type, data = {}) => vscode.postMessage({ type, ...data });
@@ -451,13 +452,14 @@ function showDrawer(title, name, subtitle) {
 function closeDrawer() {
   const settingsProject = drawer.querySelector('[data-settings-project]')?.dataset.settingsProject;
   const completingProject = drawer.querySelector('[data-completing-project]')?.dataset.completingProject;
-  const drawerId = overlay === 'preview' ? previewDrawer?.drawerId : undefined;
+  const drawerId = overlay === 'preview' ? previewDrawer?.drawerId : detailDrawerId;
   drawer.hidden = true;
   root.inert = false;
   overlay = '';
   previewDrawer = null;
   detailKey = null;
   detailDrawerId = null;
+  detailReply = null;
   lastDetails = null;
   send('close', { drawerId });
   if (settingsProject) root.querySelector(`[data-project-settings="${settingsProject}"]`)?.focus({ preventScroll: true });
@@ -709,9 +711,10 @@ function renderDetails(task, run, details) {
   const stage = reviewStageLabels[state?.reviewStage?.[task.key]];
   const raw = JSON.stringify([task, run, details, attempts, previous, boardReason, automaticReview, openPlanning, reviewer, stage]);
   if (overlay === 'details' && raw === lastDetails) return;
-  const draft = new Map(Array.from(drawer.querySelectorAll('[data-draft]'))
-    .filter(input => !input.hasAttribute('data-handoff') || input.value !== input.defaultValue)
-    .map(input => [input.dataset.draft, input.value]));
+  const draft = new Map(detailReply?.draft);
+  for (const input of drawer.querySelectorAll('[data-draft]')) {
+    if (!input.hasAttribute('data-handoff') || input.value !== input.defaultValue) draft.set(input.dataset.draft, input.value);
+  }
   const focused = document.activeElement;
   const selection = focused instanceof HTMLTextAreaElement ? [focused.selectionStart, focused.selectionEnd] : null;
   const scroll = drawer.querySelector('.drawer-body')?.scrollTop || 0;
@@ -788,6 +791,9 @@ function renderDetails(task, run, details) {
       !reviewPending && !automaticReview) {
     appendApproval(body, task, run, details);
   }
+  const replyFeedback = node('div', 'reply-feedback');
+  replyFeedback.setAttribute('role', 'alert');
+  body.append(replyFeedback);
   if (details?.reviewerRequests?.length) {
     body.append(node('h3', '', 'Reviewer requests'));
     for (const request of details.reviewerRequests) body.append(requestBlock(task, request, details.reviewerSession));
@@ -797,15 +803,11 @@ function renderDetails(task, run, details) {
     for (const request of details.requests) body.append(requestBlock(task, request));
   } else if (session?.owned && session.agent === 'codex' && !session.input?.question && task.status === 'review' &&
       task.reviewKind !== 'repair' && details.session.status !== 'active') {
-    const form = node('form', 'reply');
     const input = node('textarea');
     input.placeholder = 'Reply in this Codex session'; input.required = true; input.dataset.draft = `${task.key}/reply`;
     input.setAttribute('aria-label', 'Reply in this Codex session');
+    const form = replyForm({ taskKey: task.key }, () => ({ text: input.value }));
     form.append(input, node('button', 'primary', 'Send Reply'));
-    form.addEventListener('submit', event => {
-      event.preventDefault();
-      if (input.value.trim()) send('reply', { taskKey: task.key, reply: { text: input.value.trim() } });
-    });
     body.append(form);
   }
   if (details?.tests?.length) {
@@ -830,6 +832,7 @@ function renderDetails(task, run, details) {
       if (selection && input instanceof HTMLTextAreaElement) input.setSelectionRange(...selection);
     }
   }
+  updateReplyFeedback(body);
   body.scrollTop = scroll;
 }
 
@@ -878,8 +881,42 @@ function appendApproval(body, task, run, details) {
   body.append(form);
 }
 
+function replyForm({ taskKey, requestId, reviewerSession }, readReply) {
+  const form = node('form', 'reply');
+  form.dataset.reply = JSON.stringify([taskKey, reviewerSession, requestId]);
+  form.addEventListener('submit', event => {
+    event.preventDefault();
+    if (detailReply?.pending) return;
+    const reply = { requestId, ...readReply() };
+    if (reply.text !== undefined) {
+      reply.text = reply.text.trim();
+      if (!reply.text) return;
+    }
+    const draft = Array.from(form.querySelectorAll('[data-draft]'), input => [input.dataset.draft, input.value]);
+    detailReply = { form: form.dataset.reply, draft, pending: true };
+    updateReplyFeedback(drawer.querySelector('.drawer-body'));
+    send('reply', { taskKey, reviewerSession, reply, drawerId: detailDrawerId });
+  });
+  return form;
+}
+
+function updateReplyFeedback(body) {
+  const feedback = body.querySelector('.reply-feedback');
+  const forms = Array.from(body.querySelectorAll('[data-reply]'));
+  for (const form of forms) {
+    for (const button of form.querySelectorAll('button')) button.disabled = !!detailReply?.pending;
+  }
+  feedback.replaceChildren();
+  if (!detailReply?.error) return;
+  feedback.append(node('p', 'reply-error', detailReply.error));
+  if (!forms.some(form => form.dataset.reply === detailReply.form)) {
+    feedback.append(node('strong', '', 'Unsent reply'), node('p', 'preserve', detailReply.draft.map(([, value]) => value).join('\n')));
+  }
+}
+
 function requestBlock(task, request, reviewerSession) {
-  const reply = answer => send('reply', { taskKey: task.key, reviewerSession, reply: { requestId: request.id, ...answer } });
+  const target = { taskKey: task.key, reviewerSession, requestId: request.id };
+  const decide = decision => send('reply', { taskKey: task.key, reviewerSession, reply: { requestId: request.id, decision } });
   const block = node('div', 'request');
   block.append(node('p', 'preserve', request.text));
   if (request.type === 'approval') {
@@ -887,29 +924,28 @@ function requestBlock(task, request, reviewerSession) {
     const labels = { accept: 'Approve Once', decline: 'Decline', cancel: 'Cancel' };
     for (const decision of request.decisions || Object.keys(labels)) {
       if (Object.hasOwn(labels, decision)) {
-        actions.append(button(labels[decision], () => reply({ decision }), decision === 'accept' ? 'primary' : ''));
+        actions.append(button(labels[decision], () => decide(decision), decision === 'accept' ? 'primary' : ''));
       }
     }
     block.append(actions);
   } else if (request.type === 'dashboard-input') {
-    const form = node('form', 'reply');
     const label = node('label', '', 'Answer');
     const field = node('textarea');
     field.required = true;
     field.dataset.draft = `${task.key}/${request.id}`;
     label.append(field);
+    const form = replyForm(target, () => ({ text: field.value }));
     const actions = node('div', 'actions');
-    const cancel = button('Cancel Question', () => reply({ decision: 'cancel' }));
+    const cancel = button('Cancel Question', () => decide('cancel'));
     actions.append(node('button', 'primary', 'Send Reply'), cancel);
     form.append(label, actions);
-    form.addEventListener('submit', event => {
-      event.preventDefault();
-      if (field.value.trim()) reply({ text: field.value.trim() });
-    });
     block.append(form);
   } else if (request.type === 'question') {
-    const form = node('form', 'reply');
     const fields = new Map();
+    const form = replyForm(target, () => {
+      const answers = Object.fromEntries([...fields].map(([id, field]) => [id, [field.value]]));
+      return { answers };
+    });
     for (const question of request.questions || []) {
       const label = node('label', '', question.text);
       let field;
@@ -942,11 +978,6 @@ function requestBlock(task, request, reviewerSession) {
       label.append(field); form.append(label);
     }
     form.append(node('button', 'primary', 'Send Answers'));
-    form.addEventListener('submit', event => {
-      event.preventDefault();
-      const answers = Object.fromEntries([...fields].map(([id, field]) => [id, [field.value]]));
-      reply({ answers });
-    });
     block.append(form);
   }
   return block;
@@ -992,9 +1023,21 @@ window.addEventListener('message', event => {
     case 'details':
       if (msg.open) {
         detailKey = msg.key;
-        detailDrawerId = crypto.getRandomValues(new Uint32Array(4)).join('-');
+        detailDrawerId = msg.drawerId;
+        detailReply = null;
+        lastDetails = null;
       }
-      if (msg.open || (overlay === 'details' && detailKey === msg.key)) renderDetails(msg.task, msg.run, msg.details);
+      if (msg.open || (overlay === 'details' && detailDrawerId === msg.drawerId && detailKey === msg.key)) renderDetails(msg.task, msg.run, msg.details);
+      break;
+    case 'replyResult':
+      if (overlay === 'details' && detailDrawerId === msg.drawerId && detailKey === msg.taskKey && detailReply) {
+        if (msg.error) {
+          detailReply.pending = false;
+          detailReply.error = msg.error;
+          updateReplyFeedback(drawer.querySelector('.drawer-body'));
+          drawer.querySelector('.reply-error')?.scrollIntoView({ block: 'nearest' });
+        } else closeDrawer();
+      } else if (msg.error) showNotice(msg.error, true);
       break;
     case 'approved':
       if (overlay === 'details' && detailKey === msg.taskKey && detailDrawerId === msg.drawerId) closeDrawer();

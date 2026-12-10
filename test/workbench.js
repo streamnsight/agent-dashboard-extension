@@ -687,6 +687,7 @@ async function verifyReviewRecoveryWorkbench(runner, first, second, socket) {
     const question = reviewerQuestion;
     await native(toolReview.turn.SessionID, { question });
     await approveCard.getByText('Needs a decision', { exact: true }).waitFor();
+    await approveCard.getByRole('button', { name: 'Review', exact: true }).click();
     await approval.locator('.request').filter({ hasText: question }).getByRole('combobox').waitFor();
     const reviewer = { id: toolReview.turn.SessionID, cwd: toolReview.turn.Directory, question };
     await assert.rejects(runner.call('watchCodex', { taskKey: approvalKey, sessionId: other.sessionId }), /requested reviewer session/);
@@ -710,9 +711,10 @@ function verifiedReviewFixture(commit, handoff) {
 }
 
 async function answerReviewOption(dialog, question) {
-  await dialog.locator('.request').filter({ hasText: question }).getByRole('combobox').selectOption('Use the proposed result');
-  await dialog.getByRole('button', { name: 'Send Answers' }).click();
-  await dialog.getByRole('button', { name: 'Send Answers' }).waitFor({ state: 'hidden' });
+  const request = dialog.locator('.request').filter({ hasText: question });
+  await request.getByRole('combobox').selectOption('Use the proposed result');
+  await request.getByRole('button', { name: 'Send Answers' }).click();
+  await dialog.waitFor({ state: 'hidden' });
 }
 
 async function verifyReviewerWindowReopen(runner, first, second, socket, port, receipt) {
@@ -784,6 +786,7 @@ async function verifyReviewerWindowReopen(runner, first, second, socket, port, r
     const report = { ...verifiedReviewFixture(commit, 'Independent reviewer checked the second project.'),
       approvalReason: 'The repository requires owner sign-off.' };
     await reviewFixtureTurn(socket, { thread: id, finish: `Dashboard review: ${JSON.stringify(report)}` });
+    await reviewCard(reloadedBoard).getByRole('button', { name: 'Review', exact: true }).click();
     await approval.getByText('The repository requires owner sign-off.', { exact: true }).waitFor();
     assert.equal(git(tool.path, 'rev-parse', 'HEAD'), run.base);
     await approval.getByRole('button', { name: 'Approve', exact: true }).click();
@@ -1224,25 +1227,55 @@ async function verifyWorkerInputWorkbench(runner, directory, socket) {
     };
     const close = dialog => dialog.getByRole('button', { name: 'Close details' }).click();
     const native = 'Which desktop should the test app use?';
+    const second = 'Which board should retain this request?';
     await close(await checkQuestion('global', 'review', native, 'worker-input-native.png'));
     let dialog = await checkQuestion('project', 'review', native);
     const initial = await runner.call('board');
-    await dialog.locator('.request').getByRole('combobox').selectOption('Desktop 2');
-    await dialog.getByRole('button', { name: 'Send Answers' }).click();
-    await dialog.getByRole('heading', { name: 'Pending requests' }).waitFor({ state: 'hidden' });
+    await advanceInputFixture(socket);
+    await dialog.locator('.request').filter({ hasText: second }).waitFor();
+    const nativeRequest = dialog.locator('.request').filter({ hasText: native });
+    await nativeRequest.getByRole('combobox').selectOption('Desktop 2');
+    await nativeRequest.getByRole('button', { name: 'Send Answers' }).click();
+    await dialog.waitFor({ state: 'hidden' });
+    dialog = await checkQuestion('project', 'review', second);
+    assert.equal(await dialog.locator('.request').filter({ hasText: native }).count(), 0);
     await dialog.getByText('functions request_user_input_async', { exact: true }).waitFor();
+
+    const call = runner.call;
+    // Resolve the question from another client just before the board's answer arrives.
+    runner.call = async (method, params, ...args) => {
+      if (method === 'reply' && params.reply.answers?.board?.[0] === 'Project Board') {
+        await call.call(runner, method, { ...params, reply: { ...params.reply, answers: { board: ['Global Board'] } } }, ...args);
+      }
+      return call.call(runner, method, params, ...args);
+    };
+    try {
+      await dialog.getByRole('combobox').selectOption('Project Board');
+      await dialog.getByRole('button', { name: 'Send Answers' }).click();
+      const error = dialog.getByRole('alert');
+      await error.getByText('the Codex request is no longer pending', { exact: true }).waitFor();
+      await error.getByText('Project Board', { exact: true }).waitFor();
+    } finally {
+      runner.call = call;
+    }
+    await dialog.getByRole('heading', { name: 'Pending requests' }).waitFor({ state: 'hidden' });
     await close(dialog);
 
     await advanceInputFixture(socket);
     const fallback = 'Can you confirm the test app is assigned to Desktop 2 in the Dock?';
     await close(await checkQuestion('project', 'review', fallback));
     dialog = await checkQuestion('global', 'review', fallback, 'worker-input-fallback.png');
-    await dialog.getByRole('textbox', { name: 'Answer' }).fill('Desktop 2 is assigned.');
-    await dialog.getByRole('button', { name: 'Send Reply', exact: true }).click();
-    await dialog.getByRole('heading', { name: 'Pending requests' }).waitFor({ state: 'hidden' });
+    const field = dialog.getByRole('textbox', { name: 'Answer' });
+    const send = dialog.getByRole('button', { name: 'Send Reply', exact: true });
+    const rejected = 'Please recheck the Dock.';
+    await field.fill(rejected);
+    await send.click();
+    await dialog.getByRole('alert').getByText(/unexpected new turn or an incorrect reply to the fallback/).waitFor();
+    assert.equal(await field.inputValue(), rejected);
+    await field.fill('Desktop 2 is assigned.');
+    await send.click();
+    await dialog.waitFor({ state: 'hidden' });
     await advanceInputFixture(socket);
-    await dialog.locator('.request').getByText('Which board should I check first?', { exact: true }).waitFor();
-    await close(dialog);
 
     const active = 'Which board should I check first?';
     await close(await checkQuestion('global', 'in_progress', active));
@@ -1252,11 +1285,37 @@ async function verifyWorkerInputWorkbench(runner, directory, socket) {
     assert.equal(state.runs[state.tasks[key].runId].sessionId, 'ade-39-fixture-thread');
     assert.equal(state.running, 1);
     assert.equal(state.available, 0);
-    await dialog.getByRole('textbox', { name: 'Answer' }).fill('Global first.');
-    await dialog.getByRole('button', { name: 'Send Reply', exact: true }).click();
-    await dialog.getByRole('heading', { name: 'Pending requests' }).waitFor({ state: 'hidden' });
-    await dialog.getByText('The checks are running. Could they finish before lunch?', { exact: true }).waitFor();
-    await close(dialog);
+    const { panel: { webview } } = await vscode.commands.executeCommand('agentDashboard.openBoard');
+    const { frame: projectBoard } = await show('project');
+    const postMessage = webview.postMessage;
+    let delayed;
+    webview.postMessage = async message => {
+      if (message.type !== 'replyResult' || message.error) return postMessage.call(webview, message);
+      delayed = message;
+      return true;
+    };
+    try {
+      await dialog.getByRole('textbox', { name: 'Answer' }).fill('Global first.');
+      await dialog.getByRole('button', { name: 'Send Reply', exact: true }).click();
+      await until(() => delayed, 'the extension did not acknowledge the worker reply');
+      assert.ok(await dialog.isVisible(), 'the drawer waits for acknowledgement');
+      await close(dialog);
+      await lane(projectBoard, project.name).locator('.column.in_progress article.card')
+        .getByRole('button', { name: 'Details', exact: true }).click();
+      await dialog.getByText('The checks are running. Could they finish before lunch?', { exact: true }).waitFor();
+      const deliver = () => projectBoard.evaluate(message => window.dispatchEvent(new MessageEvent('message', { data: message })), delayed);
+      await deliver();
+      assert.ok(await dialog.isVisible(), 'a delayed acknowledgement leaves reopened details visible');
+      await close(dialog);
+      await projectSettingsGear(projectBoard, project).click();
+      const settings = projectBoard.getByRole('dialog', { name: 'Project Settings', exact: true });
+      await settings.waitFor();
+      await deliver();
+      assert.ok(await settings.isVisible(), 'a delayed acknowledgement leaves Project Settings visible');
+      await close(settings);
+    } finally {
+      webview.postMessage = postMessage;
+    }
     const { frame } = await show('global');
     const card = lane(frame, project.name).locator('.column.in_progress article.card');
     await card.getByRole('button', { name: 'Details', exact: true }).waitFor();
@@ -1265,12 +1324,13 @@ async function verifyWorkerInputWorkbench(runner, directory, socket) {
     await advanceInputFixture(socket);
     dialog = await checkQuestion('global', 'in_progress', 'Should I capture a second screenshot?');
     await dialog.getByRole('button', { name: 'Cancel Question', exact: true }).click();
-    await dialog.getByRole('button', { name: 'Approve', exact: true }).waitFor();
+    await dialog.getByText('The user canceled this question without giving an answer.', { exact: false }).waitFor();
+    await dialog.getByRole('heading', { name: 'Pending requests' }).waitFor({ state: 'hidden' });
     await close(dialog);
     const projectView = await show('project');
     await lane(projectView.frame, project.name).locator('.column.review article.card')
-      .getByText('Final review is required by the VS Code setting', { exact: true }).waitFor();
-    console.log('Global and Project Boards passed native, fallback, active and canceled worker input');
+      .getByRole('button', { name: 'Sample task', exact: true }).waitFor();
+    console.log('Worker replies closed after delivery, retained another request, and preserved rejected or stale answers. Delayed acknowledgement left newer drawers open.');
   } finally {
     await browser.close();
   }
