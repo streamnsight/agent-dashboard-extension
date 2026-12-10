@@ -70,4 +70,33 @@ jobs:
           name: agent-dashboard-${{ matrix.target }}
           path: ${{ env.VSIX }}
           if-no-files-found: error
+          overwrite: true
           compression-level: 0
+
+  publish:
+    name: Publish desktop release
+    needs: package
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && !github.event.deleted && needs.package.result == 'success'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    concurrency:
+      group: desktop-vsix-release
+      queue: max
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '24'
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: agent-dashboard-*
+          path: dist/release-artifacts
+      - name: Publish the verified VSIXs
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: node scripts/publish-desktop-release.js dist/release-artifacts
