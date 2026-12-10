@@ -302,6 +302,17 @@ test('a terminal choice after a Planning Chat is saved resumes its UUID with the
     ['--resume', chat.id, '--permission-mode', 'manual', '--append-system-prompt', planningInstructions]]);
 });
 
+test('a terminal choice for an existing Planning Chat still resumes if its transcript disappears', async t => {
+  const { launcher, chat, calls, config } = await claudeWindow(t, { installed: false, choice: async () => {
+    const bucket = chat.cwd.replace(/[^a-zA-Z0-9]/g, '-');
+    await fs.rm(path.join(config, 'projects', bucket, `${chat.id}.jsonl`));
+    return 'Open in Terminal';
+  } });
+  const pin = { ...chat, launcher: 'claude-new', status: 'unknown' };
+  assert.equal(await launcher.open(pin, claudeRuntime, { planning: true }), true);
+  assert.deepEqual(calls[1], ['terminal', chat.cwd, ['--resume', chat.id, '--permission-mode', 'manual']]);
+});
+
 test('an unknown Claude job opens its saved UUID only after Agent View confirms it is absent', async t => {
   const { launcher, chat, calls } = await claudeWindow(t);
   const job = { ...chat, launcher: 'claude-background', status: 'unknown', token: chat.id.slice(0, 8), managed: true };

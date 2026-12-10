@@ -126,7 +126,7 @@ class Sessions {
     const canOpenHistory = !live || session.launcher === 'claude-vscode';
     const saved = canOpenHistory && await this.hasClaudeHistory(session, historyEnv);
     // A terminal can save the reserved chat and exit between Agent View polls.
-    const fresh = reserved && !saved && !await this.hasClaudeHistory(session, process.env);
+    const fresh = reserved && options.allowNewSession !== false && !saved && !await this.hasClaudeHistory(session, process.env);
     // Claude can rebuild its system prompt after compaction or when snapshots are disabled.
     const planningGuide = !live && options.planning && session.planningGuidePending && options.planningInstructions;
     let reason;
@@ -173,7 +173,7 @@ class Sessions {
       const current = options.refreshSession ? await options.refreshSession() : session;
       // Keep the guide if the reserved Planning Chat was saved while the warning was open.
       const terminalSession = fresh && options.planning ? { ...current, planningGuidePending: true } : current;
-      return this.openClaude(terminalSession, runtime, { ...options, terminal: true });
+      return this.openClaude(terminalSession, runtime, { ...options, terminal: true, allowNewSession: fresh });
     }
 
     const args = useAttach ? ['attach', terminalId] :
