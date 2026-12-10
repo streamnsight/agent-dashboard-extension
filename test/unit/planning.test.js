@@ -11,6 +11,8 @@ const { compileFunction } = require('node:vm');
 
 const filename = require.resolve('../../extension/extension');
 const loadDashboard = compileFunction(fs.readFileSync(filename, 'utf8') + '\nreturn Dashboard;', ['require', 'module'], { filename });
+const sessionsFilename = require.resolve('../../extension/sessions');
+const loadSessions = compileFunction(fs.readFileSync(sessionsFilename, 'utf8'), ['require', 'module'], { filename: sessionsFilename });
 
 function planningWindow({ sidebar = true, action, chat, available = true, workspaceFile, preference } = {}) {
   const project = { id: 'project', name: 'Project', path: fs.realpathSync(__dirname), planningAgent: 'codex', planningSession: 'pinned' };
@@ -93,7 +95,7 @@ function planningWindow({ sidebar = true, action, chat, available = true, worksp
       return true;
     }
   };
-  return { dashboard, project, calls, saved, setting };
+  return { dashboard, project, calls, saved, setting, vscode };
 }
 
 test('session placement is a native User setting and is read when each action opens', async () => {
@@ -142,6 +144,56 @@ test('session placement is a native User setting and is read when each action op
   setting.globalValue = 'sidebar';
   await dashboard.onMessage(connection, { type: 'session', taskKey: task.key, terminal: true });
   assert.deepEqual(launches, [[worker.id, worktree, 'terminal']]);
+});
+
+test('outside Codex recovery rechecks the original thread after the owner chooses an action', async t => {
+  for (const [choice, status] of [['Open in Terminal', 'idle'], ['Open in Terminal', 'active'],
+    ['Retry', 'active'], ['Open in Terminal', undefined]]) {
+    await t.test(`${choice} with the thread ${status || 'missing'}`, async () => {
+      const { dashboard, project, setting, vscode } = planningWindow({ sidebar: false });
+      const outside = { id: 'outside-thread', agent: 'codex', launcher: 'codex-cli', status: 'idle', cwd: project.path };
+      const key = `codex:${outside.id}`;
+      const task = { key: `${project.id}:TEST-01`, projectId: project.id, runId: 'run' };
+      const run = { id: task.runId, agent: 'codex', sessionId: outside.id, imported: true };
+      const connection = { projectId: project.id, panel: {}, state: {
+        projects: { [project.id]: project }, tasks: { [task.key]: task }, runs: { [run.id]: run }, sessions: { [key]: outside }
+      } };
+      const launches = [], drawers = [];
+      vscode.ViewColumn = { Beside: -2 };
+      vscode.window.onDidCloseTerminal = () => ({ dispose() {} });
+      vscode.window.createTerminal = ({ shellArgs, cwd }) => {
+        launches.push({ shellArgs, cwd });
+        return { show() {} };
+      };
+      let inventory, reads = 0;
+      vscode.window.showErrorMessage = async (_message, { modal }, ...actions) => {
+        assert.equal(modal, true);
+        assert.deepEqual(actions, ['Retry', 'Open in Terminal']);
+        // The runner observes the change before the board's next periodic refresh.
+        inventory = { 'codex:replacement': { ...outside, id: 'replacement' } };
+        if (status) inventory[key] = { ...outside, status };
+        if (choice === 'Retry') setting.globalValue = 'terminal';
+        return choice;
+      };
+      dashboard.runner.call = async (action, params) => {
+        assert.equal(action, 'board');
+        assert.equal(params.projectId, project.id);
+        assert.ok(inventory);
+        reads++;
+        return { sessions: inventory };
+      };
+      dashboard.runner.health = async () => ({ codex: '/fixture/codex' });
+      dashboard.showDetails = async (_connection, taskKey) => drawers.push(taskKey);
+      const module = { exports: {} };
+      loadSessions(name => name === 'vscode' ? vscode : require(name), module);
+      dashboard.sessions = new module.exports.Sessions({ subscriptions: [] });
+
+      await dashboard.onMessage(connection, { type: 'session', taskKey: task.key });
+      assert.deepEqual(launches, status === 'idle' ? [{ shellArgs: ['resume', outside.id], cwd: outside.cwd }] : []);
+      assert.deepEqual(drawers, status === 'idle' ? [] : [task.key]);
+      assert.equal(reads, 1);
+    });
+  }
 });
 
 test('a separate Codex server offers reload and an explicit terminal choice', async () => {

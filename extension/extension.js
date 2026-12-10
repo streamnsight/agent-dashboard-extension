@@ -735,7 +735,7 @@ class Dashboard {
       throw new Error(session.owned && !codexBundle ? 'The shared Codex sidebar connection is unavailable on this platform.' :
         'The Codex sidebar is unavailable for this session.');
     } catch (error) {
-      await this.sessionLaunchError(label, error.message, retry, openTerminal);
+      return this.sessionLaunchError(label, error.message, retry, openTerminal);
     }
   }
 
@@ -969,9 +969,15 @@ class Dashboard {
       await this.openTaskCodexSession(project, 'worker-session', { taskKey: task.key, sessionId: session.id, terminal }, run?.worktree);
       return true;
     }
+    const sessionKey = `codex:${session.id}`;
     const opened = await this.openCodexSession(session, runtime, {
-      ...options, label: 'Codex Session', retry: (terminalChoice = terminal) =>
-        this.openNativeSession(connection, task, session, runtime, terminalChoice)
+      ...options, label: 'Codex Session', retry: async (terminalChoice = terminal) => {
+        const currentRuntime = await this.runner.health();
+        if (!currentRuntime) return false;
+        // The original client may start a turn while the recovery dialog is open.
+        const { sessions } = await this.runner.call('board', { projectId: connection.projectId }, 3000);
+        return this.openNativeSession(connection, task, sessions[sessionKey], currentRuntime, terminalChoice);
+      }
     });
     return opened !== false;
   }
