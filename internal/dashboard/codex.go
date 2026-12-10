@@ -528,24 +528,6 @@ func (c *Codex) Start(ctx context.Context, launch Launch, bind func(Session) err
 	return bind(session)
 }
 
-func (c *Codex) loadPlanningInstructions(ctx context.Context, id, instructions string) error {
-	client, err := c.connected(ctx)
-	if err != nil {
-		return err
-	}
-	if err := c.restoreSubscription(ctx, client, id); err != nil {
-		return fmt.Errorf("resume Codex Planning Chat %s: %w", id, err)
-	}
-	// Persist planning context before the first turn, including across a cold resume.
-	items := []map[string]any{{"type": "message", "role": "developer", "content": []map[string]string{
-		{"type": "input_text", "text": instructions},
-	}}}
-	if err := client.call(ctx, "thread/inject_items", map[string]any{"threadId": id, "items": items}, nil); err != nil {
-		return fmt.Errorf("load Codex planning instructions: %w", err)
-	}
-	return nil
-}
-
 func (c *Codex) startTurn(ctx context.Context, client *rpcSocket, session Session, reply Reply, approvals codexApprovals) (string, error) {
 	if err := c.checkTurn(ctx, session.CWD); err != nil {
 		return "", err

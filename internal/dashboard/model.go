@@ -54,6 +54,8 @@ type Project struct {
 type codexPlanningSetup struct {
 	Session      Session `json:"session"`
 	Instructions string  `json:"instructions,omitempty"`
+	// Older pending setups without this flag may already have sent the guide.
+	GuideUnsent bool `json:"guideUnsent,omitempty"`
 }
 
 type Task struct {

@@ -163,11 +163,12 @@ func TestCodexWebSocketKeepsRequestOnOwningConnection(t *testing.T) {
 }
 
 func TestCodexPlanningSeedsPinnedThreadWithoutATurn(t *testing.T) {
-	t.Run("new chat", func(t *testing.T) { checkCodexPlanningSetup(t, false) })
-	t.Run("retry after rejected guide", func(t *testing.T) { checkCodexPlanningSetup(t, true) })
+	for _, scenario := range []string{"new chat", "rejected guide", "acknowledgement lost", "disconnect before save", "history unavailable"} {
+		t.Run(scenario, func(t *testing.T) { checkCodexPlanningSetup(t, scenario) })
+	}
 }
 
-func checkCodexPlanningSetup(t *testing.T, rejectFirst bool) {
+func checkCodexPlanningSetup(t *testing.T, scenario string) {
 	t.Helper()
 	ctx := context.Background()
 	store, root := testStore(t)
@@ -180,8 +181,14 @@ func checkCodexPlanningSetup(t *testing.T, rejectFirst bool) {
 	listener, err := net.Listen("unix", socket)
 	must(t, err)
 	defer listener.Close()
+	const threadID = "project-planning"
+	const guide = "Draft tasks in PLAN.md.\nWait for the user's brief."
+	rollout := filepath.Join(socketDir, "rollout-fixture-"+threadID+".jsonl")
+	const metadata = `{"type":"session_meta","payload":{"id":"` + threadID + `"}}` + "\n"
+	const priorHistory = metadata + `{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Draft tasks in PLAN.md.\nWait for the user's brief."}]}}` + "\n"
+	write(t, rollout, priorHistory)
 	requests := make(chan rpcMessage, 8)
-	var injections atomic.Int32
+	var injections, reads atomic.Int32
 	upgrader := websocket.Upgrader{}
 	server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		client, err := upgrader.Upgrade(w, req, nil)
@@ -204,10 +211,39 @@ func checkCodexPlanningSetup(t *testing.T, rejectFirst bool) {
 			switch message.Method {
 			case "thread/start", "thread/resume":
 				reply.Result = json.RawMessage(`{"thread":{"id":"project-planning"}}`)
+			case "thread/read":
+				thread := map[string]string{"id": threadID}
+				if reads.Add(1) != 1 || scenario != "history unavailable" {
+					thread["path"] = rollout
+				}
+				reply.Result, _ = json.Marshal(map[string]any{"thread": thread})
 			case "thread/inject_items":
-				if injections.Add(1) == 1 && rejectFirst {
+				first := injections.Add(1) == 1
+				if first && scenario == "rejected guide" {
 					reply.Result = nil
 					reply.Error = &rpcError{Code: -32000, Message: "fixture rejected the guide before saving it"}
+					break
+				}
+				if first && scenario == "disconnect before save" {
+					return
+				}
+				var params struct{ Items []json.RawMessage }
+				if err := json.Unmarshal(message.Params, &params); err != nil || len(params.Items) != 1 {
+					t.Errorf("fixture received invalid guide items: %s", message.Params)
+					return
+				}
+				previous, err := os.ReadFile(rollout)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				entry := `{"type":"response_item","payload":` + string(params.Items[0]) + "}\n"
+				if err := os.WriteFile(rollout, append(previous, entry...), 0o600); err != nil {
+					t.Error(err)
+					return
+				}
+				if first && (scenario == "acknowledgement lost" || scenario == "history unavailable") {
+					return
 				}
 			}
 			if client.WriteJSON(reply) != nil {
@@ -227,8 +263,7 @@ func checkCodexPlanningSetup(t *testing.T, rejectFirst bool) {
 		return localAPI{engine: &Engine{store: store, providers: map[string]Provider{CodexAgent: provider}}}
 	}
 	api := newAPI(store)
-	const threadID = "project-planning"
-	request := apiRequest{Action: "planning", ProjectID: project.ID, Instructions: "Draft tasks in PLAN.md.\nWait for the user's brief."}
+	request := apiRequest{Action: "planning", ProjectID: project.ID, Instructions: guide}
 	opened, err := api.invoke(ctx, request)
 	if len(requests) != 3 {
 		t.Fatalf("want start, name, and instructions with no model turn, got %d requests", len(requests))
@@ -242,34 +277,55 @@ func checkCodexPlanningSetup(t *testing.T, rejectFirst bool) {
 	if start.Method != "thread/start" || inject.Method != "thread/inject_items" || string(inject.Params) != string(wantJSON) || name.Method != "thread/name/set" {
 		t.Fatalf("wrong planning context or request order: %s, %s %s, %s", start.Method, inject.Method, inject.Params, name.Method)
 	}
-	if rejectFirst {
-		if err == nil || !strings.Contains(err.Error(), "fixture rejected the guide before saving it") {
+	if scenario != "new chat" {
+		reason := "Codex App Server disconnected"
+		if scenario == "rejected guide" {
+			reason = "fixture rejected the guide before saving it"
+		}
+		if err == nil || !strings.Contains(err.Error(), reason) {
 			t.Fatalf("expected the initial guide injection to fail: %v", err)
 		}
 		projectState := readState(t, store).Projects[project.ID]
-		if pending := projectState.PendingCodexPlanning; projectState.PlanningSession != "" || pending == nil || pending.Session.ID != threadID {
-			t.Fatalf("expected setup to reserve the thread without pinning it: %+v", projectState)
+		if pending := projectState.PendingCodexPlanning; projectState.PlanningSession != "" || pending == nil || pending.Session.ID != threadID || pending.GuideUnsent {
+			t.Fatalf("expected setup to record a possible delivery on the reserved thread: %+v", projectState)
 		}
 		if _, err := api.engine.Planning(ctx, project.ID, CodexAgent, threadID, "", false); err == nil {
 			t.Fatal("selecting the pending chat by ID should not bypass its guide")
 		}
-		restarted, err := OpenStore(store.dataDir)
-		must(t, err)
+		restarted, restartErr := OpenStore(store.dataDir)
+		must(t, restartErr)
 		t.Cleanup(func() { _ = restarted.Close() })
 		api = newAPI(restarted)
 		request.Instructions = ""
 		opened, err = api.invoke(ctx, request)
-		must(t, err)
-		if len(requests) != 2 {
-			t.Fatalf("want only a resume and guide injection on retry, got %d requests", len(requests))
+		wantMethods := []string{"thread/resume", "thread/read"}
+		if scenario == "rejected guide" || scenario == "disconnect before save" {
+			wantMethods = append(wantMethods, "thread/inject_items")
 		}
-		resume, retry := <-requests, <-requests
-		if resume.Method != "thread/resume" || eventThread(resume.Params) != threadID || retry.Method != "thread/inject_items" || string(retry.Params) != string(wantJSON) {
-			t.Fatalf("retry did not load the same guide in the reserved thread: %s %s, %s %s", resume.Method, resume.Params, retry.Method, retry.Params)
+		if len(requests) != len(wantMethods) {
+			t.Fatalf("want %v on retry, got %d requests", wantMethods, len(requests))
 		}
-	} else {
-		must(t, err)
+		for _, wanted := range wantMethods {
+			message := <-requests
+			if message.Method != wanted || eventThread(message.Params) != threadID || wanted == "thread/inject_items" && string(message.Params) != string(wantJSON) {
+				t.Fatalf("wanted %s on the same thread, received %s %s", wanted, message.Method, message.Params)
+			}
+		}
+		if scenario == "history unavailable" {
+			if err == nil || !strings.Contains(err.Error(), "confirm saved guide") {
+				t.Fatalf("expected setup to wait for saved history: %v", err)
+			}
+			current := readState(t, restarted).Projects[project.ID]
+			if current.PlanningSession != "" || current.PendingCodexPlanning == nil {
+				t.Fatalf("history failure changed the pending setup: %+v", current)
+			}
+			opened, err = api.invoke(ctx, request)
+			if len(requests) != 1 || (<-requests).Method != "thread/read" {
+				t.Fatal("retry after history becomes available should only read the saved guide")
+			}
+		}
 	}
+	must(t, err)
 	session := opened.(Session)
 	if session.ID != threadID || session.CWD != root || !session.Owned || session.Managed {
 		t.Fatalf("unexpected planning session: %+v", session)
@@ -277,6 +333,11 @@ func checkCodexPlanningSetup(t *testing.T, rejectFirst bool) {
 	projectState := readState(t, api.engine.store).Projects[project.ID]
 	if projectState.PendingCodexPlanning != nil || projectState.PlanningSession != session.ID {
 		t.Fatalf("guide delivery did not finish the pin: %+v", projectState)
+	}
+	contents, err := os.ReadFile(rollout)
+	must(t, err)
+	if !strings.HasPrefix(string(contents), priorHistory) || strings.Count(string(contents), `"role":"developer"`) != 1 {
+		t.Fatalf("expected unchanged history and exactly one saved guide: %s", contents)
 	}
 	reopened, err := api.invoke(ctx, request)
 	must(t, err)

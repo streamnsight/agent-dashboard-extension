@@ -136,7 +136,7 @@ func (e *Engine) prepareCodexPlanning(ctx context.Context, project *Project, cod
 	setup := project.PendingCodexPlanning
 	if setup == nil {
 		// Reserve the native ID before loading the guide. Keep the previous pin during setup.
-		setup = &codexPlanningSetup{Instructions: instructions}
+		setup = &codexPlanningSetup{Instructions: instructions, GuideUnsent: true}
 		if err := codex.Start(ctx, launch, func(session Session) error {
 			setup.Session = session
 			return save(setup)
@@ -145,10 +145,15 @@ func (e *Engine) prepareCodexPlanning(ctx context.Context, project *Project, cod
 		}
 	}
 	if setup.Instructions != "" {
-		if err := codex.loadPlanningInstructions(ctx, setup.Session.ID, setup.Instructions); err != nil {
+		markAttempt := func() error {
+			attempt := *setup
+			attempt.GuideUnsent = false
+			return save(&attempt)
+		}
+		if err := codex.loadPlanningInstructions(ctx, *setup, markAttempt); err != nil {
 			return Session{}, err
 		}
-		// Remember the acknowledged guide even if replacing the pin needs a later retry.
+		// Remember the confirmed guide even if replacing the pin needs a later retry.
 		if err := save(&codexPlanningSetup{Session: setup.Session}); err != nil {
 			return Session{}, err
 		}
