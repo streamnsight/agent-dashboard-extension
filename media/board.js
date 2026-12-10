@@ -44,6 +44,13 @@ function agentName(value) { return value === 'claude' ? 'Claude Code' : 'Codex';
 
 function statusName(value) { return columns.find(([id]) => id === value)?.[1] || value; }
 
+const usageNumberFormat = new Intl.NumberFormat(undefined, { notation: 'compact', maximumFractionDigits: 2 });
+
+function formatUsageAmount(amount) {
+  if (amount > 0 && amount < 0.01) return `<${usageNumberFormat.format(0.01)}`;
+  return usageNumberFormat.format(amount);
+}
+
 function recordedTokens(run) {
   if (!run.imported && (run.tokensUsed > 0 || run.usage?.reported)) return run.tokensUsed ?? 0;
 }
@@ -85,8 +92,9 @@ function usageSummary(tasks) {
 }
 
 function costAmount(cost) {
-  const amount = (cost.amountMicros / 1_000_000).toLocaleString(undefined, { maximumFractionDigits: 6 });
-  return `${amount} ${cost.unit}`;
+  const amount = cost.amountMicros / 1_000_000;
+  const formatted = cost.unit === 'credits' ? formatUsageAmount(amount) : amount.toLocaleString(undefined, { maximumFractionDigits: 6 });
+  return `${formatted} ${cost.unit}`;
 }
 
 function stat(name, value, appearance) {
@@ -131,10 +139,10 @@ function renderBoard() {
   const used = state.budgetTokensUsed;
   const reached = limit > 0 && used >= limit;
   if (limit > 0) capacity.append(stat(focused ? 'Shared budget tokens used' : 'Budget tokens used',
-    `${used.toLocaleString()} / ${limit.toLocaleString()}`, reached ? 'waiting' : ''));
+    `${formatUsageAmount(used)} / ${formatUsageAmount(limit)}`, reached ? 'waiting' : ''));
   if (reached) capacity.append(node('p', 'budget-hold', focused ? 'Shared token limit reached.' : 'Token limit reached.'));
   const usage = drawer.querySelector('#recorded-budget-tokens');
-  if (usage && used !== undefined) usage.textContent = `${used.toLocaleString()} tokens used since the last reset.`;
+  if (usage && used !== undefined) usage.textContent = `${formatUsageAmount(used)} tokens used since the last reset.`;
 
   const pageScroll = document.scrollingElement.scrollTop;
   const focusedHandle = document.activeElement?.dataset.laneResize;
@@ -264,7 +272,7 @@ function lane(project, tasks, collapsible) {
     heading.append(actions);
     const usage = usageSummary(tasks);
     const amounts = [];
-    if (usage.tokens !== undefined) amounts.push(`${usage.tokens.toLocaleString()} recorded tokens`);
+    if (usage.tokens !== undefined) amounts.push(`${formatUsageAmount(usage.tokens)} recorded tokens`);
     for (const cost of usage.costs) {
       amounts.push(`${agentName(cost.agent)} ${cost.estimated ? 'estimated ' : ''}${costAmount(cost)}`);
     }
@@ -395,7 +403,7 @@ function card(task, project) {
   else if (question) meta.append(node('span', 'needs-input', 'Needs input'));
   if (task.source === 'imported') meta.append(node('span', '', 'Discovered'));
   const usage = usageSummary([task]);
-  if (usage.tokens !== undefined) meta.append(node('span', '', `${usage.tokens.toLocaleString()} tokens`));
+  if (usage.tokens !== undefined) meta.append(node('span', '', `${formatUsageAmount(usage.tokens)} tokens`));
   for (const cost of usage.costs) {
     meta.append(node('span', '', `${cost.estimated ? 'Est. ' : ''}${costAmount(cost)}`));
   }
@@ -510,7 +518,7 @@ function renderSettings() {
   const limit = node('input');
   if (supportsBudget) {
     const limitLabel = node('label', '', 'Runner token limit');
-    const usage = node('p', 'subtle', `${state.budgetTokensUsed.toLocaleString()} tokens used since the last reset.`);
+    const usage = node('p', 'subtle', `${formatUsageAmount(state.budgetTokensUsed)} tokens used since the last reset.`);
     usage.id = 'recorded-budget-tokens';
     limit.type = 'number'; limit.min = '0'; limit.max = String(Number.MAX_SAFE_INTEGER); limit.step = '1'; limit.required = true;
     limit.value = state.settings.tokenLimit ?? 0;
@@ -614,8 +622,8 @@ function usageDetails(attempts) {
     } else {
       const fields = [['inputTokens', 'Input'], ['cachedInputTokens', 'Cached input'], ['outputTokens', 'Output']];
       const breakdown = fields.filter(([field]) => usage?.[field] != null)
-        .map(([field, name]) => `${name} ${usage[field].toLocaleString()}`);
-      item.append(node('div', 'subtle', [`${total.toLocaleString()} tokens`, ...breakdown].join(' · ')));
+        .map(([field, name]) => `${name} ${formatUsageAmount(usage[field])}`);
+      item.append(node('div', 'subtle', [`${formatUsageAmount(total)} tokens`, ...breakdown].join(' · ')));
       if (usage?.partial || breakdown.length < fields.length) {
         item.append(node('div', 'subtle', 'Partial usage. Some token or turn details are unavailable.'));
       }
