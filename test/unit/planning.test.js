@@ -146,52 +146,88 @@ test('session placement is a native User setting and is read when each action op
   assert.deepEqual(launches, [[worker.id, worktree, 'terminal']]);
 });
 
+function outsideCodexCard({ preference, sidebar = true, launcher = 'codex-cli', boardStatus = 'idle' } = {}) {
+  const { dashboard, project, setting, vscode } = planningWindow({ preference, sidebar });
+  const session = { id: 'outside-thread', agent: 'codex', launcher, status: boardStatus, cwd: project.path };
+  const sessionKey = `codex:${session.id}`;
+  const task = { key: `${project.id}:TEST-01`, projectId: project.id, runId: 'run' };
+  const run = { id: task.runId, agent: 'codex', sessionId: session.id, imported: true };
+  const connection = { projectId: project.id, panel: {}, state: {
+    projects: { [project.id]: project }, tasks: { [task.key]: task }, runs: { [run.id]: run }, sessions: { [sessionKey]: session }
+  } };
+  const result = { terminals: [], sidebar: [], drawers: [] };
+  const inventory = { sessions: connection.state.sessions, reads: 0 };
+  vscode.ViewColumn = { Beside: -2 };
+  vscode.Uri = { parse: uri => uri };
+  vscode.env = { uriScheme: 'vscode', asExternalUri: async uri => uri };
+  vscode.commands.executeCommand = async (command, uri) => {
+    if (command === 'vscode.open') result.sidebar.push(uri);
+  };
+  vscode.window.onDidCloseTerminal = () => ({ dispose() {} });
+  vscode.window.createTerminal = ({ shellArgs, cwd }) => {
+    result.terminals.push({ shellArgs, cwd });
+    return { show() {} };
+  };
+  dashboard.runner.call = async (action, params) => {
+    assert.equal(action, 'board');
+    assert.equal(params.projectId, project.id);
+    inventory.reads++;
+    return { sessions: inventory.sessions };
+  };
+  dashboard.runner.health = async () => ({ codex: '/fixture/codex' });
+  dashboard.showDetails = async (_connection, taskKey) => result.drawers.push(taskKey);
+  const module = { exports: {} };
+  loadSessions(name => name === 'vscode' ? vscode : require(name), module);
+  dashboard.sessions = new module.exports.Sessions({ subscriptions: [] });
+  const open = terminal => dashboard.onMessage(connection, { type: 'session', taskKey: task.key, terminal });
+  return { open, task, session, sessionKey, result, inventory, setting, vscode };
+}
+
+test('an outside Codex card checks the original thread before its first launch', async t => {
+  const cases = [
+    { name: 'Terminal preference with an IDE thread that became active', preference: 'terminal', launcher: 'codex-vscode', status: 'active', expect: 'details' },
+    { name: 'explicit terminal override with a CLI thread that became active', terminal: true, status: 'active', expect: 'details' },
+    { name: 'Sidebar with an unconfirmed CLI thread', boardStatus: 'unknown', status: 'unknown', expect: 'details' },
+    { name: 'Terminal with an unconfirmed CLI thread', preference: 'terminal', status: 'unknown', expect: 'details' },
+    { name: 'Sidebar with an active IDE thread in its original workspace', launcher: 'codex-vscode', status: 'active', expect: 'sidebar' },
+    { name: 'Terminal with a CLI thread confirmed idle', preference: 'terminal', boardStatus: 'unknown', status: 'idle', expect: 'terminal' },
+    { name: 'Sidebar with a CLI thread confirmed idle', boardStatus: 'unknown', status: 'idle', expect: 'sidebar' },
+    { name: 'Terminal with a removed thread', preference: 'terminal', expect: 'details' }
+  ];
+  for (const fixture of cases) {
+    await t.test(fixture.name, async () => {
+      const { open, task, session, sessionKey, result, inventory } = outsideCodexCard(fixture);
+      inventory.sessions = { 'codex:replacement': { ...session, id: 'replacement' } };
+      if (fixture.status) inventory.sessions[sessionKey] = { ...session, status: fixture.status };
+      await open(fixture.terminal);
+      assert.deepEqual(result, {
+        terminals: fixture.expect === 'terminal' ? [{ shellArgs: ['resume', session.id], cwd: session.cwd }] : [],
+        sidebar: fixture.expect === 'sidebar' ? [`vscode://openai.chatgpt/local/${session.id}`] : [],
+        drawers: fixture.expect === 'details' ? [task.key] : []
+      });
+      assert.equal(inventory.reads, 1);
+    });
+  }
+});
+
 test('outside Codex recovery rechecks the original thread after the owner chooses an action', async t => {
   for (const [choice, status] of [['Open in Terminal', 'idle'], ['Open in Terminal', 'active'],
     ['Retry', 'active'], ['Open in Terminal', undefined]]) {
     await t.test(`${choice} with the thread ${status || 'missing'}`, async () => {
-      const { dashboard, project, setting, vscode } = planningWindow({ sidebar: false });
-      const outside = { id: 'outside-thread', agent: 'codex', launcher: 'codex-cli', status: 'idle', cwd: project.path };
-      const key = `codex:${outside.id}`;
-      const task = { key: `${project.id}:TEST-01`, projectId: project.id, runId: 'run' };
-      const run = { id: task.runId, agent: 'codex', sessionId: outside.id, imported: true };
-      const connection = { projectId: project.id, panel: {}, state: {
-        projects: { [project.id]: project }, tasks: { [task.key]: task }, runs: { [run.id]: run }, sessions: { [key]: outside }
-      } };
-      const launches = [], drawers = [];
-      vscode.ViewColumn = { Beside: -2 };
-      vscode.window.onDidCloseTerminal = () => ({ dispose() {} });
-      vscode.window.createTerminal = ({ shellArgs, cwd }) => {
-        launches.push({ shellArgs, cwd });
-        return { show() {} };
-      };
-      let inventory, reads = 0;
+      const { open, task, session, sessionKey, result, inventory, setting, vscode } = outsideCodexCard({ sidebar: false });
       vscode.window.showErrorMessage = async (_message, { modal }, ...actions) => {
         assert.equal(modal, true);
         assert.deepEqual(actions, ['Retry', 'Open in Terminal']);
         // The runner observes the change before the board's next periodic refresh.
-        inventory = { 'codex:replacement': { ...outside, id: 'replacement' } };
-        if (status) inventory[key] = { ...outside, status };
+        inventory.sessions = { 'codex:replacement': { ...session, id: 'replacement' } };
+        if (status) inventory.sessions[sessionKey] = { ...session, status };
         if (choice === 'Retry') setting.globalValue = 'terminal';
         return choice;
       };
-      dashboard.runner.call = async (action, params) => {
-        assert.equal(action, 'board');
-        assert.equal(params.projectId, project.id);
-        assert.ok(inventory);
-        reads++;
-        return { sessions: inventory };
-      };
-      dashboard.runner.health = async () => ({ codex: '/fixture/codex' });
-      dashboard.showDetails = async (_connection, taskKey) => drawers.push(taskKey);
-      const module = { exports: {} };
-      loadSessions(name => name === 'vscode' ? vscode : require(name), module);
-      dashboard.sessions = new module.exports.Sessions({ subscriptions: [] });
-
-      await dashboard.onMessage(connection, { type: 'session', taskKey: task.key });
-      assert.deepEqual(launches, status === 'idle' ? [{ shellArgs: ['resume', outside.id], cwd: outside.cwd }] : []);
-      assert.deepEqual(drawers, status === 'idle' ? [] : [task.key]);
-      assert.equal(reads, 1);
+      await open();
+      assert.deepEqual(result.terminals, status === 'idle' ? [{ shellArgs: ['resume', session.id], cwd: session.cwd }] : []);
+      assert.deepEqual(result.drawers, status === 'idle' ? [] : [task.key]);
+      assert.equal(inventory.reads, 1);
     });
   }
 });

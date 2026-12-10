@@ -721,7 +721,7 @@ class Dashboard {
 
   async openCodexSession(session, runtime, { label, terminal, retry, save, ...options }) {
     if (terminal || this.prefersCodexTerminal()) return this.sessions.open(session, runtime, { ...options, terminal: true });
-    const openTerminal = this.sessions.canOpenCodexTerminal(session) ? () => retry(true) : undefined;
+    const openTerminal = this.sessions.canOpenCodexTerminal(session, options) ? () => retry(true) : undefined;
     try {
       if (session.owned && !vscode.extensions.getExtension('openai.chatgpt')) {
         throw new Error('The Codex extension is unavailable in this window.');
@@ -954,30 +954,31 @@ class Dashboard {
     const run = connection.state?.runs[task.runId];
     const session = run?.sessionId && connection.state.sessions[`${run.agent}:${run.sessionId}`];
     const runtime = await this.runner.health();
-    if (await this.openNativeSession(connection, task, session, runtime, terminal)) return;
+    if (await this.openNativeSession(connection, task, session, runtime, { terminal })) return;
     if (run && task.reviewKind === 'trust' && runtime) return this.sessions.trust(run, runtime);
     return this.showDetails(connection, task.key);
   }
 
-  async openNativeSession(connection, task, session, runtime, terminal = false) {
+  async openNativeSession(connection, task, session, runtime, { terminal = false, retrying = false } = {}) {
     if (!session || !runtime) return false;
     const run = connection.state?.runs[task.runId];
     const project = connection.state?.projects[task.projectId];
     const options = { terminal, projectPath: run?.imported ? project?.path : undefined, boardColumn: connection.panel.viewColumn };
     if (session.agent !== 'codex') return this.sessions.open(session, runtime, options);
+    // An outside client can start a turn between a board refresh and a launch or retry.
+    if (retrying || (!session.owned && (terminal || this.prefersCodexTerminal() ||
+        session.launcher === 'codex-desktop' || vscode.extensions.getExtension('openai.chatgpt')))) {
+      const { sessions } = await this.runner.call('board', { projectId: connection.projectId }, 3000);
+      session = sessions[`codex:${session.id}`];
+      if (!session) return false;
+    }
     if (session.owned && project) {
       await this.openTaskCodexSession(project, 'worker-session', { taskKey: task.key, sessionId: session.id, terminal }, run?.worktree);
       return true;
     }
-    const sessionKey = `codex:${session.id}`;
     const opened = await this.openCodexSession(session, runtime, {
-      ...options, label: 'Codex Session', retry: async (terminalChoice = terminal) => {
-        const currentRuntime = await this.runner.health();
-        if (!currentRuntime) return false;
-        // The original client may start a turn while the recovery dialog is open.
-        const { sessions } = await this.runner.call('board', { projectId: connection.projectId }, 3000);
-        return this.openNativeSession(connection, task, sessions[sessionKey], currentRuntime, terminalChoice);
-      }
+      ...options, label: 'Codex Session', retry: async (terminalChoice = terminal) =>
+        this.openNativeSession(connection, task, session, await this.runner.health(), { terminal: terminalChoice, retrying: true })
     });
     return opened !== false;
   }

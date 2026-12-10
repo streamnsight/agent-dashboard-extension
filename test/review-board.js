@@ -38,7 +38,8 @@ test('review shows the current blocker and only offers approval for human review
     reviewerSessions: { reviewer: 'dedicated-review-thread' },
     sessions: { 'codex:planning': { status: 'idle', input: { question: blocked.planning } } },
     running: 0, waiting: 1, available: 1, settings: { maxConcurrent: 1 }, details: {
-      discovered: { importedReview: { blocker, canPrepare: true } },
+      discovered: { session: { id: 'discovered', agent: 'codex', launcher: 'codex-vscode', status: 'unknown' },
+        importedReview: { blocker, canPrepare: true } },
       input: { requests: [{ id: 'question', type: 'question', text: blocked.input,
         questions: [{ id: 'branch', text: blocked.input, options: ['pilot', 'main'] }] }] }
     } };
@@ -55,6 +56,10 @@ test('review shows the current blocker and only offers approval for human review
         const dialog = page.getByRole('dialog', { name: title });
         await dialog.getByText(key === 'discovered' ? blocker : reason, { exact: true }).first().waitFor();
         await dialog.getByRole('button', { name: action, exact: true }).waitFor();
+        if (key === 'discovered') {
+          await dialog.getByRole('button', { name: 'Open Session', exact: true }).waitFor();
+          assert.equal(await dialog.getByRole('button', { name: 'Open in Terminal', exact: true }).count(), 0);
+        }
         if (key === 'manual') {
           assert.equal(await dialog.getByText(reason, { exact: true }).count(), 1);
           await dialog.getByText('go test ./... · passed · All packages passed.').waitFor();

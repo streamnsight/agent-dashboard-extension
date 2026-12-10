@@ -23,9 +23,10 @@ function supportsClaudeWorktreeLinks(version) {
   return major > 2 || (major === 2 && (minor > 1 || (minor === 1 && patch >= 300)));
 }
 
-function outsideCodexLive(session) {
+function outsideCodexMayBeLive(session, { planning } = {}) {
+  const savedPlanningChat = planning && !session.fromHook;
   return ['active', 'waiting'].includes(session.status) || !!session.input?.question ||
-    (session.fromHook && session.status === 'unknown');
+    (!savedPlanningChat && !['idle', 'done', 'failed'].includes(session.status));
 }
 
 class Sessions {
@@ -51,7 +52,7 @@ class Sessions {
 
   async open(session, runtime, options = {}) {
     if (!session?.id) return false;
-    const live = session.agent === 'codex' ? outsideCodexLive(session) : ['active', 'waiting'].includes(session.status);
+    const live = session.agent === 'codex' ? outsideCodexMayBeLive(session, options) : ['active', 'waiting'].includes(session.status);
     let cwd = session.cwd;
     if (options.planning && !options.sidebar) {
       const key = `${session.agent}:${session.id}`;
@@ -95,12 +96,9 @@ class Sessions {
         const uri = vscode.Uri.parse(`codex://threads/${encodeURIComponent(session.id)}`);
         if (await vscode.env.openExternal(uri)) return true;
       }
-      // Commencing a second client for an outside live Codex CLI thread can contend with the original.
+      // A second client can contend with an outside thread whose activity is live or unconfirmed.
       if (live || options.sidebar) return false;
-      if (options.terminal || ['done', 'failed', 'idle'].includes(session.status) || (options.planning && !session.fromHook)) {
-        return this.codexTerminal(session, runtime.codex, options);
-      }
-      return false;
+      return this.codexTerminal(session, runtime.codex, options);
     }
     if (session.agent === 'claude') {
       if (session.launcher === 'claude-new') {
@@ -139,8 +137,8 @@ class Sessions {
     return false;
   }
 
-  canOpenCodexTerminal(session) {
-    return session.owned || session.launcher === 'codex-daemon' || !outsideCodexLive(session);
+  canOpenCodexTerminal(session, options) {
+    return session.owned || session.launcher === 'codex-daemon' || !outsideCodexMayBeLive(session, options);
   }
 
   async sharedCodex(runtime) {

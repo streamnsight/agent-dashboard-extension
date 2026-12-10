@@ -759,10 +759,11 @@ function renderDetails(task, run, details) {
   const live = ['active', 'waiting'].includes(session?.status) || !!session?.input?.question ||
     (session?.fromHook && session.status === 'unknown');
   const managedCodex = run?.agent === 'codex' && !run.imported;
+  const savedCodexIDE = session?.launcher === 'codex-vscode' && ['idle', 'done', 'failed'].includes(session.status);
   if (openPlanning) actions.append(button('Open Planning Chat', () => send('planning', { projectId: task.projectId })));
   if (reviewer) actions.append(button('Open Review Session', () => send('reviewSession', { taskKey: task.key, sessionId: reviewer })));
   if (run?.sessionId || task.reviewKind === 'trust') actions.append(button(task.reviewKind === 'trust' ? 'Open Claude Code to Trust Worktree' : 'Open Session', () => send('session', { taskKey: task.key }), 'primary'));
-  if ((managedCodex && run.sessionId) || (session?.launcher === 'codex-vscode' && !live)) {
+  if ((managedCodex && run.sessionId) || (savedCodexIDE && !live)) {
     actions.append(button('Open in Terminal', () => send('session', { taskKey: task.key, terminal: true })));
   }
   if (run?.worktree) actions.append(
