@@ -557,6 +557,10 @@ func projectReviewHold(state State, task *Task, run *Run, project *Project) (rea
 	if !managedFinishedReview(task, run) || project == nil {
 		return "", false
 	}
+	var publishPauseReason string
+	if project.Paused && project.HoldNewStarts {
+		publishPauseReason = projectPausedReason + " after Publish Plan. Select Run to resume review."
+	}
 	if ticket := project.reviewForTask(task.Key); ticket != nil {
 		reviewer := state.Sessions[sessionKey(CodexAgent, ticket.Turn.SessionID)]
 		if reviewer != nil {
@@ -569,7 +573,7 @@ func projectReviewHold(state State, task *Task, run *Run, project *Project) (rea
 		}
 		if ticket.Turn.Phase == finishedReviewQueued || ticket.Turn.Phase == coordinationReserved {
 			if project.Paused {
-				return projectPausedReason + " · Waiting for the reviewer", false
+				return firstNonempty(publishPauseReason, projectPausedReason+" · Waiting for the reviewer"), false
 			}
 			if ticket.Turn.Phase == finishedReviewQueued {
 				return "", false // The board displays the current capacity or provider hold.
@@ -614,5 +618,5 @@ func projectReviewHold(state State, task *Task, run *Run, project *Project) (rea
 		}
 		return review.Reason, !review.Dedicated && review.Status != projectReviewWorker
 	}
-	return "", false
+	return publishPauseReason, false
 }

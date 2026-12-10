@@ -151,3 +151,51 @@ func TestPublishHoldLetsAnActiveCodexWorkerContinue(t *testing.T) {
 		t.Fatal("Run did not dispatch the next task alongside the original session")
 	}
 }
+
+func TestPublishPlanExplainsQueuedReviewUntilRun(t *testing.T) {
+	ctx := context.Background()
+	engine, fixture, project, _, run, commit := reviewWorkerFixture(t, "auto_review", "pilot")
+	api := localAPI{engine: engine}
+	plan := filepath.Join(project.Path, "PLAN.md")
+	original, err := os.ReadFile(plan)
+	must(t, err)
+	publish := func(heading string) {
+		t.Helper()
+		markdown := "# " + heading + "\n\n" + string(original)
+		write(t, plan, markdown)
+		_, err := api.invoke(ctx, apiRequest{Action: "publish", ProjectID: project.ID, Revision: revisionOf([]byte(markdown))})
+		must(t, err)
+		runCycle(t, engine)
+	}
+	checkBoards := func(paused bool, stage, reason, reviewerID string) {
+		t.Helper()
+		for _, scope := range []string{"", project.ID} {
+			board, err := engine.Board(ctx, scope)
+			must(t, err)
+			current, card := board.Projects[project.ID], board.Tasks[run.TaskKey]
+			if current.Paused != paused || current.HoldNewStarts != paused || (reviewerID == "" && current.ReviewTurn != nil) ||
+				card.Status != Review || card.RunID != run.ID || board.ReviewStage[run.TaskKey] != stage ||
+				board.Blocked[run.TaskKey] != reason || board.ReviewerSessions[run.TaskKey] != reviewerID {
+				t.Errorf("scope %q has pause %t/%t, stage %q, reason %q, and reviewer %q", scope, current.Paused, current.HoldNewStarts,
+					board.ReviewStage[run.TaskKey], board.Blocked[run.TaskKey], board.ReviewerSessions[run.TaskKey])
+			}
+		}
+	}
+
+	publish("Notes for the next revision")
+	checkBoards(true, "queued", "Project paused after Publish Plan. Select Run to resume review.", "")
+	paused := false
+	_, err = api.invoke(ctx, apiRequest{Action: "projectRunState", ProjectID: project.ID, Paused: &paused})
+	must(t, err)
+	runCycle(t, engine)
+	reviewer := requireReviewTurn(t, engine, project, run)
+	if reviewer.Result.RunID != run.ID || reviewer.Result.Commit != commit || len(fixture.prompts(reviewer.Turn.SessionID)) != 1 {
+		t.Fatal("Run did not send the original result to its reviewer once")
+	}
+	checkBoards(false, "checking", "The reviewer is checking the worker result", reviewer.Turn.SessionID)
+
+	const question = "Which result should the reviewer use?"
+	fixture.finish(t, reviewer.Turn.SessionID, blockingInputMarker+"\n"+question, 0)
+	publish("Notes while the reviewer is waiting")
+	checkBoards(true, "decision", question, reviewer.Turn.SessionID)
+}
