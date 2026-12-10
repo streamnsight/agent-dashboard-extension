@@ -21,7 +21,7 @@ const { reviewFixtureTurn } = require('./fixtures/review-turn');
 const root = path.join(__dirname, '..');
 const task = (id, title) => `\n### ${id} ${title}\n\nCheck the published work.\n\n#### Acceptance criteria\n\n- The fixture result is verified.\n`;
 
-test('both boards publish the exact revision and honor the project run state', { timeout: 120_000 }, async t => {
+test('both boards review task changes and issues and publish the exact revision with the selected run state', { timeout: 120_000 }, async t => {
   const temp = process.platform === 'win32' ? os.tmpdir() : '/tmp';
   const directory = await fs.realpath(await fs.mkdtemp(path.join(temp, 'ade-publication-')));
   const environment = {
@@ -77,11 +77,15 @@ test('both boards publish the exact revision and honor the project run state', {
   const run = (state, id) => state.runs[state.tasks[taskKey(id)]?.runId];
   const ready = (state, id) => run(state, id)?.phase === 'active';
 
-  // Run the extension's message handler with a browser standing in for VS Code's webview host.
+  // Run the extension with a browser standing in for VS Code's webview host.
   const extensionFile = require.resolve('../extension/extension');
   const extensionRequire = createRequire(extensionFile);
   const loadDashboard = compileFunction(await fs.readFile(extensionFile, 'utf8') + '\nreturn Dashboard;', ['require', 'module'], { filename: extensionFile });
-  const Dashboard = loadDashboard(name => ['vscode', './sessions'].includes(name) ? {} : extensionRequire(name), { exports: {} });
+  const modules = {
+    vscode: { ViewColumn: { One: 1 }, workspace: { workspaceFolders: [{ uri: { scheme: 'file', fsPath: repo } }] } },
+    './sessions': {}
+  };
+  const Dashboard = loadDashboard(name => modules[name] ?? extensionRequire(name), { exports: {} });
   const dashboard = Object.assign(Object.create(Dashboard.prototype), { runner, panels: new Map() });
   const errors = [];
   const context = await browser.newContext();
@@ -89,7 +93,7 @@ test('both boards publish the exact revision and honor the project run state', {
   for (const projectId of ['', project.id]) {
     const page = await context.newPage();
     const webview = { postMessage: message => page.evaluate(data => window.dispatchEvent(new MessageEvent('message', { data })), message) };
-    const connection = { projectId, panel: { webview } };
+    const connection = { projectId, panel: { webview, reveal() {} } };
     dashboard.panels.set(projectId, connection);
     page.on('pageerror', error => errors.push(error));
     await loadBoard(page, undefined, projectId, message => dashboard.onMessage(connection, message).catch(error => errors.push(error)));
@@ -104,6 +108,22 @@ test('both boards publish the exact revision and honor the project run state', {
     await control(page, 'Review Plan').click();
     await preview(page).waitFor();
     return preview(page);
+  };
+  const checkReview = async (count, scenario) => {
+    await refresh();
+    for (const [scope, page] of [['Global Board', global], ['Project Board', scoped]]) {
+      const review = page.locator('.column.review');
+      assert.equal(await control(review, 'Review Plan').count(), count, `${scope} Review Plan cards ${scenario}`);
+      assert.equal(await review.locator('.column-count').textContent(), String(count), `${scope} Review count ${scenario}`);
+    }
+    await control(global, `Collapse ${project.name}`).click();
+    assert.equal(await global.locator('.collapsed-counts .review').textContent(), `Review ${count}`, `Collapsed Review count ${scenario}`);
+    await control(global, `Expand ${project.name}`).click();
+  };
+  const checkPublishDisabled = async dialog => {
+    for (const action of ['Publish Plan', 'Publish and Start Working']) {
+      assert.ok(await control(dialog, action).isDisabled());
+    }
   };
   const save = async (page, action, paused) => {
     const { revision } = await runner.call('preview', { projectId: project.id });
@@ -128,9 +148,46 @@ test('both boards publish the exact revision and honor the project run state', {
   assert.equal(paused.tasks[taskKey('FLOW-01')].status, 'todo');
   assert.deepEqual(paused.runs, {});
 
-  const start = '# Start the reviewed plan\n\n' + draft;
+  const notes = '# Updated planning notes\n\n' + draft;
+  await fs.writeFile(filename, notes);
+  await checkReview(0, 'after editing planning notes');
+  await dashboard.checkPlan();
+  const checked = preview(scoped);
+  const noChanges = checked.getByText('This draft has no card changes.', { exact: true });
+  await noChanges.waitFor();
+  await checkPublishDisabled(checked);
+
+  const start = notes.replace('Ready for review', 'Updated task for review');
   await fs.writeFile(filename, start);
-  await open(global);
+  await checkReview(1, 'after editing a task');
+  await checked.locator('.plan-changes li').filter({ hasText: 'FLOW-01 Updated task for review' }).getByText('Change', { exact: true }).waitFor();
+  await fs.writeFile(filename, notes);
+  await checkReview(0, 'after reverting the task edit');
+  await noChanges.waitFor();
+
+  await fs.writeFile(filename, notes + '\n## Tasks\n');
+  await checkReview(1, 'with a validation issue and no task changes');
+  await checked.getByText(/Line \d+ · Use one Tasks section per project\./).waitFor();
+  assert.equal(await checked.locator('.plan-changes li').count(), 0);
+  assert.ok(await control(checked, 'Repair with Planning Chat').isEnabled());
+  await checkPublishDisabled(checked);
+
+  const intake = notes + task('FLOW-00', 'Queued from the saved draft');
+  await fs.writeFile(filename, intake);
+  await checkReview(1, 'before single-card intake');
+  const receipt = execFileSync(process.execPath, [path.join(root, 'scripts/queue-task.js'), 'FLOW-00'], { cwd: repo, encoding: 'utf8' });
+  assert.match(receipt, /FLOW-00 is on the board\./);
+  await checkReview(0, 'after single-card intake');
+  await noChanges.waitFor();
+  await checkPublishDisabled(checked);
+  await control(checked, 'Close details').click();
+  for (const page of pages) await control(page.locator('.column.todo'), 'Queued from the saved draft').waitFor();
+
+  await fs.writeFile(filename, notes);
+  await checkReview(1, 'after removing the intake task');
+  await fs.writeFile(filename, start);
+  const changes = await open(global);
+  await changes.locator('.plan-changes li').filter({ hasText: 'FLOW-00 Queued from the saved draft' }).getByText('Remove', { exact: true }).waitFor();
   await save(global, 'Publish and Start Working', false);
   const active = await until(async () => {
     const state = await getBoard();

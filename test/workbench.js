@@ -577,10 +577,15 @@ async function verifyReviewRecoveryWorkbench(runner, first, second, socket) {
     await control(project, site, 'Run').click();
     await showOnBoth('review', 'Waiting for reviewer', 'Waiting for a reviewer slot');
     const plan = path.join(site.path, 'PLAN.md');
-    await fs.writeFile(plan, `# Updated review plan\n\n${await fs.readFile(plan, 'utf8')}`);
+    const heldTaskID = 'HOLD-01';
+    const heldTitle = 'Review the follow-up separately';
+    const holdReason = 'Wait for follow-up approval.';
+    await fs.appendFile(plan, `\n### ${heldTaskID} ${heldTitle}\n\n- Hold: ${holdReason}\n`);
     const { revision } = await runner.call('preview', { projectId: site.id });
     const preview = await checkPlan(global, site.name);
-    await preview.getByText('This draft has no card changes.', { exact: true }).waitFor();
+    const addition = preview.locator('.plan-changes li').filter({ hasText: `${heldTaskID} ${heldTitle}` });
+    await addition.getByText('Add', { exact: true }).waitFor();
+    await addition.getByText(holdReason, { exact: true }).waitFor();
     await preview.getByRole('button', { name: 'Publish Plan', exact: true }).click();
     await preview.waitFor({ state: 'hidden' });
     for (const view of [global, project]) await control(view, site, 'Pause').waitFor();
@@ -588,6 +593,10 @@ async function verifyReviewRecoveryWorkbench(runner, first, second, socket) {
     assert.equal(published.projects[site.id].paused, false);
     assert.equal(published.plans[site.id].publishedRevision, revision);
     assert.equal(published.tasks[key].runId, run.id);
+    const held = published.tasks[`${site.id}:${heldTaskID}`];
+    assert.equal(held.status, 'todo');
+    assert.equal(held.runId, undefined);
+    assert.equal(published.blocked[held.key], holdReason);
     await showOnBoth('review', 'Waiting for reviewer', 'Waiting for a reviewer slot');
     await runner.call('settings', { settings: { maxConcurrent: 2 } });
     await showOnBoth('review', 'Repairing merge conflict', /tracked\.txt/);
