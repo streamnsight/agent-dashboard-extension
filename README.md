@@ -100,7 +100,7 @@ Use a directory controlled by your account when setting `AGENT_DASHBOARD_DATA_DI
 
 ## Build and test
 
-Use Go 1.23 or newer, Node.js 22 or newer, and a native C compiler for SQLite. Use the Apple command-line developer tools on macOS, GCC on Linux, or x64 MinGW-w64 GCC on Windows. CI uses Go 1.26 and Node.js 24, with the UCRT64 MinGW-w64 toolchain on Windows. Linux packaging uses `musl-gcc` from `musl-tools` to build a static runner. Install dependencies with `npm ci`, then choose tests based on the change.
+Use Go 1.23 or newer, Node.js 22 or newer, and a native C compiler for SQLite. Use the Apple command-line developer tools on macOS, GCC on Linux, or x64 MinGW-w64 GCC on Windows. CI uses Go 1.26 and Node.js 24, with the UCRT64 MinGW-w64 toolchain on Windows. Linux packaging uses `musl-gcc` from `musl-tools` to build a static runner. Install dependencies with `npm ci`, then choose tests based on the change. Run workbench checks offscreen with isolated profiles and use `VSCODE_EXECUTABLE_PATH` to select a test executable when needed.
 
 | Change | Command | Coverage |
 | --- | --- | --- |
@@ -109,10 +109,10 @@ Use Go 1.23 or newer, Node.js 22 or newer, and a native C compiler for SQLite. U
 | Local runner portability | `npm run test:local-runner` | Independent extension clients, private endpoint access, Git and agent paths with spaces, and SQLite history after restart. Run on each target OS. |
 | Board routing | `npm run build`, then `npm run test:vscode:launcher` | Isolated VS Code windows check Activity Bar scope, window and tab reuse, and pinned-chat routing with a Codex sidebar fixture. |
 | Codex chat intake | `npm run build`, then `npm run test:vscode -- --chat-intake` | An isolated macOS VS Code profile checks intake, card provenance, skill setup, and the adoption link. |
-| Project Run and Pause | `npm run build`, then `npm run test:vscode -- --project-run` | Both boards share project state and one worker slot across runner and editor restarts. On macOS, set `VSCODE_EXECUTABLE_PATH` to the dedicated Desktop 2 test app. |
-| Review recovery | `npm run package`, then `npm run test:vscode -- --review-recovery dist/agent-dashboard-<platform>.vsix` | The installed boards show reviewer activity and repairs across two projects. The fixture restarts the runner during review and after the Git update, and tests native input and required sign-off. On macOS, use the dedicated Desktop 2 test app. |
-| Plan review and publication | `npm run package`, then `npm run test:vscode -- --plan-review dist/agent-dashboard-<platform>.vsix` | Both boards follow external saves for new and adopted plans. The installed extension checks stale previews, held starts, Run, and immediate publication. On macOS, use the dedicated Desktop 2 test app. |
-| Project agent limit | `npm run build`, then `npm run test:vscode -- --project-agent-limit` | Native User, Workspace, and folder settings, clearing an override, and persistence with VS Code closed. On macOS, use the dedicated Desktop 2 test app. |
+| Project Run and Pause | `npm run build`, then `npm run test:vscode -- --project-run` | Both boards share project state and one worker slot across runner and editor restarts. |
+| Review recovery | `npm run package`, then `npm run test:vscode -- --review-recovery dist/agent-dashboard-<platform>.vsix` | The installed boards show reviewer activity and repairs across two projects. The fixture restarts the runner during review and after the Git update, and tests native input and required sign-off. |
+| Plan review and publication | `npm run package`, then `npm run test:vscode -- --plan-review dist/agent-dashboard-<platform>.vsix` | Both boards follow external saves for new and adopted plans. The installed extension checks stale previews, held starts, Run, and immediate publication. |
+| Project agent limit | `npm run build`, then `npm run test:vscode -- --project-agent-limit` | Native User, Workspace, and folder settings, clearing an override, and persistence with VS Code closed. |
 | Installed desktop package | `npm run test:vscode:package -- dist/agent-dashboard-<platform>.vsix` | A clean VS Code profile installs the VSIX and opens the board with the packaged runner, Git, and a native Claude fixture. The runner has only Git on its search path. |
 | Board workflow or extension-to-runner integration | `npm run build`, then `npm run test:vscode` | The macOS pilot's two-window startup and publish, review, and reconnect workflow across master, project, and worktree windows. |
 | Finished work review policy | `npm run build`, then `npm run test:vscode -- --review-policy` | Native User and project settings, runner restart, manual and automatic approval, pending input, repair, and successor dispatch. |

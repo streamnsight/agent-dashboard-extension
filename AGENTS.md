@@ -12,13 +12,13 @@
 
 ## Local releases
 
-- Bring completed, verified features into `main` promptly through the project's merge workflow.
-- After each feature reaches `main`, build a new versioned VSIX and install it in the local VS Code extension. Verify that the editor connects to the matching runner. Follow the Desktop 2 instructions for visible checks.
+- When a card reaches **Done**, check that its accepted integration commit is on local `main`. Merge verified changes that are ready for release and run the full suite on the merge candidate.
+- After each feature reaches `main`, build and install a new versioned VSIX and verify that the editor connects to the matching runner.
 
-## Windowed tests on this Mac
+## Workbench validation
 
-- Run visible VS Code tests on Desktop 2. Use `VSCODE_EXECUTABLE_PATH` to select the separate VS Code Insiders test copy in the registered checkout's `.vscode-test` cache.
-- Confirm the test app's Dock assignment and that it opens on Desktop 2 without switching the active Desktop. Run terminal checks while the Desktop 2 setup is pending.
+- Run automated workbench checks in an isolated, offscreen VS Code environment. Use `VSCODE_EXECUTABLE_PATH` to select the test executable when needed.
+- Use focused runner and board fixtures to complete reviews. Keep test windows out of the active desktop and record any remaining interactive platform coverage separately. This policy supersedes the earlier Desktop 2 instructions on published cards.
 
 
 ## License instructions
