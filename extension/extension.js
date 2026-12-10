@@ -769,7 +769,8 @@ class Dashboard {
 
   async planningInstructions(directory) {
     const guide = await fs.readFile(path.join(this.context.extensionPath, 'templates', 'AGENTS.md'), 'utf8');
-    return directory ? `Use ${JSON.stringify(path.join(directory, 'PLAN.md'))} as the project plan.\n\n${guide}` : guide;
+    return directory ? `The registered project folder is ${JSON.stringify(directory)}.\n` +
+      `Use ${JSON.stringify(path.join(directory, 'PLAN.md'))} as the project plan.\n\n${guide}` : guide;
   }
 
   async showPlanningInstructions(project) {

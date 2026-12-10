@@ -4,6 +4,7 @@
 package dashboard
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"errors"
@@ -35,6 +36,7 @@ type planSummary struct {
 	ChangeCount       int    `json:"changeCount"`
 	IssueCount        int    `json:"issueCount"`
 	NeedsReview       bool   `json:"needsReview"`
+	Empty             bool   `json:"empty,omitempty"`
 }
 
 func (s *Store) Register(ctx context.Context, dir, agent string) (Project, error) {
@@ -153,6 +155,10 @@ func (s *Store) Preview(ctx context.Context, projectID string) (PlanPreview, err
 
 func readDraft(project *Project) (Draft, error) {
 	markdown, err := os.ReadFile(filepath.Join(project.Path, "PLAN.md"))
+	if project.Revision == "" && (errors.Is(err, os.ErrNotExist) || err == nil && len(bytes.TrimSpace(markdown)) == 0) {
+		// A project awaiting its first draft has no plan to repair or publish.
+		return Draft{Revision: revisionOf(markdown), Tasks: []TaskSpec{}, Issues: []PlanIssue{}}, nil
+	}
 	if err != nil {
 		return Draft{}, err
 	}

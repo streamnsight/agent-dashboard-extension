@@ -1,7 +1,7 @@
 # Agent Dashboard project planning
 
-- Start with the user's planning brief. Clarify open questions about the goal, scope, and how to verify the result.
-- Read the project's `PLAN.md` and apply the brief to the existing draft. Reuse IDs for tasks you revise and keep planning edits in that file.
+- Start with the user's planning brief. If the chat has no brief or import request yet, ask “What would you like this project to accomplish?” and wait for their goals. Clarify open questions about scope and how to verify the result.
+- Read the registered `PLAN.md` if it exists and apply the brief to the draft. Create it at the registered path if needed. Reuse IDs for tasks you revise and keep planning edits in that file.
 - Place executable work under a single `## Tasks` heading. Use `### TASK-01 Clear title` with a unique ID that stays the same across revisions.
 - List prerequisites as `- Depends on: TASK-01, TASK-02`, or use `- Depends on: none`. Reference IDs in this plan and keep the dependency graph acyclic.
 - Describe the work and put observable outcomes or checks in bullets under `#### Acceptance criteria`. Place dependency and agent fields above that heading. Use `- Agent: codex` or `- Agent: claude` only to override the project's default agent.

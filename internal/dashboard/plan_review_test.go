@@ -18,29 +18,41 @@ func TestPlanReviewFollowsSavedDraft(t *testing.T) {
 	project := registerTestProject(t, store, filepath.Join(root, "app"), ClaudeAgent)
 	engine, _, _ := simulatedEngine(store)
 	plan := filepath.Join(project.Path, "PLAN.md")
-	check := func(markdown string, changes, issues int, needsReview bool) string {
+	check := func(markdown string, changes, issues int, empty, needsReview bool) string {
 		t.Helper()
+		preview, err := store.Preview(ctx, project.ID)
+		must(t, err)
+		if preview.NeedsReview != needsReview || len(preview.Changes) != changes || len(preview.Issues) != issues {
+			t.Fatalf("unexpected saved draft preview: %+v", preview)
+		}
 		for _, scope := range []string{"", project.ID} {
 			board, err := engine.Board(ctx, scope)
 			must(t, err)
 			summary := board.Plans[project.ID]
 			if summary.Revision != revisionOf([]byte(markdown)) || summary.NeedsReview != needsReview ||
-				summary.ChangeCount != changes || summary.IssueCount != issues {
+				summary.ChangeCount != changes || summary.IssueCount != issues || summary.Empty != empty {
 				t.Fatalf("unexpected saved draft on board %q: %+v", scope, summary)
 			}
 		}
 		return revisionOf([]byte(markdown))
 	}
-	check(DraftTemplate, 0, 0, false)
+	check(DraftTemplate, 0, 0, true, false)
+	must(t, os.Remove(plan))
+	check("", 0, 0, true, false)
+	if _, err := os.Stat(plan); !os.IsNotExist(err) {
+		t.Fatalf("checking a missing draft changed the plan: %v", err)
+	}
+	write(t, plan, " \n\t\n")
+	check(" \n\t\n", 0, 0, true, false)
 	draft := "## Tasks\n" + taskMarkdown("APP-01", "none", ClaudeAgent)
 	write(t, plan, draft)
-	revision := check(draft, 1, 0, true)
+	revision := check(draft, 1, 0, false, true)
 	if len(readState(t, store).Tasks) != 0 {
 		t.Fatal("an unpublished plan queued work")
 	}
 	invalid := strings.ReplaceAll(draft, "Depends on: none", "Depends on: APP-99")
 	write(t, plan, invalid)
-	invalidRevision := check(invalid, 1, 1, true)
+	invalidRevision := check(invalid, 1, 1, false, true)
 	if _, err := store.Publish(ctx, project.ID, revision, false); err == nil || !strings.Contains(err.Error(), "changed since preview") {
 		t.Fatalf("publishing the stale preview returned %v", err)
 	}
@@ -57,10 +69,10 @@ func TestPlanReviewFollowsSavedDraft(t *testing.T) {
 	write(t, plan, draft)
 	_, err := store.Publish(ctx, project.ID, revision, false)
 	must(t, err)
-	check(draft, 0, 0, false)
+	check(draft, 0, 0, false, false)
 	// Removing all tasks is a reviewable change to a published plan.
 	write(t, plan, "## Tasks\n")
-	check("## Tasks\n", 1, 0, true)
+	check("## Tasks\n", 1, 0, false, true)
 }
 
 func TestPublishRunChoiceSurvivesConcurrentSubmissions(t *testing.T) {

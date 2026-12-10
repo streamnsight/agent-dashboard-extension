@@ -84,17 +84,32 @@ if (args[0] === '--version') {
   const cwd = fs.realpathSync(process.cwd());
   const sessions = inventory();
   if (sessions.some(session => session.sessionId === sessionId)) throw new Error('A saved planning session was started again.');
-  sessions.push({ sessionId, cwd, name: 'Test planning chat', kind: 'interactive', status: 'idle', startedAt: Date.now() });
-  saveInventory(sessions);
   const append = args.indexOf('--append-system-prompt');
   const instructions = append < 0 ? undefined : args[append + 1];
+  sessions.push({ sessionId, cwd, name: 'Test planning chat', kind: 'interactive', status: 'idle', startedAt: Date.now(), instructions });
+  saveInventory(sessions);
   fs.writeFileSync(stateFile + '.planning-started', JSON.stringify({ sessionId, cwd, instructions }));
 } else if (args[0] === '--resume') {
   if (planningTerminal && fs.existsSync(stateFile + '.planning-fail-resume')) process.exit(23);
-  const session = inventory().find(entry => entry.sessionId === args[1]);
+  if (args.includes('--append-system-prompt')) throw new Error('The saved planning chat already received its instructions.');
+  const sessions = inventory();
+  const session = sessions.find(entry => entry.sessionId === args[1]);
   if (!session) throw new Error('The planning chat ID is missing.');
   fs.writeFileSync(stateFile + '.planning-resumed', JSON.stringify({ sessionId: args[1], cwd: fs.realpathSync(process.cwd()) }));
-  if (args.includes('--print')) draftPlan(session, fs.readFileSync(0, 'utf8'));
+  if (args.includes('--print')) {
+    const request = fs.readFileSync(0, 'utf8');
+    if (session.instructions && request === 'Plan a sample task for this test project.') {
+      const destination = /^Use (".+") as the project plan\.$/m.exec(session.instructions);
+      if (!destination || !session.instructions.includes('What would you like this project to accomplish?')) {
+        throw new Error('The planning chat needs its registered plan path and opening question.');
+      }
+      fs.writeFileSync(JSON.parse(destination[1]), '# Test project\n\n## Tasks\n\n### TEST-01 Sample task\n\nDraft text.\n\n#### Acceptance criteria\n\n- The test passes.\n');
+      session.brief = request;
+      saveInventory(sessions);
+    } else {
+      draftPlan(session, request);
+    }
+  }
 } else {
   throw new Error('Unexpected command in the Claude test fixture.');
 }

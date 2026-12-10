@@ -606,7 +606,8 @@ func (e *Engine) Board(ctx context.Context, projectID string) (Board, error) {
 			if draft, err := readDraft(project); err == nil {
 				preview := previewPlan(state, project, draft)
 				board.Plans[id] = planSummary{Revision: draft.Revision, PublishedRevision: project.Revision,
-					ChangeCount: len(preview.Changes), IssueCount: len(draft.Issues), NeedsReview: preview.NeedsReview}
+					ChangeCount: len(preview.Changes), IssueCount: len(draft.Issues), NeedsReview: preview.NeedsReview,
+					Empty: project.Revision == "" && len(draft.Tasks) == 0 && len(draft.Issues) == 0}
 			}
 		}
 		if project.Paused && !project.HoldNewStarts && project.coordinationTurn() != nil {

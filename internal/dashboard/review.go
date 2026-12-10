@@ -36,6 +36,12 @@ func (e *Engine) Planning(ctx context.Context, projectID, agent, id, instruction
 						return current, nil
 					}
 				}
+				// A closed session may have saved turns before it appeared in Agent View.
+				if len(claudeTranscript(*session)) != 0 {
+					saved := *session
+					saved.Launcher, saved.Status = "claude-interactive", SessionIdle
+					return saved, nil
+				}
 			}
 			return *session, nil
 		}

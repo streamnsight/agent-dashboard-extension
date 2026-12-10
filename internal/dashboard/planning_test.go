@@ -117,3 +117,36 @@ func TestPlanningChoicesLeaveAmbiguousWorktreeUnassigned(t *testing.T) {
 		}
 	}
 }
+
+func TestClaudePlanningReusesPinBeforeAndAfterSavingHistory(t *testing.T) {
+	ctx := context.Background()
+	store, root := testStore(t)
+	project, err := store.Register(ctx, root, ClaudeAgent)
+	must(t, err)
+	profile := t.TempDir()
+	t.Setenv("CLAUDE_CONFIG_DIR", profile)
+	engine, _, _ := simulatedEngine(store)
+	first, err := engine.Planning(ctx, project.ID, "", "", "Planning guide", false)
+	must(t, err)
+	retried, err := engine.Planning(ctx, project.ID, "", "", "Planning guide", false)
+	must(t, err)
+	if first.ID == "" || first.Launcher != "claude-new" || first != retried {
+		t.Fatalf("retrying an unopened Claude chat should reuse its allocated ID: %+v, %+v", first, retried)
+	}
+
+	history := filepath.Join(profile, "projects", claudeDirectorySeparator.ReplaceAllString(project.Path, "-"), first.ID+".jsonl")
+	must(t, os.MkdirAll(filepath.Dir(history), 0o700))
+	const brief = `{"type":"user","message":{"content":"Build an export for the project"}}` + "\n"
+	write(t, history, brief)
+	restarted, _, claude := simulatedEngine(store)
+	resumed, err := restarted.Planning(ctx, project.ID, "", "", "Planning guide", false)
+	must(t, err)
+	if resumed.ID != first.ID || resumed.CWD != first.CWD || resumed.Launcher != "claude-interactive" || resumed.Status != SessionIdle || claude.starts != 0 {
+		t.Fatalf("a saved conversation should resume even when absent from Agent View: %+v", resumed)
+	}
+	contents, err := os.ReadFile(history)
+	must(t, err)
+	if string(contents) != brief {
+		t.Fatal("reopening the chat changed its transcript")
+	}
+}

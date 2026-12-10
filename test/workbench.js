@@ -1432,9 +1432,17 @@ async function verifyPlanReviewWorkbench(runner, first, second) {
     const sitePlan = path.join(first, 'PLAN.md');
     const { frame: projectBoard } = await openProject(site, projectPage);
     assert.equal(await card(global, site).count(), 0, 'the starter plan does not need review');
-    await fs.writeFile(sitePlan, draft);
+    for (const frame of [global, projectBoard]) assert.match(await control(frame, site, 'Planning Chat').getAttribute('class'), /\bprimary\b/);
+    const brief = 'Plan a sample task for this test project.';
+    const fixture = path.join(path.dirname(planningReceiptFile('resumed')), 'claude-fixture');
+    execFileSync(fixture, ['--resume', site.planningSession, '--print'], { cwd: site.path, input: brief });
+    assert.equal(await fs.readFile(sitePlan, 'utf8'), draft);
     await verifyCard(global, site, 1);
     await verifyCard(projectBoard, site, 1);
+    await verifyPlanningButton(projectBoard, runner, site, site.path, 'resumed', projectPage);
+    const inventory = JSON.parse(await fs.readFile(process.env.AGENT_DASHBOARD_TEST_CLAUDE_STATE, 'utf8'));
+    const planning = inventory.filter(session => session.sessionId === site.planningSession);
+    assert.deepEqual(planning.map(session => session.brief), [brief]);
     await control(global, site, `Collapse ${site.name}`).click();
     await lane(global, site.name).locator('.collapsed-counts').getByText('Review 1', { exact: true }).waitFor();
     await control(global, site, `Expand ${site.name}`).click();
@@ -2058,8 +2066,10 @@ async function verifyNewProjectPlanning(runner, browser, page, frame, folder) {
   assert.equal(planning.sessionId, site.planningSession);
   assert.equal(planning.cwd, await fs.realpath(folder));
   const guide = planning.instructions;
-  assert.ok(guide.includes(path.join(site.path, 'PLAN.md')));
-  for (const text of ['## Tasks', 'Depends on: TASK-01', '#### Acceptance criteria', 'Review Plan', 'Publish Plan', 'Publish and Start Working']) {
+  assert.ok(guide.includes(JSON.stringify(site.path)));
+  assert.ok(guide.includes(JSON.stringify(path.join(site.path, 'PLAN.md'))));
+  for (const text of ['What would you like this project to accomplish?', '## Tasks', 'Depends on: TASK-01',
+    '#### Acceptance criteria', 'Review Plan', 'Publish Plan', 'Publish and Start Working']) {
     assert.ok(guide.includes(text), `the planning guide includes ${text}`);
   }
   await page.bringToFront();
@@ -2081,6 +2091,12 @@ async function verifyAdoptionImport(runner, browser, page, folder) {
   let preview = await adoptFolder(browser, page, folder, 'Tool planning chat');
   const project = await runner.call('resolveProject', { path: folder });
   assert.equal(project.planningSession, '6d7a1ef8-f05a-481a-aa30-7f81180bf57a');
+  await clearPlanningReceipt('resumed');
+  await preview.getByRole('button', { name: 'Planning Chat', exact: true }).click();
+  const owner = await projectWindow(browser, folder, page, planningStartupTimeout);
+  const opened = await planningReceipt('resumed', owner);
+  assert.deepEqual(opened, { sessionId: project.planningSession, cwd: project.path });
+  await page.bringToFront();
   const retry = await preview.getByRole('button', { name: 'Import with Planning Chat' }).elementHandle();
   preview = await draftInSelectedChat(browser, page, project, preview, 'Import with Planning Chat');
   const { frame } = await findBoard(browser, page, '');
@@ -2228,8 +2244,9 @@ async function verifyPlanningReopen(runner, first) {
 }
 
 async function verifyPlanningChatFailure(runner, first, runtime) {
+  const plan = path.join(first, 'PLAN.md');
+  await fs.writeFile(plan, '');
   const project = await runner.call('register', { path: first, agent: 'codex' });
-  const pinned = await runner.call('planning', { projectId: project.id });
   const browser = await connectWorkbench();
   const plans = frame => lane(frame, project.name).getByRole('button', { name: 'Planning Chat', exact: true });
   const receipt = process.env.AGENT_DASHBOARD_TEST_PLANNING_RESUME;
@@ -2237,10 +2254,16 @@ async function verifyPlanningChatFailure(runner, first, runtime) {
   try {
     await vscode.commands.executeCommand('agentDashboard.openGlobalBoard');
     const { page, frame } = await findBoard(browser);
+    assert.match(await plans(frame).getAttribute('class'), /\bprimary\b/);
+    assert.equal(await lane(frame, project.name).getByRole('button', { name: 'Review Plan', exact: true }).count(), 0);
     await plans(frame).click();
     const target = await projectWindow(browser, project.path, page);
+    await target.getByRole('tab', { name: /^Planning Instructions\.md\b/ }).waitFor();
     const failure = target.getByRole('dialog').filter({ hasText: 'Could not open Planning Chat.' });
     await failure.getByText('The Codex terminal exited during startup (exit code 1).', { exact: true }).waitFor();
+    const board = await runner.call('board', { projectId: project.id });
+    const pinned = board.sessions[`codex:${board.projects[project.id].planningSession}`];
+    assert.ok(pinned?.owned);
     await failure.getByRole('button', { name: 'Retry', exact: true }).click();
     await until(async () => (await launches()).length === 2, 'retry did not start the same Planning Chat');
     const resume = { args: ['resume', '--remote', `unix://${runtime.codexSocket}`, pinned.id], cwd: project.path };
@@ -2256,6 +2279,7 @@ async function verifyPlanningChatFailure(runner, first, runtime) {
     await target.locator('.editor-group-container.active .tab.active').getByText(pinned.title, { exact: true }).waitFor();
     assert.deepEqual(await launches(), [resume, resume]);
     assert.equal((await runner.call('resolveProject', { path: first })).planningSession, pinned.id);
+    assert.equal(await fs.readFile(plan, 'utf8'), '');
   } finally {
     await browser.close();
   }
