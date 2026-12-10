@@ -413,14 +413,9 @@ func (c *Codex) threadSession(thread codexThread, known Session) Session {
 			result.activeTime.start = last.StartedAt * 1000
 			result.activeTime.end = last.CompletedAt * 1000
 		}
-		if finished {
-			if result.Managed && result.Owned && thread.Status.Type != "active" && result.taskStatus() != SessionWaiting &&
-				!known.turnFinished(last.ID) && last.ID != "" {
-				result.rememberActivityEvent(last.ID, "")
-			}
-			if result.activeTime.status == "" && thread.Status.Type != "active" && result.taskStatus() != SessionWaiting {
-				result.activeTime.status, result.activeTime.end = SessionDone, last.CompletedAt*1000
-			}
+		if finished && result.Managed && result.Owned && thread.Status.Type != "active" && result.taskStatus() != SessionWaiting &&
+			!known.turnFinished(last.ID) && last.ID != "" {
+			result.rememberActivityEvent(last.ID, "")
 		}
 		if result.Status == SessionIdle || result.Status == SessionUnknown {
 			switch last.Status {
@@ -442,10 +437,6 @@ func (c *Codex) threadSession(thread codexThread, known Session) Session {
 			if !keepTurn {
 				result.TurnID, result.TurnInterrupted = last.ID, last.Status == "interrupted"
 				result.Input = replayCodexInput(known.Input, last)
-			} else if liveStatus && last.ID != known.TurnID && known.taskStatus() == SessionActive && result.taskStatus() == SessionActive {
-				// An older turn's transcript offers timestamps for that turn.
-				// A live transition, such as a resume, can update the current turn.
-				result.activeTime.timestampsOnly = true
 			}
 		} else if known.Input.pending() && result.Owned {
 			result.Input = replayCodexInput(known.Input, last)
@@ -457,11 +448,25 @@ func (c *Codex) threadSession(thread codexThread, known Session) Session {
 				}
 			}
 		}
+		// Resolve saved input before deciding how the transcript ends timing.
+		if finished && result.activeTime.status == "" && result.taskStatus() != SessionWaiting {
+			switch {
+			case thread.Status.Type != "active":
+				result.activeTime.status, result.activeTime.end = SessionDone, last.CompletedAt*1000
+			case result.Managed && result.Owned && last.ID != "" && last.ID == result.TurnID:
+				// The thread is active, but its identified turn has ended.
+				// Timing can start again when the next turn is identified.
+				if !result.turnFinished(last.ID) {
+					result.rememberActivityEvent(last.ID, "")
+				}
+				result.activeTime.status = SessionDone
+			}
+		}
 	}
 	if thread.Status.Type == "idle" && result.taskStatus() == SessionActive && result.activeTime.status == "" {
 		result.activeTime.status = SessionIdle
 	}
-	if thread.Status.Type == "notLoaded" && result.activeTime.status == "" {
+	if thread.Status.Type == "notLoaded" && result.activeTime.status == "" && result.taskStatus() != SessionWaiting {
 		result.activeTime.status = SessionUnknown
 	}
 	return result

@@ -341,11 +341,12 @@ func activeTimeInventoryFixture(t *testing.T) (*Store, int64, func(int64, string
 
 func TestActiveTimeLiveWaitUsesCurrentTurnWithOlderTranscript(t *testing.T) {
 	for _, scenario := range []struct {
-		name       string
-		priorKnown bool
+		name                string
+		priorKnown, restart bool
 	}{
 		{name: "seen prior completion", priorKnown: true},
 		{name: "unseen prior completion"},
+		{name: "restart after live confirmation", priorKnown: true, restart: true},
 	} {
 		t.Run(scenario.name, func(t *testing.T) {
 			store, base, observe := activeTimeInventoryFixture(t)
@@ -366,11 +367,27 @@ func TestActiveTimeLiveWaitUsesCurrentTurnWithOlderTranscript(t *testing.T) {
 				t.Fatalf("live wait should close the current turn despite the prior transcript: session=%+v timing=%+v", session, log)
 			}
 			observe(12, "active", prior)
+			observe(14, "active", prior)
+			observe(14, "active", prior)
+			observe(13, "active", prior)
 			resumed := readState(t, store)
 			current := resumed.Sessions["codex:thread"]
 			open := resumed.Runs["attempt"].ActiveTime[workerTime].Open
-			if current.taskStatus() != SessionActive || current.TurnID != work.ID || open == nil || open.Start != (base+12)*1_000 {
-				t.Fatalf("live resume should open the current turn at receipt: session=%+v timing=%+v", current, open)
+			interval := activeInterval{(base + 12) * 1_000, (base + 14) * 1_000}
+			if current.taskStatus() != SessionActive || current.TurnID != work.ID || open == nil || *open != interval {
+				t.Fatalf("resumed timing = %+v for turn %q, want %v for %q", open, current.TurnID, interval, work.ID)
+			}
+			if scenario.restart {
+				must(t, store.Close())
+				reopened, err := OpenStore(store.dataDir)
+				must(t, err)
+				t.Cleanup(func() { _ = reopened.Close() })
+				log = readState(t, reopened).Runs["attempt"].ActiveTime[workerTime]
+				want = append(want, interval)
+				if log.Open != nil || !reflect.DeepEqual(log.Intervals, want) {
+					t.Fatalf("restart should retain the confirmed 6000 ms: got %+v, want %v", log, want)
+				}
+				return
 			}
 			work.Status, work.CompletedAt = "completed", base+15
 			observe(17, "idle", work)
@@ -431,6 +448,28 @@ func TestActiveTimeFirstWaitHistorySurvivesContinuation(t *testing.T) {
 	}
 }
 
+func TestActiveTimeLiveStatusDoesNotExtendItsSavedCompletedTurn(t *testing.T) {
+	store, base, observe := activeTimeInventoryFixture(t)
+	work := codexTurn{ID: "work", Status: "inProgress", StartedAt: base}
+	observe(1, "active", work)
+	work.Status, work.CompletedAt = "completed", base+5
+	// The thread is active again, while its last saved turn is the work
+	// that was already measured. Its completion still closes that interval.
+	observe(8, "active", work)
+	observe(9, "active", work)
+	log := readState(t, store).Runs["attempt"].ActiveTime[workerTime]
+	want := []activeInterval{{base * 1_000, (base + 5) * 1_000}}
+	if log == nil || log.Open != nil || !reflect.DeepEqual(log.Intervals, want) {
+		t.Fatalf("saved completion should close the measured turn: got %+v, want %v", log, want)
+	}
+	next := codexTurn{ID: "next", Status: "inProgress", StartedAt: base + 9}
+	observe(10, "active", next)
+	log = readState(t, store).Runs["attempt"].ActiveTime[workerTime]
+	if log.Open == nil || log.Turn != next.ID || log.Open.Start != (base+9)*1_000 || !reflect.DeepEqual(log.Intervals, want) {
+		t.Fatalf("the newly identified turn should open its own span: %+v", log)
+	}
+}
+
 func checkActiveTimeAfterWait(t *testing.T, store *Store, runID, role string, want activeInterval) {
 	t.Helper()
 	check := func(current *Store) {
@@ -446,6 +485,27 @@ func checkActiveTimeAfterWait(t *testing.T, store *Store, runID, role string, wa
 	must(t, err)
 	t.Cleanup(func() { _ = reopened.Close() })
 	check(reopened)
+}
+
+func TestActiveTimeRecognizesSavedBlockingQuestion(t *testing.T) {
+	for _, status := range []string{"idle", "notLoaded"} {
+		t.Run(status, func(t *testing.T) {
+			store, base, observe := activeTimeInventoryFixture(t)
+			question := codexTurn{ID: "question", Status: "completed", StartedAt: base, CompletedAt: base + 3,
+				Items: []json.RawMessage{json.RawMessage(`{"id":"message","type":"agentMessage","phase":"final_answer","text":"[[dashboard:needs-input]]\nProceed?"}`)}}
+			observe(4, status, question)
+			waiting := readState(t, store)
+			session, run := waiting.Sessions["codex:thread"], waiting.Runs["attempt"]
+			if session.taskStatus() != SessionWaiting || !session.Input.pending() || !run.ActiveTimeMissing[workerTime] || run.ActiveTime[workerTime] != nil {
+				t.Fatalf("the recovered question should mark the unmeasured wait: session=%+v run=%+v", session, run)
+			}
+			next := codexTurn{ID: "continuation", Status: "inProgress", StartedAt: base + 12}
+			observe(13, "active", next)
+			next.Status, next.CompletedAt = "completed", base+15
+			observe(16, "idle", next)
+			checkActiveTimeAfterWait(t, store, "attempt", workerTime, activeInterval{(base + 12) * 1_000, (base + 15) * 1_000})
+		})
+	}
 }
 
 func TestActiveTimeTracksFirstWaitForClaudeAndDiscoveredCodex(t *testing.T) {
@@ -832,11 +892,11 @@ func TestActiveTimeUsesSavedEndAfterConfirmationLoss(t *testing.T) {
 				t.Helper()
 				codex.event(client, rpcMessage{Method: method, Params: json.RawMessage(raw)})
 			}
-			inventory := func(turn codexTurn) {
+			inventory := func(status string, turn codexTurn) {
 				t.Helper()
 				known := *readState(t, store).Sessions["codex:thread"]
 				thread := codexThread{ID: known.ID, Turns: []codexTurn{turn}}
-				thread.Status.Type = "active"
+				thread.Status.Type = status
 				must(t, NewEngine(store, ProviderConfig{}).applySnapshot(ctx, providerSnapshot{
 					agent: CodexAgent, sessions: []Session{codex.threadSession(thread, known)},
 				}))
@@ -857,7 +917,7 @@ func TestActiveTimeUsesSavedEndAfterConfirmationLoss(t *testing.T) {
 				must(t, NewEngine(store, ProviderConfig{}).applySnapshot(ctx, providerSnapshot{agent: CodexAgent, started: nowMillis()}))
 			default:
 				time.Sleep(2 * time.Millisecond)
-				inventory(codexTurn{ID: "next", Status: "inProgress"})
+				inventory("active", codexTurn{ID: "next", Status: "inProgress"})
 			}
 
 			before := readState(t, store).Runs["attempt"].ActiveTime[workerTime]
@@ -871,7 +931,9 @@ func TestActiveTimeUsesSavedEndAfterConfirmationLoss(t *testing.T) {
 
 			completion := fmt.Sprintf(`{"threadId":"thread","turn":{"id":"first","status":"completed","completedAt":%d}}`, start+5)
 			if cause == "older saved inventory" {
-				inventory(codexTurn{ID: "first", Status: "completed", StartedAt: start, CompletedAt: start + 5})
+				// This reply describes the older turn alone. A live active
+				// snapshot can also confirm current work while refining history.
+				inventory("idle", codexTurn{ID: "first", Status: "completed", StartedAt: start, CompletedAt: start + 5})
 			} else {
 				notify("turn/completed", completion)
 			}
