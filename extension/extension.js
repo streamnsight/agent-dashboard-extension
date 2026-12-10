@@ -927,27 +927,43 @@ class Dashboard {
     if (!cwd || !await fs.stat(cwd).then(info => info.isDirectory(), () => false)) {
       throw new Error(`Restore the original Claude Code working directory${session.cwd ? ` (${session.cwd})` : ''}, then reopen session ${session.id}.`);
     }
-    if (await this.projectWindowRoot() === cwd) return this.sessions.open({ ...session, cwd }, runtime, options);
-    await this.runner.queueWindowOpen('claude-session', cwd, {
+    const request = {
       id: session.id, terminal: options.terminal,
       planningProjectId: options.planningProjectId, draft: options.draft
-    });
+    };
+    if (await this.projectWindowRoot() === cwd) {
+      const refreshSession = async () => (await this.resolveClaudeSession(cwd, request)).session;
+      const current = options.terminal ? await refreshSession() : { ...session, cwd };
+      return this.sessions.open(current, runtime, { ...options, refreshSession });
+    }
+    await this.runner.queueWindowOpen('claude-session', cwd, request);
     await this.openFolder(cwd);
   }
 
-  async resumeClaudeSession(root, request) {
-    const runtime = await this.runner.health();
-    if (!runtime) throw new Error('Start the runner, then reopen the Claude Code session.');
+  async resolveClaudeSession(root, request) {
     const { sessions, projects } = await this.runner.call('board');
     const session = sessions[`claude:${request.id}`] || Object.values(sessions).find(candidate =>
       candidate.agent === 'claude' && candidate.launcher === 'claude-background' && candidate.token === request.id);
     if (!session?.cwd || await fs.realpath(session.cwd).catch(() => undefined) !== root) {
       throw new Error(`Claude Code session ${request.id} is unavailable in this folder. Reopen it from the board.`);
     }
-    if (request.planningProjectId && projects[request.planningProjectId]?.planningSession !== session.id) {
+    const project = projects[request.planningProjectId];
+    if (request.planningProjectId && (project?.planningAgent !== session.agent || project.planningSession !== session.id)) {
       throw new Error('The Planning Chat pin changed. Reopen Planning Chat from the board.');
     }
-    const opened = await this.sessions.open({ ...session, cwd: root }, runtime, { terminal: request.terminal });
+    return { session: { ...session, cwd: root }, project };
+  }
+
+  async resumeClaudeSession(root, request) {
+    const runtime = await this.runner.health();
+    if (!runtime) throw new Error('Start the runner, then reopen the Claude Code session.');
+    const { session, project } = await this.resolveClaudeSession(root, request);
+    const options = { terminal: request.terminal, refreshSession: async () => (await this.resolveClaudeSession(root, request)).session };
+    if (project) {
+      options.planning = true;
+      options.planningInstructions = await this.planningInstructions(project.path);
+    }
+    const opened = await this.sessions.open(session, runtime, options);
     if (opened && request.draft) this.planningOpened(session, true, true);
   }
 

@@ -171,6 +171,7 @@ test('Claude board and Planning Chat opens route the exact session to its worktr
   const { dashboard, project, calls } = planningWindow();
   const cwd = path.dirname(project.path);
   const session = { agent: 'claude', id: 'original', cwd, status: 'idle' };
+  dashboard.planningInstructions = async directory => `Use ${directory} for planning.`;
   Object.assign(project, { planningAgent: session.agent, planningSession: session.id });
   const originalCall = dashboard.runner.call;
   dashboard.runner.call = async (method, params) => {
@@ -195,13 +196,21 @@ test('Claude board and Planning Chat opens route the exact session to its worktr
   ]);
   assert.equal(calls.some(([name]) => name === 'terminal'), false);
   dashboard.runner.takeWindowOpen = async () => requests.shift();
-  dashboard.sessions.open = async (selected, runtime, options) => {
+  dashboard.sessions.open = async (selected, runtime, { refreshSession, ...options }) => {
     assert.deepEqual(selected, session);
-    calls.push(['claude', selected.id, options.terminal]);
+    assert.deepEqual(await refreshSession(), session);
+    if (options.planning) {
+      project.planningSession = 'replacement';
+      await assert.rejects(refreshSession(), /Planning Chat pin changed/);
+    }
+    calls.push(['claude', selected.id, options]);
     return true;
   };
   while (requests.length) await dashboard.resumeWindowOpen('claude-session', cwd);
-  assert.equal(calls.filter(([name]) => name === 'claude').length, 3);
+  assert.deepEqual(calls.filter(([name]) => name === 'claude').map(([, , options]) => options), [
+    { terminal: false }, { terminal: false },
+    { terminal: false, planning: true, planningInstructions: `Use ${project.path} for planning.` }
+  ]);
 });
 
 test('a selected window reload reopens the exact pin when the sidebar bridge is ready', async t => {

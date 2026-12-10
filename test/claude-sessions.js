@@ -124,11 +124,17 @@ async function verifyClaudeSessions(runner, first, worktree) {
     console.log('A waiting managed job kept its original token, working directory, transcript, and pending request');
 
     await fs.rm(attach);
+    await openCard('project', 'Managed Claude fixture');
+    const jobAction = await terminalChoice(worker, /cannot attach to a live Agent View job/, attach);
     await changeInventory(stateFile, rows => rows.splice(rows.findIndex(row => row.sessionId === job.id), 1));
     await until(async () => {
       const session = await workerSession();
       return session?.agentViewMissing && !session.pid;
     }, 'the runner did not observe the job leaving Agent View');
+    await jobAction.click();
+    assert.deepEqual(await closedTerminalReceipt(resumed, job.id), { sessionId: job.id, cwd: job.cwd });
+    await fs.rm(resumed);
+    console.log('The visible terminal action resumed the saved UUID after the waiting job left Agent View');
     await openCard('project', 'Managed Claude fixture');
     if (native) {
       await expectChat(worker, jobPrompt);
@@ -141,17 +147,38 @@ async function verifyClaudeSessions(runner, first, worktree) {
     await assert.rejects(fs.access(attach), { code: 'ENOENT' });
     await assert.rejects(fs.access(`${attach}.closed`), { code: 'ENOENT' });
     assert.equal(await fs.readFile(history, 'utf8'), original);
+
+    const latePin = await runner.call('planning', { projectId: project.id, agent: 'claude', replace: true });
+    await fs.rm(started);
+    await fs.rm(resumed, { force: true });
+    await planningButton(await projectBoard()).click();
+    const pinAction = await terminalChoice(owner, native ? /assigns its own ID/ : /Install or enable/, started);
+    await saveHistory(latePin.id, latePin.cwd, 'The reserved chat was saved while the terminal action was visible');
+    await changeInventory(stateFile, rows => rows.push({
+      sessionId: latePin.id, cwd: latePin.cwd, name: 'Test planning chat', kind: 'interactive', status: 'idle'
+    }));
+    await pinAction.click();
+    assert.deepEqual(await closedTerminalReceipt(resumed, latePin.id), {
+      sessionId: latePin.id, cwd: latePin.cwd, instructions: kickoff.instructions
+    });
+    await assert.rejects(fs.access(started), { code: 'ENOENT' });
+    assert.equal((await runner.call('resolveProject', { path: first })).planningSession, latePin.id);
+    console.log('The visible terminal action resumed the newly saved Planning Chat UUID with its original guide');
   } finally {
     await browser.close();
   }
 }
 
 async function chooseTerminal(page, explanation, filename) {
+  await (await terminalChoice(page, explanation, filename)).click();
+}
+
+async function terminalChoice(page, explanation, filename) {
   const toast = page.locator('.notification-toast').filter({ hasText: explanation });
   const action = toast.getByRole('button', { name: 'Open in Terminal', exact: true });
   await action.waitFor();
   await assert.rejects(fs.access(filename), { code: 'ENOENT' });
-  await action.click();
+  return action;
 }
 
 async function expectChat(page, prompt) {

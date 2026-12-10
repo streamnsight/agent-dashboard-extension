@@ -201,7 +201,10 @@ async function claudeWindow(t, { installed = true, history = true, choice, failL
       terminals,
       tabGroups: { activeTabGroup: { viewColumn: 1 } },
       onDidCloseTerminal: () => ({ dispose() {} }),
-      async showWarningMessage(...args) { calls.push(['warning', ...args]); return choice; },
+      async showWarningMessage(...args) {
+        calls.push(['warning', ...args]);
+        return typeof choice === 'function' ? choice() : choice;
+      },
       createTerminal(options) {
         calls.push(['terminal', options.cwd, options.shellArgs]);
         const terminal = { creationOptions: options, show: () => calls.push(['show']) };
@@ -269,6 +272,34 @@ test('a stopped Agent View job resumes the saved UUID in the terminal', async t 
   assert.deepEqual(calls[1], ['terminal', chat.cwd, ['--resume', chat.id, '--permission-mode', 'manual']]);
   assert.equal(terminals[0].creationOptions.env.CLAUDE_CONFIG_DIR, config);
   assert.equal(terminals[0].creationOptions.env.CLAUDE_CODE_PROJECT_DIR_NAME, 'job_history');
+});
+
+test('a terminal choice after an Agent View job exits resumes its UUID', async t => {
+  let current;
+  const { launcher, chat, calls } = await claudeWindow(t, { choice: () => {
+    current = { ...current, pid: 0, agentViewMissing: true };
+    return 'Open in Terminal';
+  } });
+  const job = { ...chat, launcher: 'claude-background', status: 'waiting', token: chat.id.slice(0, 8), pid: 1234 };
+  current = job;
+  assert.equal(await launcher.open(job, claudeRuntime, { refreshSession: async () => current }), true);
+  assert.match(calls[0][1], /live Agent View job/);
+  assert.deepEqual(calls[1], ['terminal', chat.cwd, ['--resume', chat.id, '--permission-mode', 'manual']]);
+});
+
+test('a terminal choice after a Planning Chat is saved resumes its UUID with the guide', async t => {
+  const { launcher, chat, calls, config } = await claudeWindow(t, { history: false, choice: async () => {
+    const directory = path.join(config, 'projects', chat.cwd.replace(/[^a-zA-Z0-9]/g, '-'));
+    await fs.mkdir(directory, { recursive: true });
+    await fs.writeFile(path.join(directory, `${chat.id}.jsonl`), '{"type":"user"}\n');
+    return 'Open in Terminal';
+  } });
+  const pin = { ...chat, launcher: 'claude-new', status: 'unknown' };
+  const planningInstructions = 'Use the registered project plan.';
+  assert.equal(await launcher.open(pin, claudeRuntime, { planning: true, planningInstructions }), true);
+  assert.match(calls[0][1], /assigns its own ID/);
+  assert.deepEqual(calls[1], ['terminal', chat.cwd,
+    ['--resume', chat.id, '--permission-mode', 'manual', '--append-system-prompt', planningInstructions]]);
 });
 
 test('an unknown Claude job opens its saved UUID only after Agent View confirms it is absent', async t => {

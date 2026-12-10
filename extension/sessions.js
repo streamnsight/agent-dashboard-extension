@@ -127,6 +127,8 @@ class Sessions {
     const saved = canOpenHistory && await this.hasClaudeHistory(session, historyEnv);
     // A terminal can save the reserved chat and exit between Agent View polls.
     const fresh = reserved && !saved && !await this.hasClaudeHistory(session, process.env);
+    // Claude can rebuild its system prompt after compaction or when snapshots are disabled.
+    const planningGuide = !live && options.planning && session.planningGuidePending && options.planningInstructions;
     let reason;
     if (background && live) {
       reason = 'The Claude Code chat panel cannot attach to a live Agent View job. Open in Terminal to attach to the original job and see any pending requests.';
@@ -138,6 +140,8 @@ class Sessions {
       reason = 'Install or enable the official Claude Code extension in this workspace to open saved chats in its chat panel.';
     } else if (fresh) {
       reason = 'The Claude Code extension assigns its own ID to new chats. Open in Terminal to start the reserved Planning Chat with its pinned ID and planning instructions.';
+    } else if (planningGuide) {
+      reason = 'Open in Terminal to resume the pinned Planning Chat with its planning instructions. The Claude Code chat panel cannot pass those instructions on resume.';
     } else {
       // The extension can start a fresh conversation if the requested history is missing.
       if (saved) {
@@ -166,11 +170,16 @@ class Sessions {
     if (!options.terminal) {
       const action = await vscode.window.showWarningMessage(reason, 'Open in Terminal');
       if (action !== 'Open in Terminal') return;
+      const current = options.refreshSession ? await options.refreshSession() : session;
+      // Keep the guide if the reserved Planning Chat was saved while the warning was open.
+      const terminalSession = fresh && options.planning ? { ...current, planningGuidePending: true } : current;
+      return this.openClaude(terminalSession, runtime, { ...options, terminal: true });
     }
 
     const args = useAttach ? ['attach', terminalId] :
       [fresh ? '--session-id' : '--resume', session.id, '--permission-mode', 'manual'];
-    if (fresh && options.planningInstructions) args.push('--append-system-prompt', options.planningInstructions);
+    const instructions = fresh ? options.planningInstructions : planningGuide;
+    if (instructions) args.push('--append-system-prompt', instructions);
     return this.terminal({ ...session, id: terminalKey }, runtime.claude, args, undefined, saved ? historyEnv : undefined);
   }
 

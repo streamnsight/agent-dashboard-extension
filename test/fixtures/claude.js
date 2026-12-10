@@ -103,7 +103,9 @@ if (args[0] === '--version') {
   if (!session && (args.includes('--print') || !transcript || !fs.existsSync(transcript))) {
     throw new Error('The Claude chat ID and its saved transcript are missing.');
   }
-  fs.writeFileSync(stateFile + '.planning-resumed', JSON.stringify({ sessionId: args[1], cwd }));
+  const append = args.indexOf('--append-system-prompt');
+  const instructions = append < 0 ? undefined : args[append + 1];
+  fs.writeFileSync(stateFile + '.planning-resumed', JSON.stringify({ sessionId: args[1], cwd, instructions }));
   if (args.includes('--print')) draftPlan(session, fs.readFileSync(0, 'utf8'));
 } else {
   throw new Error('Unexpected command in the Claude test fixture.');
