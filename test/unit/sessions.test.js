@@ -15,9 +15,13 @@ const { compileFunction } = require('node:vm');
 const filename = require.resolve('../../extension/sessions');
 const loadSessions = compileFunction(readFileSync(filename, 'utf8'), ['require', 'module'], { filename });
 
-function createLauncher(vscode) {
+function createLauncher(vscode, execFile) {
   const module = { exports: {} };
-  loadSessions(name => name === 'vscode' ? vscode : require(name), module);
+  loadSessions(name => {
+    if (name === 'vscode') return vscode;
+    if (name === 'node:child_process' && execFile) return { execFile };
+    return require(name);
+  }, module);
   return new module.exports.Sessions({ subscriptions: [] });
 }
 
@@ -186,7 +190,7 @@ function claudeMessage(sessionId, cwd) {
   return JSON.stringify({ type: 'user', sessionId, cwd, message: { role: 'user', content: 'Original fixture message' } });
 }
 
-async function claudeWindow(t, { installed = true, history = true, choice, failLink = false, longDirectory = false, projectDirectory } = {}) {
+async function claudeWindow(t, { installed = true, history = true, choice, failLink = false, longDirectory = false, projectDirectory, execFile } = {}) {
   const config = await fs.mkdtemp(path.join(os.tmpdir(), 'dashboard-claude-'));
   t.after(() => fs.rm(config, { force: true, recursive: true }));
   const root = await fs.realpath(config);
@@ -223,7 +227,7 @@ async function claudeWindow(t, { installed = true, history = true, choice, failL
     env: { uriScheme: 'vscode-insiders', asExternalUri: async uri => `${uri}&windowId=3` },
     ViewColumn: { Beside: -2 }
   };
-  return { launcher: createLauncher(vscode), chat: { id: claudeId, agent: 'claude', cwd, status: 'idle' }, calls, terminals, config, vscode };
+  return { launcher: createLauncher(vscode, execFile), chat: { id: claudeId, agent: 'claude', cwd, status: 'idle' }, calls, terminals, config, vscode };
 }
 
 test('Claude saved sessions and stopped managed jobs open by full ID in the native chat', async t => {
@@ -372,20 +376,24 @@ test('an unknown Claude job opens its saved UUID only after Agent View confirms 
 });
 
 test('a live foreground terminal keeps its request, and a live Claude editor chat uses its exact saved ID', async t => {
-  const { launcher, chat, calls } = await claudeWindow(t, { choice: 'Open in Terminal' });
+  const { launcher, chat, calls } = await claudeWindow(t, {
+    choice: 'Open in Terminal', execFile: (file, args, options, done) => done(null, { stdout: `${process.pid}\n` })
+  });
   assert.equal(await launcher.open({ ...chat, launcher: 'claude-interactive', pid: 123 }, claudeRuntime, { terminal: true }), undefined);
   assert.match(calls[0][1], /original Claude Code terminal/);
   assert.equal(calls[0].length, 2);
-  assert.equal(await launcher.open({ ...chat, launcher: 'claude-vscode', status: 'waiting' }, claudeRuntime), true);
+  assert.equal(await launcher.open({ ...chat, launcher: 'claude-vscode', pid: 456, status: 'waiting' }, claudeRuntime), true);
   assert.deepEqual(calls[1], ['vscode.open', `vscode-insiders://anthropic.claude-code/open?session=${claudeId}&windowId=3`]);
 });
 
-test('a live Claude editor session outside the current workspace or received in a folder handoff keeps its original window', async t => {
-  const { launcher, chat, calls, vscode } = await claudeWindow(t);
+test('a shared workspace folder does not authorize opening another window’s live Claude editor', async t => {
+  const { launcher, chat, calls, vscode } = await claudeWindow(t, {
+    execFile: (file, args, options, done) => done(null, { stdout: `${process.ppid}\n` })
+  });
   const waiting = { ...chat, launcher: 'claude-vscode', pid: 123, status: 'waiting' };
-  assert.equal(await launcher.open(waiting, claudeRuntime, { fromWindowOpen: true }), undefined);
-  vscode.workspace.workspaceFolders[0].uri.fsPath = path.join(chat.cwd, 'another-folder');
   assert.equal(await launcher.open(waiting, claudeRuntime), undefined);
+  assert.equal(await launcher.open({ ...waiting, pid: undefined }, claudeRuntime, { planning: true }), undefined);
+  vscode.workspace.workspaceFolders[0].uri.fsPath = path.join(chat.cwd, 'another-folder');
   assert.equal(await launcher.open({ ...waiting, pid: 0, status: 'idle' }, claudeRuntime), false);
   assert.equal(calls.length, 2);
   for (const [kind, message, ...actions] of calls) {

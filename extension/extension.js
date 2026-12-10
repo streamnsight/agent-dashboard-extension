@@ -575,7 +575,7 @@ class Dashboard {
       return this.showProjectBoard(project, request.taskKey);
     }
     if (kind === 'claude-session') return this.resumeClaudeSession(root, request);
-    await this.showPlanning({ path: root }, { ...request, fromWindowOpen: true });
+    await this.showPlanning({ path: root }, request);
   }
 
   watchProjectPreferences() {
@@ -693,8 +693,7 @@ class Dashboard {
       }
       const options = { planning: true, terminal, planningInstructions: instructions };
       const opened = session.agent === 'claude'
-        ? await this.openClaudeSession(session, runtime, { ...options, planningProjectId: project.id, draft: Boolean(draftRequest),
-          fromWindowOpen: request.fromWindowOpen })
+        ? await this.openClaudeSession(session, runtime, { ...options, planningProjectId: project.id, draft: Boolean(draftRequest) })
         : await this.sessions.open(session, runtime, { ...options,
           onLaunchFailure: reason => this.guard(() => this.planningLaunchError(reason, retry)) });
       if (opened !== undefined) this.planningOpened(session, opened, draftRequest);
@@ -967,8 +966,7 @@ class Dashboard {
     const runtime = await this.runner.health();
     if (!runtime) throw new Error('Start the runner, then reopen the Claude Code session.');
     const { session, project } = await this.resolveClaudeSession(root, request);
-    const options = { terminal: request.terminal, fromWindowOpen: true,
-      refreshSession: async () => (await this.resolveClaudeSession(root, request)).session };
+    const options = { terminal: request.terminal, refreshSession: async () => (await this.resolveClaudeSession(root, request)).session };
     if (project) {
       options.planning = true;
       options.planningInstructions = await this.planningInstructions(project.path);

@@ -24,6 +24,20 @@ async function workspaceContains(directory) {
   return false;
 }
 
+async function ownsClaudeProcess(pid) {
+  if (!Number.isSafeInteger(pid) || pid <= 1) return false;
+  const options = { timeout: 2500, windowsHide: true };
+  try {
+    const { stdout } = process.platform === 'win32'
+      ? await run(path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
+        ['-NoProfile', '-NonInteractive', '-Command', `(Get-CimInstance Win32_Process -Filter "ProcessId = ${pid}").ParentProcessId`], options)
+      : await run('/bin/ps', ['-p', String(pid), '-o', 'ppid='], options);
+    return stdout.trim() === String(process.pid);
+  } catch {
+    return false;
+  }
+}
+
 const claudeExtension = 'anthropic.claude-code';
 const claudeSessionId = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 const claudeLocalCommand = /^<command-name>\/[^<\r\n]+<\/command-name>\s*<command-message>[^<]*<\/command-message>\s*<command-args>.*<\/command-args>$/s;
@@ -139,10 +153,13 @@ class Sessions {
     const background = session.launcher === 'claude-background';
     const live = session.pid > 0 || (!session.agentViewMissing &&
       (['active', 'waiting'].includes(session.status) || (session.status === 'unknown' && (background || session.fromHook))));
-    if (session.launcher === 'claude-vscode' && ((live && options.fromWindowOpen) || !await workspaceContains(session.cwd))) {
-      if (!live) return false;
-      void vscode.window.showWarningMessage(`Continue Claude Code session ${session.id} in its original VS Code window to keep its pending requests.`);
-      return;
+    if (session.launcher === 'claude-vscode') {
+      // Multiple windows can share a folder. Only the host that spawned the live process can reveal its panel.
+      if (live && !await ownsClaudeProcess(session.pid)) {
+        void vscode.window.showWarningMessage(`Continue Claude Code session ${session.id} in its original VS Code window to keep its pending requests.`);
+        return;
+      }
+      if (!live && !await workspaceContains(session.cwd)) return false;
     }
     const historyEnv = this.claudeHistoryEnvironment();
     const legacy = background && !claudeSessionId.test(session.id);

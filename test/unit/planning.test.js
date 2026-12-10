@@ -208,8 +208,8 @@ test('Claude board and Planning Chat opens route the exact session to its worktr
   };
   while (requests.length) await dashboard.resumeWindowOpen('claude-session', cwd);
   assert.deepEqual(calls.filter(([name]) => name === 'claude').map(([, , options]) => options), [
-    { terminal: false, fromWindowOpen: true }, { terminal: false, fromWindowOpen: true },
-    { terminal: false, fromWindowOpen: true, planning: true, planningInstructions: `Use ${project.path} for planning.` }
+    { terminal: false }, { terminal: false },
+    { terminal: false, planning: true, planningInstructions: `Use ${project.path} for planning.` }
   ]);
 });
 

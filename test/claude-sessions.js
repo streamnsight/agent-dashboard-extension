@@ -4,7 +4,9 @@
 'use strict';
 
 const assert = require('node:assert/strict');
+const { spawn } = require('node:child_process');
 const { randomUUID } = require('node:crypto');
+const { once } = require('node:events');
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const vscode = require('vscode');
@@ -225,13 +227,23 @@ async function verifyClaudeSessions(runner, first, worktree) {
     await assert.rejects(fs.access(started), { code: 'ENOENT' });
     assert.equal((await runner.call('resolveProject', { path: first })).planningSession, latePin.id);
     console.log('The visible terminal action resumed the newly saved Planning Chat UUID with its original guide');
-    if (native) await verifyLiveEditor(runner, project, browser, master, stateFile);
+    if (native) {
+      const child = spawn(process.execPath, ['-e', 'process.stdin.resume()'], {
+        env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' }, stdio: ['pipe', 'ignore', 'ignore'], windowsHide: true
+      });
+      try {
+        await once(child, 'spawn');
+        await verifyLiveEditor(runner, project, browser, master, stateFile, child.pid, projectBoard);
+      } finally {
+        child.stdin.end();
+      }
+    }
   } finally {
     await browser.close();
   }
 }
 
-async function verifyLiveEditor(runner, project, browser, page, stateFile) {
+async function verifyLiveEditor(runner, project, browser, page, stateFile, pid, projectBoard) {
   assert.equal(vscode.workspace.workspaceFolders.length, 2);
   const sessionId = randomUUID();
   const cwd = project.path;
@@ -240,7 +252,6 @@ async function verifyLiveEditor(runner, project, browser, page, stateFile) {
   const prompt = 'The original Claude editor conversation';
   const filename = await saveHistory(sessionId, cwd, prompt);
   const original = await fs.readFile(filename, 'utf8');
-  const pid = 314159;
   const directory = path.join(process.env.CLAUDE_CONFIG_DIR, 'sessions');
   await fs.mkdir(directory, { recursive: true });
   await fs.writeFile(path.join(directory, `${pid}.json`), JSON.stringify({ sessionId, pid, entrypoint: 'claude-vscode' }));
@@ -259,6 +270,21 @@ async function verifyLiveEditor(runner, project, browser, page, stateFile) {
   const windowCount = page.context().pages().length;
   for (const action of ['Open Session', 'Planning Chat']) {
     if (action === 'Planning Chat') await runner.call('planning', { projectId: project.id, sessionId, agent: 'claude', replace: true });
+    const other = await projectBoard();
+    const otherLane = lane(other, project.name);
+    const otherAction = action === 'Open Session'
+      ? otherLane.locator('article.card').filter({ hasText: name }).getByRole('button', { name, exact: true })
+      : otherLane.getByRole('button', { name: action, exact: true });
+    const editorTabs = other.page().locator('[id="workbench.parts.editor"]').getByRole('tab');
+    const tabCount = await editorTabs.count();
+    const warning = other.page().locator('.notification-toast').filter({ hasText: sessionId })
+      .getByText(/original VS Code window/);
+    await warning.waitFor({ state: 'hidden' });
+    await otherAction.click();
+    await warning.waitFor();
+    assert.equal(await editorTabs.count(), tabCount, `${action} opened an editor in the other window`);
+
+    await page.bringToFront();
     await vscode.commands.executeCommand('agentDashboard.openGlobalBoard');
     const { frame } = await findBoard(browser, page, '');
     const projectLane = lane(frame, project.name);
@@ -270,7 +296,7 @@ async function verifyLiveEditor(runner, project, browser, page, stateFile) {
     assert.equal((await session())?.reason, waitingFor);
     assert.equal(await fs.readFile(filename, 'utf8'), original);
   }
-  console.log('Open Session and Planning Chat revealed the original waiting Claude panel in the multi-root workspace');
+  console.log('Open Session and Planning Chat kept the waiting Claude panel in its original window, even with a shared folder');
 }
 
 async function chooseTerminal(page, explanation, filename) {
