@@ -434,9 +434,12 @@ func (c *Codex) threadSession(thread codexThread, known Session) Session {
 			}
 		}
 		if result.Managed && result.Owned {
-			// A thread failure applies to the live turn even if its saved
-			// transcript still ends with an earlier turn.
-			if !systemError || known.TurnID == "" || last.ID == known.TurnID {
+			liveWait := result.Status == SessionWaiting && (thread.Status.Type == "active" || result.activeTime.waitTurn != "")
+			olderTranscript := finished || last.ID == "" || known.supersededTurn(last.ID)
+			keepTurn := (liveWait && olderTranscript) || (systemError && known.TurnID != "" && last.ID != known.TurnID)
+			// A live wait or failure applies to the current turn. Saved times
+			// from earlier turns can still refine their own intervals.
+			if !keepTurn {
 				result.TurnID, result.TurnInterrupted = last.ID, last.Status == "interrupted"
 				result.Input = replayCodexInput(known.Input, last)
 			}

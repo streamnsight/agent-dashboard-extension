@@ -292,6 +292,16 @@ func TestActiveTimeSeparatesWorkerRepairAndReviewer(t *testing.T) {
 			t.Fatalf("%s = %+v, want %v", role, log, want)
 		}
 	}
+	change(func(state *State, run *Run) {
+		state.Projects["p"].ReviewTurn = &finishedReviewTurn{TaskKey: run.TaskKey, Result: projectReview{RunID: run.ID},
+			Turn: coordinationTurn{ID: "another-review", SessionID: "reviewer", Phase: coordinationSubmitted}}
+		observe(state, "reviewer", "another-review", SessionWaiting, 10_000)
+	})
+	after := readState(t, store).Runs["attempt"].ActiveTime
+	if after[workerTime].Incomplete || after[repairTime].Incomplete || !after[reviewerTime].Incomplete ||
+		!reflect.DeepEqual(after[reviewerTime].Intervals, run.ActiveTime[reviewerTime].Intervals) {
+		t.Fatalf("missing history should belong only to the reviewer: %+v", after)
+	}
 }
 
 func activeTimeCodexFixture(t *testing.T) (*Store, func() *Codex, *rpcSocket) {
@@ -310,6 +320,109 @@ func activeTimeCodexFixture(t *testing.T) (*Store, func() *Codex, *rpcSocket) {
 		return c
 	}
 	return store, createProvider, &rpcSocket{done: make(chan struct{})}
+}
+
+func activeTimeInventoryFixture(t *testing.T) (*Store, int64, func(int64, string, codexTurn, ...string)) {
+	t.Helper()
+	store, createProvider, _ := activeTimeCodexFixture(t)
+	engine, codex := NewEngine(store, ProviderConfig{}), createProvider()
+	base := time.Now().Unix() - 60
+	observe := func(offset int64, status string, turn codexTurn, flags ...string) {
+		t.Helper()
+		known := *readState(t, store).Sessions["codex:thread"]
+		thread := codexThread{ID: known.ID, UpdatedAt: base + offset, Turns: []codexTurn{turn}}
+		thread.Status.Type, thread.Status.Flags = status, flags
+		session := codex.threadSession(thread, known)
+		session.activeTime.at = (base + offset) * 1_000
+		must(t, engine.applySnapshot(context.Background(), providerSnapshot{agent: CodexAgent, sessions: []Session{session}}))
+	}
+	return store, base, observe
+}
+
+func TestActiveTimeLiveWaitUsesCurrentTurnWithOlderTranscript(t *testing.T) {
+	for _, scenario := range []struct {
+		name       string
+		priorKnown bool
+	}{
+		{name: "seen prior completion", priorKnown: true},
+		{name: "unseen prior completion"},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			store, base, observe := activeTimeInventoryFixture(t)
+			prior := codexTurn{ID: "prior", Status: "completed", StartedAt: base - 10, CompletedAt: base - 5}
+			if scenario.priorKnown {
+				observe(-2, "idle", prior)
+			}
+			work := codexTurn{ID: "work", Status: "inProgress", StartedAt: base}
+			observe(1, "active", work)
+			observe(4, "active", prior, "waitingOnUserInput")
+			observe(9, "active", prior, "waitingOnApproval")
+			waiting := readState(t, store)
+			session := waiting.Sessions["codex:thread"]
+			log := waiting.Runs["attempt"].ActiveTime[workerTime]
+			want := []activeInterval{{base * 1_000, (base + 4) * 1_000}}
+			if session.taskStatus() != SessionWaiting || session.TurnID != work.ID || log == nil || log.Open != nil || log.Incomplete ||
+				!reflect.DeepEqual(log.Intervals, want) {
+				t.Fatalf("live wait should close the current turn despite the prior transcript: session=%+v timing=%+v", session, log)
+			}
+			observe(12, "active", work)
+			work.Status, work.CompletedAt = "completed", base+15
+			observe(17, "idle", work)
+			log = readState(t, store).Runs["attempt"].ActiveTime[workerTime]
+			want = append(want, activeInterval{(base + 12) * 1_000, (base + 15) * 1_000})
+			if log.Open != nil || log.Incomplete || !reflect.DeepEqual(log.Intervals, want) {
+				t.Fatalf("timing after the wait = %+v, want exactly 7000 ms from %v", log, want)
+			}
+		})
+	}
+}
+
+func TestActiveTimeFirstWaitHistorySurvivesContinuation(t *testing.T) {
+	for _, scenario := range []struct {
+		name        string
+		earlierWork bool
+	}{
+		{name: "no earlier measurements"},
+		{name: "earlier measured turn", earlierWork: true},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			store, base, observe := activeTimeInventoryFixture(t)
+			var want []activeInterval
+			if scenario.earlierWork {
+				prior := codexTurn{ID: "prior", Status: "inProgress", StartedAt: base - 10}
+				observe(-9, "active", prior)
+				prior.Status, prior.CompletedAt = "completed", base-5
+				observe(-2, "idle", prior)
+				want = append(want, activeInterval{(base - 10) * 1_000, (base - 5) * 1_000})
+			}
+			question := codexTurn{ID: "question", Status: "inProgress", StartedAt: base}
+			observe(2, "active", question, "waitingOnUserInput")
+			waiting := readState(t, store).Runs["attempt"]
+			if log := waiting.ActiveTime[workerTime]; log == nil && !waiting.ActiveTimeMissing[workerTime] || log != nil && !log.Incomplete {
+				t.Fatalf("the first wait should record missing worker history: %+v", waiting)
+			}
+			question.Status, question.CompletedAt = "interrupted", base+5
+			observe(6, "idle", question)
+			continuation := codexTurn{ID: "continuation", Status: "inProgress", StartedAt: base + 9}
+			observe(10, "active", continuation)
+			continuation.Status, continuation.CompletedAt = "completed", base+12
+			observe(13, "idle", continuation)
+			want = append(want, activeInterval{(base + 9) * 1_000, (base + 12) * 1_000})
+			check := func(store *Store) {
+				t.Helper()
+				log := readState(t, store).Runs["attempt"].ActiveTime[workerTime]
+				if log == nil || !log.Incomplete || log.Open != nil || !reflect.DeepEqual(log.Intervals, want) {
+					t.Fatalf("timing after continuation = %+v, want %v marked incomplete", log, want)
+				}
+			}
+			check(store)
+			must(t, store.Close())
+			reopened, err := OpenStore(store.dataDir)
+			must(t, err)
+			t.Cleanup(func() { _ = reopened.Close() })
+			check(reopened)
+		})
+	}
 }
 
 func TestActiveTimeDoesNotBackfillFirstObservedWait(t *testing.T) {
@@ -867,13 +980,15 @@ func TestActiveTimeRepairReceiptPreservesNativeWait(t *testing.T) {
 	engine.settleApprovalRepair(*readState(t, store).Runs["attempt"], "repair", nil)
 	waiting := readState(t, store)
 	session, run := waiting.Sessions["codex:thread"], waiting.Runs["attempt"]
-	if session.taskStatus() != SessionWaiting || run.Phase != phaseWaiting || run.ActiveTime[repairTime] != nil {
+	if session.taskStatus() != SessionWaiting || run.Phase != phaseWaiting || run.ActiveTime[repairTime] != nil ||
+		!run.ActiveTimeMissing[repairTime] || len(run.ActiveTimeMissing) != 1 {
 		t.Fatalf("the repair receipt should preserve the active question: session=%+v, run=%+v", session, run)
 	}
 	codex.event(client, rpcMessage{Method: "serverRequest/resolved", Params: json.RawMessage(`{"threadId":"thread","requestId":"question"}`)})
 	resumed := readState(t, store).Runs["attempt"]
 	log := resumed.ActiveTime[repairTime]
-	if resumed.Phase != phaseActive || log == nil || log.Open == nil || log.Turn != "repair" || len(log.Intervals) != 0 {
+	if resumed.Phase != phaseActive || log == nil || !log.Incomplete || log.Open == nil ||
+		log.Turn != "repair" || len(log.Intervals) != 0 || len(resumed.ActiveTimeMissing) != 0 {
 		t.Fatalf("the answer should start the repair interval: run=%+v, timing=%+v", resumed, log)
 	}
 }

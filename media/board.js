@@ -115,7 +115,8 @@ function taskActiveTime(task, attempts) {
   const breakdown = attempts.map(run => {
     const roles = activeTimeRoles.flatMap(([key, label]) => {
       const log = run.activeTime?.[key];
-      const historyMissing = (key === 'worker' && run.sessionId && !['setup', 'preparing', 'starting'].includes(run.phase)) ||
+      const historyMissing = run.activeTimeMissing?.[key] ||
+        (key === 'worker' && run.sessionId && !['setup', 'preparing', 'starting'].includes(run.phase)) ||
         (key === 'repair' && run.approvalRepairs?.some(repair => repair.nativeTurn)) ||
         (key === 'reviewer' && run.projectReviews?.some(review => review.nativeTurn));
       if (!log && !historyMissing) return [];

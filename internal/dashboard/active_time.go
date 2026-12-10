@@ -172,9 +172,30 @@ func (run *Run) timeLog(role string) *activeTimeLog {
 		run.ActiveTime = make(map[string]*activeTimeLog)
 	}
 	if run.ActiveTime[role] == nil {
-		run.ActiveTime[role] = &activeTimeLog{}
+		run.ActiveTime[role] = &activeTimeLog{Incomplete: run.ActiveTimeMissing[role]}
+		delete(run.ActiveTimeMissing, role)
 	}
 	return run.ActiveTime[role]
+}
+
+func (run *Run) noteUnmeasuredWait(role, key string, session *Session) {
+	waitTurn := firstNonempty(session.activeTime.waitTurn, session.TurnID)
+	if session.activeTime.waitTurn == "" && session.Status == SessionWaiting && session.turnFinished(waitTurn) {
+		// A live wait can precede the identity of the next turn.
+		waitTurn = ""
+	}
+	if log := run.ActiveTime[role]; log != nil {
+		measured := log.Session == key && (log.Turn == waitTurn ||
+			(log.Open != nil && (log.Turn == "" || waitTurn == "")))
+		log.Incomplete = log.Incomplete || !measured
+		return
+	}
+	// The first wait can end in a different turn or session before this
+	// role gains a measured interval. Keep that gap with the attempt.
+	if run.ActiveTimeMissing == nil {
+		run.ActiveTimeMissing = make(map[string]bool)
+	}
+	run.ActiveTimeMissing[role] = true
 }
 
 func (run *Run) observeActiveTime(role string, session *Session, eligible bool) {
@@ -192,15 +213,18 @@ func (run *Run) observeActiveTime(role string, session *Session, eligible bool) 
 		// A thread-status notification can precede the next turn's identity.
 		status = SessionUnknown
 	}
-	active := !obs.timestampsOnly && eligible && status == SessionActive
+	if obs.timestampsOnly || (log != nil && obs.at != 0 && obs.at < log.Observed) {
+		return
+	}
+	if eligible && status == SessionWaiting && obs.at != 0 && session.Agent == CodexAgent && session.Managed && session.Owned {
+		run.noteUnmeasuredWait(role, key, session)
+	}
+	active := eligible && status == SessionActive
 	if log == nil {
 		if !active || obs.at == 0 {
 			return
 		}
 		log = run.timeLog(role)
-	}
-	if obs.timestampsOnly || (obs.at != 0 && obs.at < log.Observed) {
-		return
 	}
 	if log.Open != nil {
 		staleTurn := log.Turn != "" && session.TurnID != "" && log.Turn != session.TurnID
@@ -242,9 +266,6 @@ func (run *Run) observeActiveTime(role string, session *Session, eligible bool) 
 		}
 		events := session.activityEvents()
 		if events.LastWaitAt > 0 && (events.LastWaitTurn == "" || session.TurnID == "" || events.LastWaitTurn == session.TurnID) {
-			// A wait can be the first observation of a turn. Its earlier work
-			// is unmeasured even when a saved start is available.
-			log.Incomplete = log.Incomplete || !sameTurn
 			log.StartAfter = max(log.StartAfter, events.LastWaitAt)
 			if events.LastWaitTurn != "" && session.TurnID == events.LastWaitTurn {
 				log.StartAfter = max(log.StartAfter, obs.at)
@@ -262,16 +283,20 @@ func (run *Run) observeActiveTime(role string, session *Session, eligible bool) 
 	log.Observed = obs.at
 }
 
-func repairIsWorking(run *Run, session *Session) bool {
+func repairTimeEligible(run *Run, session *Session, activeOrWaiting bool) bool {
 	repair := run.currentRepair()
-	if repair == nil || session == nil || (repair.WorkerTurn != "" && repair.WorkerTurn == session.TurnID) {
+	if repair == nil || session == nil {
+		return false
+	}
+	turn := firstNonempty(session.activeTime.waitTurn, session.TurnID)
+	if repair.WorkerTurn != "" && repair.WorkerTurn == turn {
 		return false
 	}
 	switch repair.State {
 	case repairSent, repairManual:
-		return run.Phase == phaseActive
+		return activeOrWaiting
 	case repairSending:
-		return run.Phase == phaseActive || (run.Phase == phaseRepairStarting && session.TurnID != "")
+		return activeOrWaiting || (run.Phase == phaseRepairStarting && turn != "")
 	}
 	return false
 }
@@ -312,8 +337,9 @@ func (state *State) recordActiveTime() {
 			session = nil
 		}
 		owned := task != nil && (task.RunID == run.ID || (!run.Imported && !currentSessions[key] && len(run.ActiveTime) > 0))
-		repairing := owned && repairIsWorking(run, session)
-		run.observeActiveTime(workerTime, session, owned && run.Phase == phaseActive && !repairing)
+		activeOrWaiting := run.Phase == phaseActive || (run.Phase == phaseWaiting && session != nil && session.taskStatus() == SessionWaiting)
+		repairing := owned && repairTimeEligible(run, session, activeOrWaiting)
+		run.observeActiveTime(workerTime, session, owned && activeOrWaiting && !repairing)
 		run.observeActiveTime(repairTime, session, repairing)
 		reviewKey := reviewers[run.ID]
 		lookup := reviewKey
