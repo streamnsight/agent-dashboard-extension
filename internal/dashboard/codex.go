@@ -408,10 +408,26 @@ func (c *Codex) threadSession(thread codexThread, known Session) Session {
 	if len(thread.Turns) > 0 {
 		last := thread.Turns[len(thread.Turns)-1]
 		finished := last.Status == "completed" || last.Status == "failed" || last.Status == "interrupted"
-		if result.Managed && result.Owned && last.ID != "" && (finished || (thread.Status.Type == "active" && last.Status == "inProgress")) {
-			result.activeTime.nativeTurn = last.ID
-			result.activeTime.start = last.StartedAt * 1000
-			result.activeTime.end = last.CompletedAt * 1000
+		if result.Managed && result.Owned {
+			if last.ID != "" && (finished || (thread.Status.Type == "active" && last.Status == "inProgress")) {
+				result.activeTime.nativeTurn = last.ID
+				result.activeTime.start = last.StartedAt * 1000
+				result.activeTime.end = last.CompletedAt * 1000
+			}
+			// Earlier turns can supply saved boundaries without changing the live turn.
+			var earlierTurns map[string]activeInterval
+			for _, turn := range thread.Turns[:len(thread.Turns)-1] {
+				if turn.ID == "" || (turn.StartedAt <= 0 && turn.CompletedAt <= 0) {
+					continue
+				}
+				if earlierTurns == nil {
+					earlierTurns = make(map[string]activeInterval)
+				}
+				earlierTurns[turn.ID] = activeInterval{Start: turn.StartedAt * 1000, End: turn.CompletedAt * 1000}
+			}
+			if earlierTurns != nil {
+				result.activeTime.earlierTurns = &earlierTurns
+			}
 		}
 		if finished && result.Managed && result.Owned && thread.Status.Type != "active" && result.taskStatus() != SessionWaiting &&
 			!known.turnFinished(last.ID) && last.ID != "" {

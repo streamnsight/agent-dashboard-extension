@@ -50,10 +50,11 @@ type activeTimeObservation struct {
 	nativeTurn     string
 	waitTurn       string
 	timestampsOnly bool
+	earlierTurns   *map[string]activeInterval // Keep Session comparable.
 }
 
 func (obs activeTimeObservation) hasSavedNativeTime() bool {
-	return obs.nativeTurn != "" && (obs.start > 0 || obs.end > 0)
+	return obs.earlierTurns != nil || (obs.nativeTurn != "" && (obs.start > 0 || obs.end > 0))
 }
 
 func (session *Session) rememberObservedWait(at int64, turnID string) {
@@ -130,40 +131,53 @@ func (log *activeTimeLog) bindTurn(key string, session *Session, native bool) {
 }
 
 func (log *activeTimeLog) refineNativeTime(key string, obs activeTimeObservation) {
-	bounds := log.Native[obs.nativeTurn]
+	log.refineNativeTurn(key, obs.nativeTurn, obs.at, activeInterval{Start: obs.start, End: obs.end})
+	if obs.earlierTurns == nil {
+		return
+	}
+	// Look up the turns with pending corrections, even for long transcripts.
+	for turn := range log.Native {
+		if saved, ok := (*obs.earlierTurns)[turn]; ok {
+			log.refineNativeTurn(key, turn, obs.at, saved)
+		}
+	}
+}
+
+func (log *activeTimeLog) refineNativeTurn(key, turn string, at int64, saved activeInterval) {
+	bounds := log.Native[turn]
 	if bounds == nil || bounds.Session != key {
 		return
 	}
-	if bounds.StartInterval > 0 && obs.start > bounds.StartAfter && obs.start <= obs.at {
+	if bounds.StartInterval > 0 && saved.Start > bounds.StartAfter && saved.Start <= at {
 		var interval *activeInterval
 		if bounds.StartInterval <= len(log.Intervals) {
 			interval = &log.Intervals[bounds.StartInterval-1]
-		} else if log.Session == key && log.Turn == obs.nativeTurn {
+		} else if log.Session == key && log.Turn == turn {
 			interval = log.Open
 		}
-		if interval != nil && obs.start <= interval.End {
-			interval.Start = obs.start
+		if interval != nil && saved.Start <= interval.End {
+			interval.Start = saved.Start
 			if bounds.EndAt > 0 {
 				interval.End = max(interval.Start, bounds.EndAt)
 			}
 			bounds.StartInterval, bounds.StartAfter, bounds.EndAt = 0, 0, 0
 		}
 	}
-	if bounds.EndInterval > 0 && obs.end > 0 && obs.end <= obs.at {
+	if bounds.EndInterval > 0 && saved.End > 0 && saved.End <= at {
 		// A saved completion can shorten any span of this turn without
 		// filling a wait or extending activity across lost confirmation.
 		for _, index := range append(bounds.EarlierEnds, bounds.EndInterval) {
 			interval := &log.Intervals[index-1]
-			interval.End = max(interval.Start, min(interval.End, obs.end))
-			if bounds.StartInterval == index && obs.end < interval.Start {
+			interval.End = max(interval.Start, min(interval.End, saved.End))
+			if bounds.StartInterval == index && saved.End < interval.Start {
 				// Reuse this stop if a later saved start replaces the estimate.
-				bounds.EndAt = obs.end
+				bounds.EndAt = saved.End
 			}
 		}
 		bounds.EndInterval, bounds.EarlierEnds = 0, nil
 	}
 	if bounds.StartInterval == 0 && bounds.EndInterval == 0 {
-		delete(log.Native, obs.nativeTurn)
+		delete(log.Native, turn)
 	}
 }
 
@@ -236,7 +250,7 @@ func (run *Run) observeActiveTime(role string, session *Session, eligible bool) 
 		case status != SessionActive && obs.at != 0:
 			log.bindTurn(key, session, native)
 			end := obs.at
-			if !obs.hasSavedNativeTime() {
+			if obs.nativeTurn == "" {
 				log.useSavedStart(obs)
 				if obs.end > 0 && obs.end <= end {
 					end = obs.end
@@ -275,7 +289,7 @@ func (run *Run) observeActiveTime(role string, session *Session, eligible bool) 
 	if obs.at > log.Observed {
 		log.AwaitingHook = false
 	}
-	if !obs.hasSavedNativeTime() {
+	if obs.nativeTurn == "" {
 		log.useSavedStart(obs)
 	}
 	log.Open.End = obs.at

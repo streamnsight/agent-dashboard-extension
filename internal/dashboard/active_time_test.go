@@ -470,6 +470,72 @@ func TestActiveTimeLiveStatusDoesNotExtendItsSavedCompletedTurn(t *testing.T) {
 	}
 }
 
+func TestActiveTimeRefinesEarlierTurnsInSavedTranscript(t *testing.T) {
+	for _, scenario := range []string{"live transcript", "after restart", "stale status"} {
+		t.Run(scenario, func(t *testing.T) {
+			store, createProvider, _ := activeTimeCodexFixture(t)
+			codex := createProvider()
+			ctx := context.Background()
+			base := time.Now().Unix() - 60
+			at := func(offset int64) int64 { return (base + offset) * 1_000 }
+			snapshot := func(receipt int64, status string, turns ...codexTurn) Session {
+				t.Helper()
+				known := *readState(t, store).Sessions["codex:thread"]
+				thread := codexThread{ID: known.ID, UpdatedAt: base + receipt, Turns: turns}
+				thread.Status.Type = status
+				session := codex.threadSession(thread, known)
+				session.activeTime.at = at(receipt)
+				return session
+			}
+			apply := func(session Session) {
+				t.Helper()
+				must(t, NewEngine(store, ProviderConfig{}).applySnapshot(ctx, providerSnapshot{agent: CodexAgent, sessions: []Session{session}}))
+			}
+			first := codexTurn{ID: "first", Status: "inProgress", StartedAt: base + 1}
+			second := codexTurn{ID: "second", Status: "inProgress"}
+			apply(snapshot(2, "active", first))
+			apply(snapshot(10, "idle"))
+			apply(snapshot(12, "active", second))
+			apply(snapshot(20, "idle"))
+			estimated := readState(t, store).Runs["attempt"].ActiveTime[workerTime]
+			if estimated == nil || estimated.Open != nil || !reflect.DeepEqual(estimated.Intervals, []activeInterval{{at(1), at(10)}, {at(12), at(20)}}) {
+				t.Fatalf("expected two intervals with receipt estimates, got %+v", estimated)
+			}
+			if scenario == "after restart" {
+				must(t, store.Close())
+				reopened, err := OpenStore(store.dataDir)
+				must(t, err)
+				t.Cleanup(func() { _ = reopened.Close() })
+				store, codex.store = reopened, reopened
+			}
+
+			unmeasured := codexTurn{ID: "unmeasured", Status: "completed", StartedAt: base - 10, CompletedAt: base - 5}
+			first.Status, first.CompletedAt = "completed", base+5
+			second.Status, second.StartedAt, second.CompletedAt = "completed", base+11, base+15
+			next := codexTurn{ID: "next", Status: "inProgress", StartedAt: base + 21}
+			saved := snapshot(22, "active", unmeasured, first, second, next)
+			wantOpen := activeInterval{at(21), at(22)}
+			if scenario == "stale status" {
+				// A newer poll arrived while the full transcript was in flight.
+				apply(snapshot(24, "active", next))
+				next.StartedAt = 0
+				saved = snapshot(22, "active", unmeasured, first, second, next)
+				saved.Updated = at(22)
+				wantOpen.End = at(24)
+			}
+			apply(saved)
+			apply(saved)
+			state := readState(t, store)
+			log, session := state.Runs["attempt"].ActiveTime[workerTime], state.Sessions["codex:thread"]
+			want := []activeInterval{{at(1), at(5)}, {at(11), at(15)}}
+			if log == nil || !reflect.DeepEqual(log.Intervals, want) || log.Open == nil || *log.Open != wantOpen ||
+				session.TurnID != next.ID || session.taskStatus() != SessionActive || log.Incomplete {
+				t.Fatalf("saved history should refine each measured turn and retain live work: timing=%+v, session=%+v, want %v and open %v", log, session, want, wantOpen)
+			}
+		})
+	}
+}
+
 func checkActiveTimeAfterWait(t *testing.T, store *Store, runID, role string, want activeInterval) {
 	t.Helper()
 	check := func(current *Store) {
