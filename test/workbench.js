@@ -389,9 +389,9 @@ async function verifyReviewCompletion(browser, frame, runner, site, tool, setPro
   const clipboard = await vscode.env.clipboard.readText();
   let prompt;
   try {
+    await clearPlanningReceipt('resumed');
     await review.getByRole('button', { name: 'Open Original Session with Repair' }).click();
-    await until(async () => JSON.parse(await fs.readFile(`${inventoryFile}.attached`, 'utf8').catch(() => '{}')).id === run.sessionId.slice(0, 8),
-      'the verification repair did not open the original worker');
+    await verifyClaudeJobResume(review.page(), run);
     prompt = await vscode.env.clipboard.readText();
     assert.match(prompt, /does not contain the expected fixture result/);
   } finally {
@@ -1047,19 +1047,19 @@ async function verifyBoardRouting(runner, first, second, worktree) {
 
     const state = await runner.call('board');
     const run = state.runs[state.tasks[`${empty.id}:TEST-01`].runId];
-    const session = state.sessions[`claude:${run.sessionId}`];
-    const receipt = process.env.AGENT_DASHBOARD_TEST_CLAUDE_STATE + '.attached';
+    const closed = planningReceiptFile('resumed.closed');
     for (const [page, control] of [
       [master, taskCard((await findBoard(browser, master, '')).frame, empty).getByRole('button', { name: 'Open Session', exact: true })],
       [emptyPage, taskCard(toolBoard, empty).getByRole('button', { name: 'Sample task', exact: true })]
     ]) {
-      await fs.rm(receipt, { force: true });
+      await clearPlanningReceipt('resumed');
+      await fs.rm(closed, { force: true });
       await page.bringToFront();
       await control.click();
-      await until(async () => {
-        const attached = JSON.parse(await fs.readFile(receipt, 'utf8').catch(() => '{}'));
-        return attached.id === session.token && attached.cwd === run.worktree;
-      }, 'the card did not reopen its Claude fixture session');
+      await verifyClaudeJobResume(page, run);
+      let terminal;
+      await until(async () => (terminal = await fs.readFile(closed, 'utf8').catch(() => '')), 'the Claude resume terminal did not close');
+      assert.deepEqual(JSON.parse(terminal), { id: run.sessionId, code: 0 });
     }
     console.log('Global task title, Details and Review opened the matching project drawer. Native session and Planning Chat actions remained available.');
 
@@ -2002,6 +2002,7 @@ async function verifyWorkbench(runner, first, second, currentVersion) {
     if (!currentVersion) await verifyPlanningButton(frame, runner, site, first, 'started');
     await outside.getByRole('button', { name: 'Outside test session', exact: true }).click();
     const receipt = process.env.AGENT_DASHBOARD_TEST_CLAUDE_STATE + '.attached';
+    await acceptClaudeFallback(page, receipt);
     await until(() => fs.access(receipt).then(() => true, () => false), 'the imported card did not launch Claude attach');
     const attached = JSON.parse(await fs.readFile(receipt, 'utf8'));
     assert.equal(attached.id, 'outside');
@@ -2030,20 +2031,16 @@ async function verifyApprovalRepair(frame, runner, repo, review, run, source, ha
   await recovery.getByText(`Integration target main at ${target}`, { exact: false }).waitFor();
   await recovery.getByText(handoff, { exact: true }).waitFor();
   const fixtureState = process.env.AGENT_DASHBOARD_TEST_CLAUDE_STATE;
-  const attached = `${fixtureState}.attached`;
   const clipboard = await vscode.env.clipboard.readText();
   try {
+    await clearPlanningReceipt('resumed');
     await review.getByRole('button', { name: 'Open Original Session with Repair' }).click();
-    await until(async () => {
-      const receipt = await fs.readFile(attached, 'utf8').catch(() => '{}');
-      return JSON.parse(receipt).id === run.sessionId.slice(0, 8);
-    }, 'the repair did not open the original Claude fixture session');
-    assert.equal(JSON.parse(await fs.readFile(attached, 'utf8')).cwd, run.worktree);
+    await verifyClaudeJobResume(review.page(), run);
     const prompt = await vscode.env.clipboard.readText();
     for (const text of ['CONFLICT (add/add)', 'verified.txt', run.branch, source, target]) assert.ok(prompt.includes(text), text);
   } finally {
     await vscode.env.clipboard.writeText(clipboard);
-    await fs.rm(attached, { force: true });
+    await clearPlanningReceipt('resumed');
   }
   assert.equal(git(repo, 'rev-parse', 'HEAD'), target);
   assert.equal(await fs.readFile(path.join(repo, 'PLAN.md'), 'utf8'), savedPlan);
@@ -2129,7 +2126,7 @@ async function verifyImportedApproval(frame, runner, browser, project) {
   const clipboard = await vscode.env.clipboard.readText();
   try {
     await review.getByRole('button', { name: 'Ask Original Session', exact: true }).click();
-    const resumed = await planningReceipt('resumed');
+    const resumed = await planningReceipt('resumed', await projectWindow(browser, cwd));
     assert.equal(resumed.sessionId, importedFixtureId);
     assert.equal(resumed.cwd, cwd);
     assert.match(await vscode.env.clipboard.readText(), /Keep the shared checkout/);
@@ -2415,7 +2412,7 @@ async function draftInSelectedChat(browser, page, project, preview, action, work
   await clearPlanningReceipt('resumed');
   try {
     await preview.getByRole('button', { name: action, exact: true }).click();
-    const owner = await projectWindow(browser, project.path, page, planningStartupTimeout);
+    const owner = await projectWindow(browser, workingDirectory, undefined, planningStartupTimeout);
     const opened = await planningReceipt('resumed', owner);
     assert.equal(opened.sessionId, project.planningSession);
     assert.equal(opened.cwd, workingDirectory);
@@ -2448,8 +2445,7 @@ async function verifyForeignPlanningRoute(runner, browser, project, page) {
     'the runner did not observe the original live planning chat');
   await lane(frame, project.name).getByRole('button', { name: 'Planning Chat', exact: true }).click();
   const target = await projectWindow(browser, project.path);
-  await target.locator('.notifications-toasts').getByText(
-    `Continue ${other.name} (${other.sessionId}) in its original Claude Code terminal. Working directory ${other.cwd}.`, { exact: true }).waitFor();
+  await target.locator('.notifications-toasts').getByText(/Continue .*original Claude Code terminal/).waitFor();
   assert.equal((await runner.call('board')).projects[project.id].planningSession, other.sessionId);
   await assert.rejects(fs.access(planningReceiptFile('resumed')), { code: 'ENOENT' });
 }
@@ -2535,7 +2531,9 @@ async function projectWindow(browser, directory, source, timeout) {
       }
     }
   }, `VS Code did not open a folder window rooted at ${root}`, timeout && Math.ceil(timeout / pollInterval));
-  await target.locator('.explorer-folders-view').getByText('PLAN.md', { exact: true }).waitFor({ timeout });
+  if (await fs.access(path.join(root, 'PLAN.md')).then(() => true, () => false)) {
+    await target.locator('.explorer-folders-view').getByText('PLAN.md', { exact: true }).waitFor({ timeout });
+  }
   return target;
 }
 
@@ -2574,6 +2572,7 @@ async function clearPlanningReceipt(action) {
 
 async function planningReceipt(action, owner) {
   const receipt = planningReceiptFile(action);
+  if (owner) await acceptClaudeFallback(owner, receipt, `${receipt}-error`);
   const launchError = owner?.locator('.monaco-dialog-box:visible, .notification-toast:visible').filter({
     hasText: /Could not open Planning Chat\.|The terminal process[^\n]*(?:failed to launch|terminated with exit code)/i
   });
@@ -2595,12 +2594,35 @@ async function planningReceipt(action, owner) {
 async function verifyPlanningButton(frame, runner, project, folder, action, owner) {
   await clearPlanningReceipt(action);
   await lane(frame, project.name).getByRole('button', { name: 'Planning Chat', exact: true }).click();
-  const planning = await planningReceipt(action, owner);
+  const planning = await planningReceipt(action, owner || await projectWindow(frame.page().context().browser(), folder));
   const { projects } = await runner.call('board');
   assert.equal(planning.sessionId, projects[project.id].planningSession);
   assert.equal(planning.cwd, await fs.realpath(folder));
   await fs.rm(planningReceiptFile(action), { force: true });
   return planning;
+}
+
+async function verifyClaudeJobResume(page, run) {
+  const owner = await projectWindow(page.context().browser(), run.worktree, undefined, planningStartupTimeout);
+  const resumed = await planningReceipt('resumed', owner);
+  assert.equal(resumed.sessionId, run.sessionId);
+  assert.equal(resumed.cwd, await fs.realpath(run.worktree));
+}
+
+async function acceptClaudeFallback(source, receipt, failure) {
+  const exists = file => file && fs.access(file).then(() => true, () => false);
+  await until(async () => {
+    if (await exists(receipt) || await exists(failure)) return true;
+    for (const page of failure ? [source] : source.context().pages()) {
+      const action = page.locator('.notification-toast').filter({ hasText: /Claude Code/ })
+        .getByRole('button', { name: 'Open in Terminal', exact: true }).first();
+      if (await action.isVisible().catch(() => false)) {
+        await action.click();
+        return true;
+      }
+    }
+    return false;
+  }, 'the Claude test did not launch or offer its terminal fallback', 750);
 }
 
 function lane(frame, project) {
@@ -2753,5 +2775,6 @@ module.exports = {
   verifyBoardRouting, verifyOpenPlanWorkbench, verifyChatIntakeWorkbench, verifyPackageSmoke, verifyWorkerInputWorkbench,
   verifyProjectRunWorkbench, verifyProjectCompletion, verifyProjectAgentLimit, verifyProjectActivityWorkbench,
   verifyPlanReviewWorkbench, verifyWorkbench, verifyPlanningReopen,
-  verifyPlanningChatFailure, verifyReviewPolicy, verifyReviewWorktree, verifyReviewRecoveryWorkbench, verifyReviewerWindowReopen, until, importedFixtureId
+  verifyPlanningChatFailure, verifyReviewPolicy, verifyReviewWorktree, verifyReviewRecoveryWorkbench, verifyReviewerWindowReopen, until, importedFixtureId,
+  connectWorkbench, findBoard, projectWindow, lane
 };

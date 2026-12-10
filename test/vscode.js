@@ -19,6 +19,9 @@ async function run() {
   const workspace = vscode.workspace.workspaceFile || vscode.workspace.workspaceFolders?.[0]?.uri;
   const initial = process.env.AGENT_DASHBOARD_TEST_WINDOW;
   if (workspace && initial && await fs.realpath(workspace.fsPath) !== await fs.realpath(initial)) {
+    if (['claudeSessions', 'launcher'].includes(process.env.AGENT_DASHBOARD_TEST_SCOPE)) {
+      require('./claude-sessions').watchClaudeTerminalCloses();
+    }
     // VS Code inherits the test entrypoint in new folder windows. The original host owns test completion.
     await new Promise(() => {});
     return;
@@ -51,6 +54,11 @@ async function run() {
     const runtime = await vscode.commands.executeCommand('agentDashboard.startRunner');
     await verifyPlanningChatFailure(runner, first, runtime);
     console.log('Both boards reopened the pinned Codex Planning Chat after a terminal launch failure');
+    return;
+  }
+  if (scope === 'claudeSessions') {
+    await vscode.commands.executeCommand('agentDashboard.startRunner');
+    await require('./claude-sessions').verifyClaudeSessions(runner, first, process.env.AGENT_DASHBOARD_TEST_WORKTREE);
     return;
   }
   if (scope === 'packageSmoke') {
