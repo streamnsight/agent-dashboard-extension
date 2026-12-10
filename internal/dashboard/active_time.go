@@ -30,7 +30,7 @@ type activeTimeLog struct {
 	AwaitingHook bool                             `json:"awaitingHook,omitempty"`
 	Native       map[string]*nativeTimeBoundaries `json:"native,omitempty"`
 	HookActiveAt int64                            `json:"hookActiveAt,omitempty"`
-	HookStops    []hookTimeBoundary               `json:"hookStops,omitempty"`
+	HookEnds     []hookTimeBoundary               `json:"hookStops,omitempty"`
 }
 
 type hookTimeBoundary struct {
@@ -87,8 +87,8 @@ func (obs activeTimeObservation) savedNativeEnd(turn string) int64 {
 	return 0
 }
 
-func (obs activeTimeObservation) isSavedHookStop() bool {
-	return obs.at > 0 && (obs.hookEvent == "Stop" || obs.hookEvent == "SessionEnd")
+func (obs activeTimeObservation) isSavedHookEnd() bool {
+	return obs.at > 0 && (obs.hookEvent == "Stop" || obs.hookEvent == "SessionEnd" || obs.hookEvent == "PermissionRequest")
 }
 
 func (session *Session) rememberObservedWait(at int64, turnID string) {
@@ -124,7 +124,7 @@ func (log *activeTimeLog) close(end int64) {
 	}
 	if log.HookActiveAt > 0 && log.HookActiveAt < interval.End {
 		// A poll can observe the end before the runner drains the saved hook.
-		log.HookStops = append(log.HookStops, hookTimeBoundary{Session: log.Session, Index: len(log.Intervals), ActiveAt: log.HookActiveAt})
+		log.HookEnds = append(log.HookEnds, hookTimeBoundary{Session: log.Session, Index: len(log.Intervals), ActiveAt: log.HookActiveAt})
 	}
 	log.Intervals = append(log.Intervals, interval)
 	log.Open = nil
@@ -132,15 +132,15 @@ func (log *activeTimeLog) close(end int64) {
 	log.HookActiveAt = 0
 }
 
-func (log *activeTimeLog) refineHookStop(key string, at int64) {
-	for i, pending := range log.HookStops {
+func (log *activeTimeLog) refineHookEnd(key string, at int64) {
+	for i, pending := range log.HookEnds {
 		if pending.Session != key || at < pending.ActiveAt {
 			continue
 		}
 		interval := &log.Intervals[pending.Index]
 		if at > interval.Start && at <= interval.End {
 			interval.End = at
-			log.HookStops = slices.Delete(log.HookStops, i, i+1)
+			log.HookEnds = slices.Delete(log.HookEnds, i, i+1)
 			return
 		}
 	}
@@ -382,6 +382,17 @@ func repairTimeEligible(run *Run, session *Session, activeOrWaiting bool) bool {
 	return false
 }
 
+func (state *State) hasLaterTimingObservation(key string, at int64) bool {
+	for _, run := range state.Runs {
+		for _, log := range run.ActiveTime {
+			if log.Session == key && log.Observed > at {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // Attribute observations in the same transaction that updates the card and
 // session. A reviewer can keep working while the original worker resumes.
 func (state *State) recordActiveTime() {
@@ -437,11 +448,11 @@ func (state *State) recordActiveTime() {
 		if !obs.timestampsOnly {
 			session.rememberObservedWait(obs.at, obs.waitTurn)
 		}
-		if hookStop := obs.isSavedHookStop(); hookStop || obs.hasSavedNativeTime() {
+		if hookEnd := obs.isSavedHookEnd(); hookEnd || obs.hasSavedNativeTime() {
 			for _, run := range state.Runs {
 				for _, log := range run.ActiveTime {
-					if hookStop {
-						log.refineHookStop(key, obs.at)
+					if hookEnd {
+						log.refineHookEnd(key, obs.at)
 					} else {
 						log.refineNativeTime(key, obs)
 					}

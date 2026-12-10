@@ -48,9 +48,12 @@ func (e *Engine) applySnapshot(ctx context.Context, snapshot providerSnapshot) e
 			seen[key] = true
 			previous := state.Sessions[key]
 			session, current := mergeObservation(observed, previous)
-			if !current {
-				if observed.activeTime.hasSavedNativeTime() || observed.activeTime.isSavedHookStop() {
-					previous.activeTime = observed.activeTime
+			timing := observed.activeTime
+			savedHookEnd := timing.isSavedHookEnd()
+			// Session.Updated can lag a live poll that already measured more work.
+			if !current || (previous != nil && savedHookEnd && state.hasLaterTimingObservation(key, timing.at)) {
+				if timing.hasSavedNativeTime() || savedHookEnd {
+					previous.activeTime = timing
 					previous.activeTime.timestampsOnly = true
 				}
 				continue
@@ -160,7 +163,7 @@ func mergeObservation(session Session, previous *Session) (Session, bool) {
 		session.FromHook, session.Status, session.Reason, session.Updated = true, previous.Status, previous.Reason, previous.Updated
 	}
 	if session.Updated < previous.Updated &&
-		(previous.Owned || (session.FromHook && (previous.FromHook || session.activeTime.isSavedHookStop()))) {
+		(previous.Owned || (session.FromHook && (previous.FromHook || session.activeTime.isSavedHookEnd()))) {
 		return *previous, false
 	}
 	if previous.Owned && previous.Managed && previous.supersededTurn(session.TurnID) {
@@ -540,7 +543,7 @@ func (e *Engine) readHooks(ctx context.Context) {
 			session = *observed
 		}
 		timing := activeTimeObservation{at: hook.Timestamp, hookEvent: hook.Event}
-		if session.Owned || (session.FromHook && session.Updated > hook.Timestamp && !timing.isSavedHookStop()) {
+		if session.Owned || (session.FromHook && session.Updated > hook.Timestamp && !timing.isSavedHookEnd()) {
 			_ = os.Remove(path)
 			continue
 		}

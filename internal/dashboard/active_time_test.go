@@ -197,6 +197,78 @@ func TestActiveTimeRefinesIdlePollWithSavedHookStop(t *testing.T) {
 	}
 }
 
+func TestActiveTimeRefinesWaitPollWithSavedPermissionRequest(t *testing.T) {
+	for _, scenario := range []struct {
+		name    string
+		restart bool
+		resumed bool
+	}{
+		{name: "still waiting"},
+		{name: "restart before permission hook", restart: true},
+		{name: "resumed with older inventory metadata", resumed: true},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			ctx := context.Background()
+			store, root := testStore(t)
+			engine := NewEngine(store, ProviderConfig{})
+			const chat = "late-permission"
+			key := sessionKey(CodexAgent, chat)
+			base := time.Now().Unix() - 30
+			at := func(offset int64) int64 { return (base + offset) * 1_000 }
+			hook := func(event string, offset int64) {
+				t.Helper()
+				writeActiveTimeHook(t, store, HookEvent{Event: event, SessionID: chat, CWD: root, Timestamp: at(offset), Prompt: "Measure CLI work"})
+				engine.readHooks(ctx)
+			}
+			poll := func(offset, updated int64, flags ...string) {
+				t.Helper()
+				known := *readState(t, store).Sessions[key]
+				thread := codexThread{ID: chat, CWD: root, UpdatedAt: base + updated}
+				thread.Status.Type, thread.Status.Flags = "active", flags
+				session := engine.providers[CodexAgent].(*Codex).threadSession(thread, known)
+				session.activeTime.at = at(offset)
+				must(t, engine.applySnapshot(ctx, providerSnapshot{agent: CodexAgent, sessions: []Session{session}}))
+			}
+			hook("UserPromptSubmit", 1)
+			runID := readState(t, store).Tasks["external:"+key].RunID
+			if scenario.resumed {
+				poll(9, 1, "waitingOnApproval")
+				poll(12, 1)
+			} else {
+				poll(9, 9, "waitingOnApproval")
+			}
+			if scenario.restart {
+				must(t, store.Close())
+				reopened, err := OpenStore(store.dataDir)
+				must(t, err)
+				t.Cleanup(func() { _ = reopened.Close() })
+				store, engine = reopened, NewEngine(reopened, ProviderConfig{})
+			}
+			before := readState(t, store)
+			beforeSession, beforeRun := before.Sessions[key], before.Runs[runID]
+			hook("PermissionRequest", 5)
+			hook("PermissionRequest", 5)
+			after := readState(t, store)
+			afterSession, afterRun := after.Sessions[key], after.Runs[runID]
+			log := afterRun.ActiveTime[workerTime]
+			want := []activeInterval{{at(1), at(5)}}
+			if !reflect.DeepEqual(afterSession, beforeSession) || afterRun.Phase != beforeRun.Phase ||
+				!reflect.DeepEqual(log.Open, beforeRun.ActiveTime[workerTime].Open) || !reflect.DeepEqual(log.Intervals, want) {
+				t.Fatalf("delayed permission should only correct the earlier span: session=%+v, timing=%+v, want %v", afterSession, log, want)
+			}
+			if !scenario.resumed {
+				hook("PostToolUse", 12)
+			}
+			hook("Stop", 15)
+			log = readState(t, store).Runs[runID].ActiveTime[workerTime]
+			want = append(want, activeInterval{at(12), at(15)})
+			if log.Open != nil || log.Incomplete || !reflect.DeepEqual(log.Intervals, want) {
+				t.Fatalf("timing after resume = %+v, want %v (7000 ms)", log, want)
+			}
+		})
+	}
+}
+
 func TestActiveTimeWaitResumeRestartAndProjectScope(t *testing.T) {
 	ctx := context.Background()
 	root := t.TempDir()
