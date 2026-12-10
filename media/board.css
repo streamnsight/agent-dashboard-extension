@@ -119,6 +119,7 @@ textarea { min-height: 78px; resize: vertical; }
 .drawer-body h3 { margin: 13px 0 6px; }
 .drawer-body p { margin-bottom: 8px; }
 .review-reason { color: var(--amber); }
+.reply-error { color: var(--error); }
 .result-history { margin-bottom: 8px; }
 .result-history summary { cursor: pointer; }
 .preserve, pre { white-space: pre-wrap; overflow-wrap: anywhere; }

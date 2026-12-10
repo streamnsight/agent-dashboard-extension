@@ -214,7 +214,7 @@ class Dashboard {
         } else {
           await this.post(connection, { type: 'error', message: 'That task is no longer on this Project Board.' });
         }
-      } else if (connection.detail) void this.showDetails(connection, connection.detail, false).catch(() => {});
+      } else if (connection.detail) void this.showDetails(connection, connection.detail.key, false).catch(() => {});
     } catch {
       connection.state = null;
       if (connection.lastState !== 'offline') {
@@ -877,26 +877,26 @@ class Dashboard {
 
   async showDetails(connection, key, open = true) {
     const task = connection.state?.tasks[key];
-    if (!task) return;
-    connection.detail = key;
+    if (!task || (connection.fetchingDetail && !open)) return;
+    const detail = open ? { key, drawerId: crypto.randomUUID() } : connection.detail;
+    const { drawerId } = detail;
+    connection.detail = detail;
     connection.preview = null;
-    if (connection.fetchingDetail && !open) return;
     const run = connection.state.runs[task.runId];
-    const request = Symbol(key);
-    connection.fetchingDetail = request;
+    connection.fetchingDetail = detail;
     try {
       const session = run?.sessionId ? connection.state.sessions[`${run.agent}:${run.sessionId}`] : null;
       const codexSidebar = session?.agent === 'codex' && session.owned && await this.sessions.sharedCodex(await this.runner.health());
-      if (connection.detail !== key || connection.fetchingDetail !== request) return;
-      if (open) await this.post(connection, { type: 'details', open: true, key, task, run, details: { session, codexSidebar } });
+      if (connection.detail !== detail) return;
+      if (open) await this.post(connection, { type: 'details', open: true, key, drawerId, task, run, details: { session, codexSidebar } });
       const refreshCost = open && Object.values(connection.state.runs).some(attempt =>
         attempt.taskKey === key && attempt.agent === 'codex' && !attempt.imported && attempt.sessionId);
       const details = run?.sessionId || refreshCost
         ? await this.runner.call('details', { taskKey: key, refreshCost }).catch(error =>
           ({ session, importedReview: run?.imported ? { blocker: error.message } : undefined })) : {};
-      if (connection.detail === key && connection.fetchingDetail === request) await this.post(connection, { type: 'details', key, task, run, details: { ...details, codexSidebar } });
+      if (connection.detail === detail) await this.post(connection, { type: 'details', key, drawerId, task, run, details: { ...details, codexSidebar } });
     } finally {
-      if (connection.fetchingDetail === request) connection.fetchingDetail = false;
+      if (connection.fetchingDetail === detail) connection.fetchingDetail = false;
     }
   }
 
@@ -1016,7 +1016,7 @@ class Dashboard {
       case 'newProject': await this.newProject(); break;
       case 'adoptProject': await this.adoptProject(); break;
       case 'close':
-        if (!msg.drawerId || msg.drawerId === connection.preview?.drawerId) {
+        if (!msg.drawerId || msg.drawerId === connection.preview?.drawerId || msg.drawerId === connection.detail?.drawerId) {
           connection.preview = null;
           connection.detail = null;
         }
@@ -1082,7 +1082,20 @@ class Dashboard {
       case 'originatingChat': if (task) await this.openOriginatingChat(connection, task); break;
       case 'worktree': if (task && connection.state.runs[task.runId]?.worktree) await this.openFolder(connection.state.runs[task.runId].worktree); break;
       case 'changes': if (task) await this.showChanges(connection, task); break;
-      case 'reply': if (task) await this.runner.call('reply', { taskKey: task.key, sessionId: msg.reviewerSession, reply: msg.reply }); break;
+      case 'reply': {
+        const { taskKey, reviewerSession: sessionId, reply, drawerId } = msg;
+        if (!task && !drawerId) break;
+        try {
+          if (!task) throw new Error('This task is no longer on the board. Reopen the current card to reply.');
+          await this.runner.call('reply', { taskKey, sessionId, reply });
+        } catch (error) {
+          if (!drawerId) throw error;
+          await this.post(connection, { type: 'replyResult', taskKey, drawerId, error: error.message });
+          break;
+        }
+        if (drawerId) await this.post(connection, { type: 'replyResult', taskKey, drawerId });
+        break;
+      }
       case 'reviewDraft': if (task) await this.saveReviewDraft(task, msg); return;
       case 'accept': if (task) await this.accept(connection, task, msg); break;
       case 'reviewedPatch': if (task) await this.showReviewedPatch(task, msg.resultId); break;
