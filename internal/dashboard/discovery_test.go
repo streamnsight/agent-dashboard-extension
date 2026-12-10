@@ -54,6 +54,32 @@ func TestClaudeAgentViewMissingJob(t *testing.T) {
 	}
 }
 
+func TestClaudeAgentViewRetiredJob(t *testing.T) {
+	ctx := context.Background()
+	store, root := testStore(t)
+	engine, _, claude := simulatedEngine(store)
+	job := Session{ID: "f0f95163", Agent: ClaudeAgent, CWD: root,
+		Launcher: "claude-background", Token: "f0f95163", Managed: true, Status: SessionDone, Updated: nowMillis()}
+	key := sessionKey(ClaudeAgent, job.ID)
+	must(t, store.Change(ctx, func(state *State) error {
+		state.Sessions[key] = &job
+		return nil
+	}))
+	claude.add(job)
+	engine.reconcile(ctx)
+	if observed := readState(t, store).Sessions[key]; observed == nil || observed.AgentViewMissing {
+		t.Fatalf("a completed job still listed in Agent View should remain available: %+v", observed)
+	}
+
+	delete(claude.sessions, job.ID)
+	engine.reconcile(ctx)
+	want := job
+	want.AgentViewMissing = true
+	if observed := readState(t, store).Sessions[key]; !reflect.DeepEqual(observed, &want) {
+		t.Fatalf("a successful poll must mark the completed job missing and keep its identity: %+v", observed)
+	}
+}
+
 func TestLinkedADE14StaysDoneWhenOriginalChatIsReused(t *testing.T) {
 	ctx := context.Background()
 	store, root := testStore(t)

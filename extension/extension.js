@@ -933,8 +933,7 @@ class Dashboard {
     };
     if (await this.projectWindowRoot() === cwd) {
       const refreshSession = async () => (await this.resolveClaudeSession(cwd, request)).session;
-      const current = options.terminal ? await refreshSession() : { ...session, cwd };
-      return this.sessions.open(current, runtime, { ...options, refreshSession });
+      return this.sessions.open(await refreshSession(), runtime, { ...options, refreshSession });
     }
     await this.runner.queueWindowOpen('claude-session', cwd, request);
     await this.openFolder(cwd);

@@ -213,6 +213,32 @@ test('Claude board and Planning Chat opens route the exact session to its worktr
   ]);
 });
 
+test('opening a Claude job from its worktree checks current Agent View status', async () => {
+  const { dashboard, project } = planningWindow();
+  const id = 'f0f95163-c4e9-4d9d-96c6-9de763817689';
+  const key = `claude:${id}`;
+  const saved = { id, agent: 'claude', launcher: 'claude-background', cwd: project.path, token: id.slice(0, 8), status: 'done' };
+  const waiting = { ...saved, status: 'waiting', pid: 1234, reason: 'Approve the original request' };
+  let current = waiting;
+  dashboard.projectWindowRoot = async () => project.path;
+  dashboard.runner.call = async method => {
+    assert.equal(method, 'board');
+    return { sessions: { [key]: current }, projects: {} };
+  };
+  dashboard.sessions.open = async (session, runtime, options) => {
+    assert.deepEqual(session, waiting);
+    assert.equal(options.terminal, false);
+    current = { ...saved, agentViewMissing: true };
+    assert.deepEqual(await options.refreshSession(), current);
+    return true;
+  };
+  const connection = { panel: { viewColumn: 1 }, state: {
+    sessions: { [key]: saved }, runs: { job: { agent: 'claude', sessionId: id } }
+  } };
+  await dashboard.openSession(connection, { runId: 'job' });
+  assert.equal(current.agentViewMissing, true);
+});
+
 test('a selected window reload reopens the exact pin when the sidebar bridge is ready', async t => {
   for (const [name, workspaceFile] of [['bare folder', undefined], ['single-folder .code-workspace', 'Project.code-workspace']]) {
     await t.test(name, async () => {

@@ -100,10 +100,17 @@ func (e *Engine) reconcile(ctx context.Context) {
 	}
 	observation := make(chan providerSnapshot, len(e.providers))
 	for agent, provider := range e.providers {
-		var tracked []Session
+		var tracked, agentViewJobs []Session
 		for _, session := range state.Sessions {
-			if session.Agent == agent && (session.Status == SessionActive || session.Status == SessionWaiting || session.Status == SessionUnknown || session.Owned) {
+			if session.Agent != agent {
+				continue
+			}
+			if session.Status == SessionActive || session.Status == SessionWaiting || session.Status == SessionUnknown || session.Owned {
 				tracked = append(tracked, *session)
+			}
+			// Agent View can retire a completed job's token after the provider stops tracking its activity.
+			if session.Launcher == "claude-background" {
+				agentViewJobs = append(agentViewJobs, *session)
 			}
 		}
 		go func() {
@@ -111,7 +118,7 @@ func (e *Engine) reconcile(ctx context.Context) {
 			defer cancel()
 			sessions, err := provider.Inventory(poll, tracked)
 			health := provider.Check(poll, "")
-			observation <- providerSnapshot{agent: agent, tracked: tracked, sessions: sessions, health: health, err: err}
+			observation <- providerSnapshot{agent: agent, tracked: agentViewJobs, sessions: sessions, health: health, err: err}
 		}()
 	}
 	for range e.providers {
