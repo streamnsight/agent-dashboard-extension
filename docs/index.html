@@ -1,0 +1,132 @@
+<!doctype html>
+<!--
+Copyright (c) 2020-2022 Oracle and/or its affiliates. All rights reserved.
+Licensed under the Universal Permissive License v 1.0 as shown at http://oss.oracle.com/licenses/upl.
+-->
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Plan, dispatch, and review local Codex and Claude Code work from a Kanban board in VS Code.">
+  <title>Agent Dashboard | A board for your coding agents</title>
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header class="site-header">
+    <div class="shell header-layout">
+      <a class="brand" href="./">
+        <span class="brand-mark" aria-hidden="true"></span>
+        Agent Dashboard
+      </a>
+      <nav class="site-nav" aria-label="Primary">
+        <a href="#features">Features</a>
+        <a href="#demo">Demo</a>
+        <a href="#install">Install</a>
+        <a class="source-link" href="https://github.com/streamnsight/agent-dashboard-extension">GitHub</a>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main" tabindex="-1">
+    <section class="hero">
+      <div class="shell hero-layout">
+        <div class="hero-copy">
+          <h1>A board for your <span>coding agents</span></h1>
+          <p>Plan, dispatch, and review local Codex and Claude Code work across Git projects from one VS Code extension.</p>
+          <div class="hero-actions">
+            <a class="button" href="https://github.com/streamnsight/agent-dashboard-extension/releases">Download VSIX</a>
+            <a class="text-link" href="#install">Installation steps</a>
+          </div>
+        </div>
+
+        <div class="board-preview">
+          <figure class="preview-board">
+            <figcaption class="preview-caption">Example Project Board</figcaption>
+            <div class="preview-lanes">
+              <div class="preview-lane">
+                <p class="lane-label">TODO</p>
+                <div class="preview-card">
+                  <p>Document setup</p>
+                  <span>Codex</span>
+                </div>
+              </div>
+              <div class="preview-lane">
+                <p class="lane-label">In Progress</p>
+                <div class="preview-card active-card">
+                  <p>Add keyboard shortcuts</p>
+                  <span>Claude Code</span>
+                </div>
+              </div>
+              <div class="preview-lane">
+                <p class="lane-label">Review</p>
+                <div class="preview-card">
+                  <p>Verify import tests</p>
+                  <span>Codex</span>
+                </div>
+              </div>
+              <div class="preview-lane">
+                <p class="lane-label">Done</p>
+                <div class="preview-card">
+                  <p>Fix project sorting</p>
+                  <span>Claude Code</span>
+                </div>
+              </div>
+            </div>
+          </figure>
+        </div>
+      </div>
+    </section>
+
+    <section id="features" class="shell section-space">
+      <h2>From plan to review</h2>
+      <div class="feature-grid">
+        <article>
+          <h3>Publish a plan</h3>
+          <p>Draft tasks with dependencies and acceptance criteria in a pinned Planning Chat. Review and publish them from <code>PLAN.md</code> to the board.</p>
+        </article>
+        <article>
+          <h3>Run in Git worktrees</h3>
+          <p>A local runner dispatches eligible tasks to Codex or Claude Code in separate Git worktrees. The Global Board tracks progress across projects.</p>
+        </article>
+        <article>
+          <h3>Review the results</h3>
+          <p>See changed files, test results, and pending decisions on each card before you accept the work.</p>
+        </article>
+      </div>
+    </section>
+
+    <section id="demo" class="shell">
+      <div class="demo-panel">
+        <div>
+          <h2>Workflow demo</h2>
+          <p>Follow a task from the Planning Chat through dispatch, review, and acceptance.</p>
+        </div>
+        <div class="demo-frame">
+          <span class="film-icon" aria-hidden="true"></span>
+          <p>Demo video coming soon</p>
+        </div>
+      </div>
+    </section>
+
+    <section id="install" class="shell section-space install-layout">
+      <div>
+        <h2>Install in VS Code</h2>
+        <p>You’ll need Git and a signed-in Codex CLI or Claude Code installation.</p>
+      </div>
+      <ol class="install-steps">
+        <li>Choose a VSIX for macOS (Apple silicon or Intel), Windows x64, or Linux x64. <a href="https://github.com/streamnsight/agent-dashboard-extension/releases">Browse GitHub Releases</a>.</li>
+        <li>Run <strong>Extensions: Install from VSIX</strong> in VS Code and select the downloaded file.</li>
+        <li>Open Agent Dashboard from the Activity Bar and start the runner if prompted.</li>
+      </ol>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="shell footer-layout">
+      <span>Agent Dashboard</span>
+      <a href="https://github.com/streamnsight/agent-dashboard-extension/blob/main/LICENSE.txt">Universal Permissive License 1.0</a>
+    </div>
+  </footer>
+</body>
+</html>
