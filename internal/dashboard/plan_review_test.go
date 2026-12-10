@@ -19,29 +19,60 @@ func TestPlanReviewFollowsSavedDraft(t *testing.T) {
 	engine, _, _ := simulatedEngine(store)
 	must(t, engine.SetProjectPaused(ctx, project.ID, true))
 	plan := filepath.Join(project.Path, "PLAN.md")
-	check := func(markdown string, changes, issues int, needsReview bool) string {
+	check := func(markdown string, changes, issues int, empty, needsReview bool) string {
 		t.Helper()
+		preview, err := store.Preview(ctx, project.ID)
+		must(t, err)
+		if preview.NeedsReview != needsReview || len(preview.Changes) != changes || len(preview.Issues) != issues {
+			t.Fatalf("unexpected saved draft preview: %+v", preview)
+		}
 		for _, scope := range []string{"", project.ID} {
 			board, err := engine.Board(ctx, scope)
 			must(t, err)
 			summary := board.Plans[project.ID]
 			if summary.Revision != revisionOf([]byte(markdown)) || summary.NeedsReview != needsReview ||
-				summary.ChangeCount != changes || summary.IssueCount != issues {
+				summary.ChangeCount != changes || summary.IssueCount != issues || summary.Empty != empty {
 				t.Fatalf("unexpected saved draft on board %q: %+v", scope, summary)
 			}
 		}
 		return revisionOf([]byte(markdown))
 	}
-	check(DraftTemplate, 0, 0, false)
+	checkMissing := func() {
+		t.Helper()
+		if _, err := store.Preview(ctx, project.ID); !os.IsNotExist(err) {
+			t.Fatalf("a missing file should not replace a reviewed preview: %v", err)
+		}
+		for _, scope := range []string{"", project.ID} {
+			board, err := engine.Board(ctx, scope)
+			must(t, err)
+			if summary := board.Plans[project.ID]; summary != (planSummary{Empty: true}) {
+				t.Fatalf("a missing plan should offer Planning Chat without a saved revision: %+v", summary)
+			}
+		}
+	}
+	check(DraftTemplate, 0, 0, true, false)
+	must(t, os.Remove(plan))
+	checkMissing()
+	if _, err := os.Stat(plan); !os.IsNotExist(err) {
+		t.Fatalf("checking a missing draft changed the plan: %v", err)
+	}
+	write(t, plan, " \n\t\n")
+	check(" \n\t\n", 0, 0, true, false)
 	draft := "## Tasks\n" + taskMarkdown("APP-01", "none", ClaudeAgent)
 	write(t, plan, draft)
-	revision := check(draft, 1, 0, true)
+	revision := check(draft, 1, 0, false, true)
 	if len(readState(t, store).Tasks) != 0 {
 		t.Fatal("an unpublished plan queued work")
 	}
+	must(t, os.Rename(plan, plan+".saved"))
+	if _, err := store.Publish(ctx, project.ID, revision, false); !os.IsNotExist(err) {
+		t.Fatalf("publishing a missing first draft returned %v", err)
+	}
+	checkMissing()
+	must(t, os.Rename(plan+".saved", plan))
 	invalid := strings.ReplaceAll(draft, "Depends on: none", "Depends on: APP-99")
 	write(t, plan, invalid)
-	invalidRevision := check(invalid, 1, 1, true)
+	invalidRevision := check(invalid, 1, 1, false, true)
 	if _, err := store.Publish(ctx, project.ID, revision, true); err == nil || !strings.Contains(err.Error(), "changed since preview") {
 		t.Fatalf("publishing the stale preview returned %v", err)
 	}
@@ -55,37 +86,43 @@ func TestPlanReviewFollowsSavedDraft(t *testing.T) {
 	}
 
 	write(t, plan, draft)
-	_, err := store.Publish(ctx, project.ID, revision, false)
+	// Chat intake can queue a card before the first publication.
+	_, err := store.QueueTask(ctx, project.ID, "APP-01", revision)
 	must(t, err)
-	check(draft, 0, 0, false)
+	write(t, plan, "")
+	check("", 1, 1, false, true)
+	write(t, plan, draft)
+	_, err = store.Publish(ctx, project.ID, revision, false)
+	must(t, err)
+	check(draft, 0, 0, false, false)
 
 	notes := "# Updated planning notes\n\n" + draft
 	write(t, plan, notes)
-	check(notes, 0, 0, false)
+	check(notes, 0, 0, false, false)
 	edited := strings.Replace(notes, "Implement APP-01", "Revise APP-01", 1)
 	write(t, plan, edited)
-	check(edited, 1, 0, true)
+	check(edited, 1, 0, false, true)
 	write(t, plan, notes)
-	check(notes, 0, 0, false)
+	check(notes, 0, 0, false, false)
 
 	invalid = notes + "\n## Tasks\n"
 	write(t, plan, invalid)
-	check(invalid, 0, 1, true)
+	check(invalid, 0, 1, false, true)
 
 	// Removing all tasks is a reviewable change to a published plan.
 	write(t, plan, "## Tasks\n")
-	check("## Tasks\n", 1, 0, true)
+	check("## Tasks\n", 1, 0, false, true)
 
 	intake := notes + taskMarkdown("APP-02", "none", ClaudeAgent)
 	write(t, plan, intake)
-	intakeRevision := check(intake, 1, 0, true)
+	intakeRevision := check(intake, 1, 0, false, true)
 	_, err = store.QueueTask(ctx, project.ID, "APP-02", intakeRevision)
 	must(t, err)
-	check(intake, 0, 0, false)
+	check(intake, 0, 0, false, false)
 
 	// The original revision now omits the card added through intake.
 	write(t, plan, draft)
-	check(draft, 1, 0, true)
+	check(draft, 1, 0, false, true)
 }
 
 func TestPublishRunChoiceSurvivesConcurrentSubmissions(t *testing.T) {

@@ -220,6 +220,41 @@ test('Claude live foreground chats open only in their owning editor context', as
   assert.deepEqual(requests, [`vscode://anthropic.claude-code/open?session=${id}`]);
 });
 
+test('Claude Planning Chat reuses a live terminal and supplies the guide on each launch', async () => {
+  const id = 'f0f95163-c4e9-4d9d-96c6-9de763817689';
+  const terminals = [];
+  let reveals = 0;
+  const vscode = {
+    window: {
+      terminals,
+      onDidCloseTerminal: () => ({ dispose() {} }),
+      createTerminal(options) {
+        const terminal = { creationOptions: options, show: () => reveals++ };
+        terminals.push(terminal);
+        return terminal;
+      }
+    },
+    workspace: { workspaceFolders: [{ uri: { scheme: 'file', fsPath: '/workspace/project' } }] },
+    extensions: { getExtension: () => ({ packageJSON: { version: '2.1.337' } }) },
+    ViewColumn: { Beside: -2 }
+  };
+  const session = { id, agent: 'claude', launcher: 'claude-interactive', cwd: '/workspace/project', status: 'idle', planningGuidePending: true };
+  const options = { planning: true, planningInstructions: 'Registered plan and planning guide' };
+  const runtime = { claude: 'claude' };
+  assert.equal(await createLauncher(vscode).open(session, runtime, options), true);
+  assert.equal(await createLauncher(vscode).open(session, runtime, options), true);
+  assert.equal(terminals.length, 1);
+  terminals[0].exitStatus = { code: 0 };
+  assert.equal(await createLauncher(vscode).open(session, runtime, options), true);
+  assert.equal(terminals.length, 2);
+  const args = ['--resume', id, '--permission-mode', 'manual', '--append-system-prompt', options.planningInstructions];
+  for (const terminal of terminals) {
+    assert.deepEqual(terminal.creationOptions.shellArgs, args);
+    assert.equal(terminal.creationOptions.cwd, session.cwd);
+  }
+  assert.equal(reveals, 3);
+});
+
 test('a saved Claude worktree chat opens beside the board when the native extension supports it', async t => {
   const id = 'f0f95163-c4e9-4d9d-96c6-9de763817689';
   const chat = { id, agent: 'claude', launcher: 'claude-interactive', status: 'idle', cwd: '/runner/project-worktree' };

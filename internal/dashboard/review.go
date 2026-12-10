@@ -27,19 +27,12 @@ func (e *Engine) Planning(ctx context.Context, projectID, agent, id, instruction
 	}
 	if !replace && id == "" && project.PlanningSession != "" {
 		if session := state.Sessions[sessionKey(project.PlanningAgent, project.PlanningSession)]; session != nil {
-			if session.Launcher == "claude-new" {
-				// The terminal may have started the session since the last inventory poll.
-				observed, _ := e.providers[ClaudeAgent].Inventory(ctx, nil)
-				for _, candidate := range observed {
-					if candidate.ID == session.ID {
-						current, _ := mergeObservation(candidate, session)
-						return current, nil
-					}
-				}
-			}
-			return *session, nil
+			return e.planningLaunch(ctx, *session), nil
 		}
 		return Session{Agent: project.PlanningAgent, ID: project.PlanningSession, CWD: project.Path, Title: project.Name + " planning"}, nil
+	}
+	if id == "" && agent == "" && project.PendingCodexPlanning != nil {
+		agent = CodexAgent
 	}
 	agent = firstNonempty(agent, project.DefaultAgent)
 	if !validAgent(agent) {
@@ -56,7 +49,7 @@ func (e *Engine) Planning(ctx context.Context, projectID, agent, id, instruction
 			if current != nil && current.Managed {
 				return errors.New("the selected chat belongs to a runner-managed task")
 			}
-			if reason := planningConflicts(*state, projectID)[key]; reason != "" {
+			if reason := planningConflicts(*state, projectID, id == "")[key]; reason != "" {
 				return errors.New(reason)
 			}
 			if project.PlanningSession != session.ID || project.PlanningAgent != session.Agent {
@@ -80,6 +73,7 @@ func (e *Engine) Planning(ctx context.Context, projectID, agent, id, instruction
 				}
 			}
 			project.PlanningAgent, project.PlanningSession = session.Agent, session.ID
+			project.PendingCodexPlanning = nil
 			state.Sessions[key] = &session
 			return nil
 		})
@@ -89,23 +83,91 @@ func (e *Engine) Planning(ctx context.Context, projectID, agent, id, instruction
 		return session, err
 	}
 	if id != "" {
-		return pin(Session{ID: id, Agent: agent})
+		session, err := pin(Session{ID: id, Agent: agent})
+		if err != nil {
+			return session, err
+		}
+		return e.planningLaunch(ctx, session), nil
 	}
 	if agent == ClaudeAgent {
 		id, err := newID()
 		if err != nil {
 			return Session{}, err
 		}
-		session := Session{ID: id, Agent: agent, Title: project.Name + " planning", CWD: project.Path, Status: SessionUnknown, Launcher: "claude-new"}
+		session := Session{ID: id, Agent: agent, Title: project.Name + " planning", CWD: project.Path,
+			Status: SessionUnknown, Launcher: "claude-new", ClaudePlanningGuide: true}
 		return pin(session)
 	}
+	launch := Launch{Title: project.Name + " planning", Directory: project.Path, project: project}
+	if codex, ok := e.providers[agent].(*Codex); ok && (instructions != "" || project.PendingCodexPlanning != nil) {
+		return e.prepareCodexPlanning(ctx, project, codex, launch, instructions, pin)
+	}
 	var session Session
-	err = e.providers[agent].Start(ctx, Launch{Title: project.Name + " planning", Directory: project.Path, Instructions: instructions, project: project}, func(started Session) error {
+	err = e.providers[agent].Start(ctx, launch, func(started Session) error {
 		var err error
 		session, err = pin(started)
 		return err
 	})
 	return session, err
+}
+
+func (e *Engine) planningLaunch(ctx context.Context, session Session) Session {
+	if session.Launcher != "claude-new" {
+		return session
+	}
+	session.ClaudePlanningGuide = true
+	// The terminal may have started the session since the last inventory poll.
+	observed, _ := e.providers[ClaudeAgent].Inventory(ctx, nil)
+	for _, candidate := range observed {
+		if candidate.ID == session.ID {
+			current, _ := mergeObservation(candidate, &session)
+			return current
+		}
+	}
+	// A closed session may have saved a transcript before it appeared in Agent View.
+	if claudeTranscriptPath(session) != "" {
+		session.Launcher, session.Status = "claude-interactive", SessionIdle
+	}
+	return session
+}
+
+func (e *Engine) prepareCodexPlanning(ctx context.Context, project *Project, codex *Codex, launch Launch, instructions string, pin func(Session) (Session, error)) (Session, error) {
+	save := func(setup *codexPlanningSetup) error {
+		return e.store.Change(ctx, func(state *State) error {
+			current := state.Projects[project.ID]
+			if current == nil {
+				return errors.New("project is unavailable")
+			}
+			current.PendingCodexPlanning = setup
+			return nil
+		})
+	}
+	setup := project.PendingCodexPlanning
+	if setup == nil {
+		// Reserve the native ID before loading the guide. Keep the previous pin during setup.
+		setup = &codexPlanningSetup{Instructions: instructions, GuideUnsent: true}
+		if err := codex.Start(ctx, launch, func(session Session) error {
+			setup.Session = session
+			return save(setup)
+		}); err != nil {
+			return Session{}, err
+		}
+	}
+	if setup.Instructions != "" {
+		markAttempt := func() error {
+			attempt := *setup
+			attempt.GuideUnsent = false
+			return save(&attempt)
+		}
+		if err := codex.loadPlanningInstructions(ctx, *setup, markAttempt); err != nil {
+			return Session{}, err
+		}
+		// Remember the confirmed guide even if replacing the pin needs a later retry.
+		if err := save(&codexPlanningSetup{Session: setup.Session}); err != nil {
+			return Session{}, err
+		}
+	}
+	return pin(setup.Session)
 }
 
 // codexPlanningSession checks the exact pin without resuming it or changing it.
@@ -477,7 +539,7 @@ func (e *Engine) SessionsForPlanning(ctx context.Context, projectID, directory s
 			}
 		}
 	}
-	conflicts := planningConflicts(state, projectID)
+	conflicts := planningConflicts(state, projectID, false)
 	match := projectMatcher(ctx, state)
 	owners := map[string]*Project{}
 	var results []Session
@@ -513,11 +575,14 @@ func (e *Engine) SessionsForPlanning(ctx context.Context, projectID, directory s
 	return results, nil
 }
 
-func planningConflicts(state State, projectID string) map[string]string {
+func planningConflicts(state State, projectID string, allowPending bool) map[string]string {
 	conflicts := map[string]string{}
 	for _, project := range state.Projects {
 		if project.ID != projectID && project.PlanningSession != "" {
 			conflicts[sessionKey(project.PlanningAgent, project.PlanningSession)] = "this session is already pinned to another project"
+		}
+		if setup := project.PendingCodexPlanning; setup != nil && (project.ID != projectID || !allowPending) {
+			conflicts[sessionKey(CodexAgent, setup.Session.ID)] = "this Planning Chat is still loading its guide"
 		}
 	}
 	for _, task := range state.Tasks {

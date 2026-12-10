@@ -139,6 +139,7 @@ func mergeObservation(session Session, previous *Session) (Session, bool) {
 	session.Token = firstNonempty(session.Token, previous.Token)
 	session.Launcher = firstNonempty(session.Launcher, previous.Launcher)
 	session.Managed, session.Owned = session.Managed || previous.Managed, session.Owned || previous.Owned
+	session.ClaudePlanningGuide = session.ClaudePlanningGuide || previous.ClaudePlanningGuide || previous.Launcher == "claude-new"
 	if previous.FromHook && !session.FromHook && session.Status == SessionUnknown && fresh(previous.Updated) {
 		session.FromHook, session.Status, session.Reason, session.Updated = true, previous.Status, previous.Reason, previous.Updated
 	}
@@ -165,6 +166,9 @@ func recordObservation(state *State, session Session, projectID string) error {
 	taskID := session.TaskID
 	session.TaskID = ""
 	for _, project := range state.Projects {
+		if setup := project.PendingCodexPlanning; setup != nil && session.Agent == CodexAgent && session.ID == setup.Session.ID {
+			return nil
+		}
 		if session.Agent == CodexAgent && project.ownsReviewer(session.ID) {
 			session.Managed, session.Owned = true, true
 			state.Sessions[key] = &session

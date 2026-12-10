@@ -505,15 +505,6 @@ func (c *Codex) Start(ctx context.Context, launch Launch, bind func(Session) err
 	if started.Thread.ID == "" {
 		return errors.New("Codex App Server returned no thread ID")
 	}
-	if launch.Instructions != "" {
-		// Persist planning context before the first turn, including across a cold resume.
-		items := []map[string]any{{"type": "message", "role": "developer", "content": []map[string]string{
-			{"type": "input_text", "text": launch.Instructions},
-		}}}
-		if err := client.call(ctx, "thread/inject_items", map[string]any{"threadId": started.Thread.ID, "items": items}, nil); err != nil {
-			return fmt.Errorf("load Codex planning instructions: %w", err)
-		}
-	}
 	c.recordSubscription(client, started.Thread.ID)
 	session := Session{ID: started.Thread.ID, Agent: CodexAgent, Title: launch.Title, CWD: launch.Directory,
 		Status: SessionUnknown, Launcher: "codex-app-server", Managed: launch.Prompt != "", Owned: true, Updated: nowMillis()}

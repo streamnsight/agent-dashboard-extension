@@ -243,7 +243,7 @@ function lane(project, tasks, collapsible) {
     gear.setAttribute('aria-haspopup', 'dialog');
     gear.title = 'Project Settings';
     gear.dataset.projectSettings = project.id;
-    actions.append(gear, button('Planning Chat', () => send('planning', { projectId: project.id })));
+    actions.append(gear, button('Planning Chat', () => send('planning', { projectId: project.id }), plan?.empty ? 'primary' : ''));
     const more = node('details', 'more');
     more.append(node('summary', '', 'More'));
     const options = node('div', 'more-options');
@@ -537,6 +537,7 @@ function renderPreview(preview) {
   const body = showDrawer('Plan Preview', 'preview', title || state?.projects[project]?.name);
   const repair = plan.issues.length > 0;
   const importTasks = !repair && plan.tasks.length === 0;
+  const startPlanning = importTasks && !plan.publishedRevision && !plan.needsReview;
   if (repair) {
     const issues = node('ul', 'issues');
     for (const issue of plan.issues) issues.append(node('li', '', `Line ${issue.line}${issue.task ? ` · ${issue.task}` : ''} · ${issue.reason}`));
@@ -553,7 +554,7 @@ function renderPreview(preview) {
       changes.append(row);
     }
     body.append(changes);
-  } else if (!repair) {
+  } else if (!repair && !startPlanning) {
     body.append(node('p', 'subtle', plan.revision === plan.publishedRevision ? 'This saved revision is published.' : 'This draft has no card changes.'));
   }
   const changed = new Set(plan.changes.map(change => change.id));
@@ -564,12 +565,16 @@ function renderPreview(preview) {
     body.append(node('h3', '', 'Held tasks'), list);
   }
   const actions = node('div', 'actions');
+  if (startPlanning) {
+    body.append(node('p', 'subtle', 'Describe what you want this project to accomplish in Planning Chat.'));
+    actions.append(button('Planning Chat', () => send('planning', { projectId: project }), 'primary'));
+  }
   if (repair || importTasks) {
     body.append(node('p', 'subtle', repair
       ? 'Use the validation issues, chat history, and local planning documents to prepare a repair.'
       : 'Import tasks from the planning chat and local planning documents.'));
     actions.append(button(repair ? 'Repair with Planning Chat' : 'Import with Planning Chat',
-      () => send('draftAdoption', { projectId: project, revision: plan.revision }), 'primary'));
+      () => send('draftAdoption', { projectId: project, revision: plan.revision }), startPlanning ? '' : 'primary'));
   }
   const publishButtons = [
     { title: 'Publish Plan', start: false, detail: 'Publish the revision and keep the project’s current Run or Pause state' },

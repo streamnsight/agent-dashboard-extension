@@ -4,6 +4,7 @@
 package dashboard
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"errors"
@@ -35,6 +36,7 @@ type planSummary struct {
 	ChangeCount       int    `json:"changeCount"`
 	IssueCount        int    `json:"issueCount"`
 	NeedsReview       bool   `json:"needsReview"`
+	Empty             bool   `json:"empty,omitempty"`
 }
 
 func (s *Store) Register(ctx context.Context, dir, agent string) (Project, error) {
@@ -144,19 +146,28 @@ func (s *Store) Preview(ctx context.Context, projectID string) (PlanPreview, err
 	if project == nil {
 		return PlanPreview{}, errors.New("project is unavailable")
 	}
-	draft, err := readDraft(project)
+	draft, err := readDraft(state, project)
 	if err != nil {
 		return PlanPreview{}, err
 	}
 	return previewPlan(state, project, draft), nil
 }
 
-func readDraft(project *Project) (Draft, error) {
+func readDraft(state State, project *Project) (Draft, error) {
 	markdown, err := os.ReadFile(filepath.Join(project.Path, "PLAN.md"))
 	if err != nil {
 		return Draft{}, err
 	}
+	if len(bytes.TrimSpace(markdown)) == 0 && awaitingFirstPlan(state, project) {
+		return Draft{Revision: revisionOf(markdown), Tasks: []TaskSpec{}, Issues: []PlanIssue{}}, nil
+	}
 	return ParsePlan(markdown), nil
+}
+
+func awaitingFirstPlan(state State, project *Project) bool {
+	return project.Revision == "" && !slices.ContainsFunc(visibleTasks(state, project.ID), func(task *Task) bool {
+		return task.Source == "plan" && task.Published
+	})
 }
 
 func previewPlan(state State, project *Project, draft Draft) PlanPreview {

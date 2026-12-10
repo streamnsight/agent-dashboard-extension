@@ -84,19 +84,48 @@ if (args[0] === '--version') {
   const cwd = fs.realpathSync(process.cwd());
   const sessions = inventory();
   if (sessions.some(session => session.sessionId === sessionId)) throw new Error('A saved planning session was started again.');
-  sessions.push({ sessionId, cwd, name: 'Test planning chat', kind: 'interactive', status: 'idle', startedAt: Date.now() });
-  saveInventory(sessions);
   const append = args.indexOf('--append-system-prompt');
   const instructions = append < 0 ? undefined : args[append + 1];
+  sessions.push({ sessionId, cwd, name: 'Test planning chat', kind: 'interactive', status: 'idle', startedAt: Date.now() });
+  appendPlanningRecord(sessionId, cwd, { type: 'system', subtype: 'local_command', content: 'Session renamed' });
+  saveInventory(sessions);
   fs.writeFileSync(stateFile + '.planning-started', JSON.stringify({ sessionId, cwd, instructions }));
 } else if (args[0] === '--resume') {
   if (planningTerminal && fs.existsSync(stateFile + '.planning-fail-resume')) process.exit(23);
-  const session = inventory().find(entry => entry.sessionId === args[1]);
+  const sessions = inventory();
+  const sessionId = args[1];
+  const session = sessions.find(entry => entry.sessionId === sessionId);
   if (!session) throw new Error('The planning chat ID is missing.');
-  fs.writeFileSync(stateFile + '.planning-resumed', JSON.stringify({ sessionId: args[1], cwd: fs.realpathSync(process.cwd()) }));
-  if (args.includes('--print')) draftPlan(session, fs.readFileSync(0, 'utf8'));
+  const cwd = fs.realpathSync(process.cwd());
+  const append = args.indexOf('--append-system-prompt');
+  const instructions = append < 0 ? undefined : args[append + 1];
+  if (instructions && session.name !== 'Test planning chat') {
+    throw new Error('An adopted chat should use its own instructions.');
+  }
+  fs.writeFileSync(stateFile + '.planning-resumed', JSON.stringify({ sessionId, cwd, instructions }));
+  if (args.includes('--print')) {
+    const request = fs.readFileSync(0, 'utf8');
+    if (request === 'Plan a sample task for this test project.') {
+      const destination = /^Use (".+") as the project plan\.$/m.exec(instructions || '');
+      if (!destination || !instructions.includes('What would you like this project to accomplish?')) {
+        throw new Error('The planning chat needs its registered plan path and opening question.');
+      }
+      fs.writeFileSync(JSON.parse(destination[1]), '# Test project\n\n## Tasks\n\n### TEST-01 Sample task\n\nDraft text.\n\n#### Acceptance criteria\n\n- The test passes.\n');
+      session.brief = request;
+      appendPlanningRecord(sessionId, cwd, { type: 'assistant', message: { id: 'msg_planning_fixture', model: 'claude-sonnet-4-6', content: 'Draft saved.' } });
+      saveInventory(sessions);
+    } else {
+      draftPlan(session, request);
+    }
+  }
 } else {
   throw new Error('Unexpected command in the Claude test fixture.');
+}
+
+function appendPlanningRecord(sessionId, cwd, record) {
+  const project = path.join(process.env.CLAUDE_CONFIG_DIR, 'projects', cwd.replace(/[^A-Za-z0-9]/g, '-'));
+  fs.mkdirSync(project, { recursive: true });
+  fs.appendFileSync(path.join(project, `${sessionId}.jsonl`), JSON.stringify({ sessionId, ...record }) + '\n');
 }
 
 function draftPlan(session, request) {

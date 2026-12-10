@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -115,5 +116,88 @@ func TestPlanningChoicesLeaveAmbiguousWorktreeUnassigned(t *testing.T) {
 		if project.ID == first.ID && len(choices) != 0 || project.ID == second.ID && (len(choices) != 1 || choices[0].ID != "registered") {
 			t.Fatalf("unexpected candidates for %s: %+v", project.Name, choices)
 		}
+	}
+}
+
+func TestClaudePlanningReusesPinBeforeAndAfterSavingHistory(t *testing.T) {
+	ctx := context.Background()
+	store, root := testStore(t)
+	project, err := store.Register(ctx, root, ClaudeAgent)
+	must(t, err)
+	profile := t.TempDir()
+	t.Setenv("CLAUDE_CONFIG_DIR", profile)
+	engine, _, _ := simulatedEngine(store)
+	first, err := engine.Planning(ctx, project.ID, "", "", "Planning guide", false)
+	must(t, err)
+	retried, err := engine.Planning(ctx, project.ID, "", "", "Planning guide", false)
+	must(t, err)
+	if first.ID == "" || first.Launcher != "claude-new" || !first.ClaudePlanningGuide || first != retried {
+		t.Fatalf("retrying an unopened Claude chat should reuse its allocated ID: %+v, %+v", first, retried)
+	}
+
+	history := filepath.Join(profile, "projects", claudeDirectorySeparator.ReplaceAllString(project.Path, "-"), first.ID+".jsonl")
+	must(t, os.MkdirAll(filepath.Dir(history), 0o700))
+	restarted, _, claude := simulatedEngine(store)
+	write(t, history, "")
+	retried, err = restarted.Planning(ctx, project.ID, "", "", "Planning guide", false)
+	must(t, err)
+	if retried != first {
+		t.Fatalf("an empty transcript should keep the allocated startup ID: %+v", retried)
+	}
+	saved := Session{Agent: ClaudeAgent, ID: first.ID, CWD: first.CWD, Launcher: "claude-interactive", Status: SessionIdle}
+	localOnly := `{"type":"user","message":{"content":"<command-name>/rename</command-name>"}}` + "\n" +
+		`{"type":"system","subtype":"local_command","content":"Session renamed"}` + "\n"
+	write(t, history, localOnly)
+	resumed, err := restarted.Planning(ctx, project.ID, "", "", "Planning guide", false)
+	must(t, err)
+	if resumed.ID != first.ID || resumed.CWD != first.CWD || resumed.Launcher != saved.Launcher || !resumed.ClaudePlanningGuide {
+		t.Fatalf("a local-only transcript should resume the pin with the guide: %+v", resumed)
+	}
+	must(t, restarted.applySnapshot(ctx, providerSnapshot{agent: ClaudeAgent, sessions: []Session{saved}}))
+	reopened, err := OpenStore(store.dataDir)
+	must(t, err)
+	t.Cleanup(func() { must(t, reopened.Close()) })
+	restarted, _, claude = simulatedEngine(reopened)
+	resumed, err = restarted.Planning(ctx, project.ID, "", "", "Planning guide", false)
+	must(t, err)
+	if resumed.ID != first.ID || resumed.Launcher != saved.Launcher || !resumed.ClaudePlanningGuide {
+		t.Fatalf("the provider observation and restart should retain the planning guide: %+v", resumed)
+	}
+
+	const brief = `{"type":"user","message":{"content":"Build an export for the project"}}` + "\n"
+	reply := `{"type":"assistant","sessionId":"` + first.ID + `","message":{"id":"msg_first","model":"claude-sonnet-4-6","content":"I can draft an export task."}}` + "\n"
+	const compacted = `{"type":"system","subtype":"compact_boundary"}` + "\n"
+	largeEntry := `{"type":"user","message":{"content":"` + strings.Repeat("a", claudeTranscriptTail+1) + `"}}` + "\n"
+	for _, transcript := range []string{localOnly + brief + reply, localOnly + brief + reply + compacted + largeEntry} {
+		write(t, history, transcript)
+		resumed, err := restarted.Planning(ctx, project.ID, "", "", "Planning guide", false)
+		must(t, err)
+		if resumed.ID != first.ID || resumed.CWD != first.CWD || resumed.Launcher != "claude-interactive" || resumed.Status != SessionIdle || !resumed.ClaudePlanningGuide || claude.starts != 0 {
+			t.Fatalf("a saved conversation of %d bytes should resume on the same pin with the guide: %+v", len(transcript), resumed)
+		}
+		contents, err := os.ReadFile(history)
+		must(t, err)
+		if string(contents) != transcript {
+			t.Fatal("reopening the chat changed its transcript")
+		}
+	}
+	selected, err := restarted.Planning(ctx, project.ID, ClaudeAgent, first.ID, "Planning guide", true)
+	must(t, err)
+	if selected.ID != first.ID || !selected.ClaudePlanningGuide {
+		t.Fatalf("reselecting the established pin should preserve its initialized history: %+v", selected)
+	}
+
+	adopted := saved
+	adopted.ID, err = newID()
+	must(t, err)
+	write(t, filepath.Join(filepath.Dir(history), adopted.ID+".jsonl"), localOnly)
+	must(t, reopened.Change(ctx, func(state *State) error {
+		state.Sessions[sessionKey(ClaudeAgent, adopted.ID)] = &adopted
+		return nil
+	}))
+	selected, err = restarted.Planning(ctx, project.ID, ClaudeAgent, adopted.ID, "Planning guide", true)
+	must(t, err)
+	if selected.ID != adopted.ID || selected.ClaudePlanningGuide {
+		t.Fatalf("adopting an existing chat should keep its original instructions: %+v", selected)
 	}
 }

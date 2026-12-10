@@ -19,16 +19,23 @@ var claudeSessionUUID = regexp.MustCompile(`(?i)^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-
 var claudeDirectorySeparator = regexp.MustCompile(`[^A-Za-z0-9]`)
 
 func claudeTranscript(session Session) []claudeTranscriptEntry {
+	if file := claudeTranscriptPath(session); file != "" {
+		return readClaudeTranscript(file, session.ID)
+	}
+	return nil
+}
+
+func claudeTranscriptPath(session Session) string {
 	config := claudeConfigDirectory()
 	if config == "" || !claudeSessionUUID.MatchString(session.ID) {
-		return nil
+		return ""
 	}
 	projects := filepath.Join(config, "projects")
 	filename := strings.ToLower(session.ID) + ".jsonl"
 	if session.CWD != "" {
 		project := claudeDirectorySeparator.ReplaceAllString(filepath.Clean(session.CWD), "-")
-		if file := filepath.Join(projects, project, filename); claudeRegularFile(file) {
-			return readClaudeTranscript(file, session.ID)
+		if file := filepath.Join(projects, project, filename); claudeSavedTranscript(file) {
+			return file
 		}
 	}
 	// Claude can store sessions from a worktree under another directory for the repository.
@@ -37,16 +44,16 @@ func claudeTranscript(session Session) []claudeTranscriptEntry {
 		if !directory.IsDir() {
 			continue
 		}
-		if file := filepath.Join(projects, directory.Name(), filename); claudeRegularFile(file) {
-			return readClaudeTranscript(file, session.ID)
+		if file := filepath.Join(projects, directory.Name(), filename); claudeSavedTranscript(file) {
+			return file
 		}
 	}
-	return nil
+	return ""
 }
 
-func claudeRegularFile(path string) bool {
+func claudeSavedTranscript(path string) bool {
 	info, err := os.Lstat(path)
-	return err == nil && info.Mode().IsRegular()
+	return err == nil && info.Mode().IsRegular() && info.Size() > 0
 }
 
 type claudeContentBlock struct {
