@@ -46,18 +46,21 @@ type hookTimeBoundary struct {
 // The indexes are one-based. The first interval can still be open at the
 // next index while a stop recorded at receipt is already in Intervals.
 type nativeTimeBoundaries struct {
-	Session       string `json:"session"`
-	StartInterval int    `json:"startInterval,omitempty"`
-	StartAfter    int64  `json:"startAfter,omitempty"`
-	EndInterval   int    `json:"endInterval,omitempty"`
-	EarlierEnds   []int  `json:"earlierEnds,omitempty"`
-	EndAt         int64  `json:"endAt,omitempty"`
-	WaitAt        int64  `json:"waitAt,omitempty"` // First wait since activity was last confirmed for this turn.
+	Session          string `json:"session"`
+	StartInterval    int    `json:"startInterval,omitempty"`
+	StartAfter       int64  `json:"startAfter,omitempty"`
+	EndInterval      int    `json:"endInterval,omitempty"`
+	EarlierEnds      []int  `json:"earlierEnds,omitempty"`
+	EndAt            int64  `json:"endAt,omitempty"`
+	WaitAt           int64  `json:"waitAt,omitempty"` // First wait since activity was last confirmed for this turn.
+	AnswerWaitAt     int64  `json:"answerWaitAt,omitempty"`
+	ObservedFollowUp string `json:"observedFollowUp,omitempty"`
 }
 
 type nativeTurnTiming struct {
 	activeInterval
 	completion string
+	nextTurn   string
 }
 
 // An observation belongs to a single store update. Updated on a Session can
@@ -363,8 +366,19 @@ func (log *activeTimeLog) refineNativeTime(key string, obs activeTimeObservation
 		return
 	}
 	// Look up the turns with pending corrections, even for long transcripts.
-	for turn := range log.Native {
+	for turn, bounds := range log.Native {
 		if saved, ok := (*obs.savedTurns)[turn]; ok {
+			if bounds.Session == key && bounds.AnswerWaitAt > 0 && saved.nextTurn != "" {
+				followUp := (*obs.savedTurns)[saved.nextTurn]
+				if followUp.completion != "" && obs.at > bounds.AnswerWaitAt && followUp.End <= obs.at {
+					// The answer is a separate turn. Its bounds alone cannot account for waits within it.
+					if followUp.completion == "completed" && (followUp.End == 0 || followUp.End > bounds.AnswerWaitAt) &&
+						bounds.ObservedFollowUp != saved.nextTurn {
+						log.Incomplete = true
+					}
+					bounds.AnswerWaitAt, bounds.ObservedFollowUp = 0, ""
+				}
+			}
 			log.refineNativeTurn(key, turn, obs.at, saved)
 		}
 	}
@@ -410,7 +424,7 @@ func (log *activeTimeLog) refineNativeTurn(key, turn string, at int64, saved nat
 		}
 		bounds.EndInterval, bounds.EarlierEnds = 0, nil
 	}
-	if bounds.StartInterval == 0 && bounds.EndInterval == 0 && bounds.WaitAt == 0 {
+	if bounds.StartInterval == 0 && bounds.EndInterval == 0 && bounds.WaitAt == 0 && bounds.AnswerWaitAt == 0 {
 		delete(log.Native, turn)
 	}
 }
@@ -428,7 +442,9 @@ func (run *Run) timeLog(role string) *activeTimeLog {
 
 func (run *Run) noteUnmeasuredWait(role, key string, session *Session) {
 	waitTurn := firstNonempty(session.activeTime.waitTurn, session.TurnID)
-	if session.activeTime.waitTurn == "" && session.Status == SessionWaiting && session.turnFinished(waitTurn) {
+	input := session.Input
+	blockingQuestion := input.pending() && input.Blocking && input.TurnID == waitTurn
+	if !blockingQuestion && session.activeTime.waitTurn == "" && session.Status == SessionWaiting && session.turnFinished(waitTurn) {
 		// A live wait can precede the identity of the next turn.
 		waitTurn = ""
 	}
@@ -436,11 +452,17 @@ func (run *Run) noteUnmeasuredWait(role, key string, session *Session) {
 		measured := log.Session == key && (log.Turn == waitTurn ||
 			(log.Open != nil && (log.Turn == "" || waitTurn == "") && !session.turnFinished(log.Turn)))
 		log.Incomplete = log.Incomplete || !measured
-		if measured && waitTurn != "" && log.Turn == waitTurn && session.Agent == CodexAgent &&
-			session.Managed && session.Owned && !session.turnFinished(waitTurn) {
-			bounds := log.nativeBoundaries(key, waitTurn)
-			if bounds.WaitAt == 0 {
-				bounds.WaitAt = session.activeTime.at
+		if measured && waitTurn != "" && log.Turn == waitTurn && session.Agent == CodexAgent && session.Managed && session.Owned {
+			if blockingQuestion {
+				bounds := log.nativeBoundaries(key, waitTurn)
+				if bounds.AnswerWaitAt == 0 {
+					bounds.AnswerWaitAt = session.activeTime.at
+				}
+			} else if !session.turnFinished(waitTurn) {
+				bounds := log.nativeBoundaries(key, waitTurn)
+				if bounds.WaitAt == 0 {
+					bounds.WaitAt = session.activeTime.at
+				}
 			}
 		}
 		return
@@ -549,6 +571,11 @@ func (state *State) observeActiveTime(run *Run, role string, session *Session, e
 	}
 	if obs.nativeTurn == "" {
 		log.useSavedStart(obs)
+	}
+	if native && log.Session == key && log.Turn != session.TurnID {
+		if bounds := log.Native[log.Turn]; bounds != nil && bounds.AnswerWaitAt > 0 && bounds.ObservedFollowUp == "" && obs.at >= bounds.AnswerWaitAt {
+			bounds.ObservedFollowUp = session.TurnID
+		}
 	}
 	log.Open.End = obs.at
 	log.bindTurn(key, session, native)
@@ -679,7 +706,18 @@ func (state *State) recordActiveTime() {
 
 func (log *activeTimeLog) restoreNativeWait(session *Session) {
 	if log.Open != nil || session == nil || session.Agent != CodexAgent || !session.Managed || !session.Owned ||
-		session.taskStatus() != SessionWaiting || log.Observed == 0 {
+		log.Observed == 0 || log.Turn == "" {
+		return
+	}
+	if input := session.Input; input != nil && input.Blocking && input.TurnID == log.Turn &&
+		(input.pending() || (!log.Incomplete && session.TurnID != "" && session.TurnID != log.Turn)) {
+		// The recorded question may predate tracking the answer's observation.
+		bounds := log.nativeBoundaries(log.Session, log.Turn)
+		if bounds.AnswerWaitAt == 0 {
+			bounds.AnswerWaitAt = log.Observed
+		}
+	}
+	if session.taskStatus() != SessionWaiting {
 		return
 	}
 	events := session.activityEvents()

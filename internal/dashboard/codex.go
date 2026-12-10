@@ -359,7 +359,7 @@ func (turn codexTurn) finished() bool {
 }
 
 func (obs *activeTimeObservation) addSavedTurnTimes(turns []codexTurn) {
-	for _, turn := range turns {
+	for i, turn := range turns {
 		if turn.ID == "" || (turn.StartedAt <= 0 && turn.CompletedAt <= 0 && !turn.finished()) {
 			continue
 		}
@@ -375,6 +375,9 @@ func (obs *activeTimeObservation) addSavedTurnTimes(turns []codexTurn) {
 		}
 		if turn.finished() {
 			saved.completion = turn.Status
+		}
+		if i+1 < len(turns) && turns[i+1].ID != "" {
+			saved.nextTurn = turns[i+1].ID
 		}
 		(*obs.savedTurns)[turn.ID] = saved
 	}

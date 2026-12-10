@@ -1420,6 +1420,90 @@ func TestActiveTimeRecognizesSavedBlockingQuestion(t *testing.T) {
 	}
 }
 
+func TestActiveTimeMarksAnUnobservedAnswerTurn(t *testing.T) {
+	for _, scenario := range []struct {
+		name                                    string
+		observed, legacyWait, legacyDone, later bool
+	}{
+		{name: "answer completed offline"},
+		{name: "observed answer", observed: true},
+		{name: "wait saved by an earlier runner", legacyWait: true},
+		{name: "answer saved by an earlier runner", legacyDone: true},
+		{name: "a later turn was observed first", later: true},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			ctx := context.Background()
+			store, _, _ := activeTimeCodexFixture(t)
+			base := time.Now().Unix() - 60
+			at := func(offset int64) int64 { return (base + offset) * 1_000 }
+			poll := func(seconds int64, status string, turns ...codexTurn) {
+				t.Helper()
+				engine := NewEngine(store, ProviderConfig{})
+				known := *readState(t, store).Sessions["codex:thread"]
+				thread := codexThread{ID: known.ID, UpdatedAt: base + seconds, Turns: turns}
+				thread.Status.Type = status
+				session := engine.providers[CodexAgent].(*Codex).threadSession(thread, known)
+				session.activeTime.at = at(seconds)
+				must(t, engine.applySnapshot(ctx, providerSnapshot{agent: CodexAgent, sessions: []Session{session}}))
+			}
+			restart := func() {
+				t.Helper()
+				must(t, store.Close())
+				reopened, err := OpenStore(store.dataDir)
+				must(t, err)
+				t.Cleanup(func() { _ = reopened.Close() })
+				store = reopened
+			}
+			check := func(want []activeInterval, incomplete bool) {
+				t.Helper()
+				log := readState(t, store).Runs["attempt"].ActiveTime[workerTime]
+				if log == nil || log.Open != nil || log.Incomplete != incomplete || !reflect.DeepEqual(log.Intervals, want) {
+					t.Fatalf("timing = %+v, want %v with incomplete=%v", log, want, incomplete)
+				}
+			}
+			question := codexTurn{ID: "question", Status: "inProgress", StartedAt: base + 1}
+			poll(2, "active", question)
+			question.Status, question.CompletedAt = "completed", base+4
+			question.Items = []json.RawMessage{json.RawMessage(`{"type":"agentMessage","id":"question-message","phase":"final_answer","text":"[[dashboard:needs-input]]\nProceed?"}`)}
+			poll(5, "idle", question)
+			want := []activeInterval{{at(1), at(4)}}
+			check(want, false)
+			if scenario.legacyWait || scenario.legacyDone {
+				// The previous format discarded timing metadata after the question turn completed.
+				must(t, store.Change(ctx, func(state *State) error {
+					delete(state.Runs["attempt"].ActiveTime[workerTime].Native, question.ID)
+					return nil
+				}))
+			}
+			if !scenario.legacyDone {
+				restart()
+			}
+			answer := codexTurn{ID: "answer", Status: "inProgress", StartedAt: base + 12}
+			if scenario.observed {
+				poll(13, "active", question, answer)
+				want = append(want, activeInterval{at(12), at(15)})
+			}
+			answer.Status, answer.CompletedAt = "completed", base+15
+			if scenario.later {
+				later := codexTurn{ID: "later", Status: "inProgress", StartedAt: base + 20}
+				poll(21, "active", later)
+				later.Status, later.CompletedAt = "completed", base+23
+				poll(24, "idle", question, answer, later)
+				want = append(want, activeInterval{at(20), at(23)})
+				check(want, true)
+				return
+			}
+			poll(16, "idle", question, answer)
+			if scenario.legacyDone {
+				check(want, false)
+			}
+			restart()
+			poll(16, "idle", question, answer)
+			check(want, !scenario.observed)
+		})
+	}
+}
+
 func TestActiveTimeTracksFirstWaitForClaudeAndDiscoveredCodex(t *testing.T) {
 	t.Run("Claude inventory", func(t *testing.T) {
 		store, root := testStore(t)
