@@ -312,6 +312,87 @@ func activeTimeCodexFixture(t *testing.T) (*Store, func() *Codex, *rpcSocket) {
 	return store, createProvider, &rpcSocket{done: make(chan struct{})}
 }
 
+func TestActiveTimeDoesNotBackfillFirstObservedWait(t *testing.T) {
+	for _, scenario := range []struct {
+		name                          string
+		unidentified, restart, legacy bool
+	}{
+		{name: "same runner"},
+		{name: "before turn identity", unidentified: true},
+		{name: "restart during wait", restart: true},
+		{name: "restart during legacy wait", restart: true, legacy: true},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			ctx := context.Background()
+			store, _, _ := activeTimeCodexFixture(t)
+			start := time.Now().Unix() - 60
+			observe := func(status string, flags []string, turn codexTurn, at int64) {
+				t.Helper()
+				engine := NewEngine(store, ProviderConfig{})
+				codex := engine.providers[CodexAgent].(*Codex)
+				known := *readState(t, store).Sessions["codex:thread"]
+				thread := codexThread{ID: known.ID, UpdatedAt: at}
+				thread.Status.Type, thread.Status.Flags = status, flags
+				if turn.ID != "" {
+					thread.Turns = []codexTurn{turn}
+				}
+				session := codex.threadSession(thread, known)
+				session.activeTime.at = at * 1_000
+				must(t, engine.applySnapshot(ctx, providerSnapshot{agent: CodexAgent, sessions: []Session{session}}))
+			}
+			turn := codexTurn{ID: "work", Status: "inProgress", StartedAt: start}
+			waitingTurn := turn
+			if scenario.unidentified {
+				waitingTurn = codexTurn{}
+			}
+			observe("active", []string{"waitingOnUserInput"}, waitingTurn, start+2)
+			waiting := readState(t, store)
+			if waiting.Runs["attempt"].ActiveTime[workerTime] != nil || waiting.Sessions["codex:thread"].activityEvents().LastWaitAt != (start+2)*1_000 {
+				t.Fatal("the first wait should persist a boundary before any interval is measured")
+			}
+			if scenario.legacy {
+				must(t, store.Change(ctx, func(state *State) error {
+					session := state.Sessions["codex:thread"]
+					events := session.activityEvents()
+					events.LastWaitAt, events.LastWaitTurn = 0, ""
+					session.ActivityEvents = &events
+					return nil
+				}))
+			}
+			if scenario.restart {
+				must(t, store.Close())
+				reopened, err := OpenStore(store.dataDir)
+				must(t, err)
+				t.Cleanup(func() { _ = reopened.Close() })
+				store = reopened
+				if !scenario.legacy && readState(t, store).Sessions["codex:thread"].activityEvents().LastWaitAt != (start+2)*1_000 {
+					t.Fatal("restart changed the saved wait boundary")
+				}
+			}
+			observe("active", nil, turn, start+7)
+			turn.Status, turn.CompletedAt = "completed", start+10
+			observe("idle", nil, turn, start+12)
+			observe("idle", nil, turn, start+12)
+			log := readState(t, store).Runs["attempt"].ActiveTime[workerTime]
+			want := []activeInterval{{(start + 7) * 1_000, (start + 10) * 1_000}}
+			if log == nil || log.Open != nil || !reflect.DeepEqual(log.Intervals, want) {
+				t.Fatalf("saved completion changed a wait-first interval: got %+v, want 3000 ms from %v", log, want)
+			}
+			if !scenario.legacy {
+				next := codexTurn{ID: "next", Status: "inProgress", StartedAt: start + 14}
+				observe("active", nil, next, start+16)
+				next.Status, next.CompletedAt = "completed", start+18
+				observe("idle", nil, next, start+20)
+				log = readState(t, store).Runs["attempt"].ActiveTime[workerTime]
+				want = append(want, activeInterval{(start + 14) * 1_000, (start + 18) * 1_000})
+				if log == nil || log.Open != nil || !reflect.DeepEqual(log.Intervals, want) {
+					t.Fatalf("the next turn should still use its own saved start: got %+v, want %v", log, want)
+				}
+			}
+		})
+	}
+}
+
 func TestActiveTimeUsesNativeStartAfterActiveStatus(t *testing.T) {
 	store, createProvider, client := activeTimeCodexFixture(t)
 	codex := createProvider()

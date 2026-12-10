@@ -55,6 +55,17 @@ func (obs activeTimeObservation) hasSavedNativeTime() bool {
 	return obs.nativeTurn != "" && (obs.start > 0 || obs.end > 0)
 }
 
+func (session *Session) rememberObservedWait(at int64) {
+	if session.Agent != CodexAgent || !session.Managed || !session.Owned || session.taskStatus() != SessionWaiting {
+		return
+	}
+	events := session.activityEvents()
+	if at > events.LastWaitAt {
+		events.LastWaitAt, events.LastWaitTurn = at, session.TurnID
+		session.ActivityEvents = &events
+	}
+}
+
 func (log *activeTimeLog) close(end int64) {
 	interval := *log.Open
 	interval.End = max(interval.Start, end)
@@ -212,7 +223,12 @@ func (run *Run) observeActiveTime(role string, session *Session, eligible bool) 
 			return
 		}
 		log.Open = &activeInterval{Start: obs.at}
-		log.StartAfter = log.Observed
+		// Waiting may be the first observation, before any role has an interval.
+		events := session.activityEvents()
+		log.StartAfter = max(log.Observed, events.LastWaitAt)
+		if events.LastWaitTurn != "" && session.TurnID == events.LastWaitTurn {
+			log.StartAfter = max(log.StartAfter, obs.at)
+		}
 	}
 	if obs.at > log.Observed {
 		log.AwaitingHook = false
@@ -289,6 +305,9 @@ func (state *State) recordActiveTime() {
 	// measured interval can belong to a session that the card has since left.
 	for key, session := range state.Sessions {
 		session.rememberObservedTurn(session.TurnID)
+		if !session.activeTime.timestampsOnly {
+			session.rememberObservedWait(session.activeTime.at)
+		}
 		if session.activeTime.hasSavedNativeTime() {
 			for _, run := range state.Runs {
 				for _, log := range run.ActiveTime {
@@ -300,6 +319,13 @@ func (state *State) recordActiveTime() {
 }
 
 func (state *State) restoreActiveTime() {
+	for _, session := range state.Sessions {
+		if session.activityEvents().LastWaitAt == 0 && session.taskStatus() == SessionWaiting {
+			// Older state can retain a wait without its receipt time. The
+			// restart boundary keeps that wait outside any backfill.
+			session.rememberObservedWait(nowMillis())
+		}
+	}
 	for _, run := range state.Runs {
 		for _, log := range run.ActiveTime {
 			if log.Open != nil {
