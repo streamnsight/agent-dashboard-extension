@@ -288,6 +288,23 @@ func TestActiveTimeRefinesWaitPollWithSavedPermissionRequest(t *testing.T) {
 }
 
 func TestActiveTimeReconcilesDelayedCLIBoundaries(t *testing.T) {
+	for _, route := range []struct {
+		launcher string
+		thread   codexThread
+	}{
+		{launcher: "codex-cli", thread: codexThread{Source: json.RawMessage(`"cli"`)}},
+		{launcher: codexDaemonLauncher, thread: codexThread{Source: json.RawMessage(`"cli"`)}},
+		{launcher: "codex-vscode", thread: codexThread{Source: json.RawMessage(`"vscode"`)}},
+		{launcher: "codex-desktop", thread: codexThread{Source: json.RawMessage(`"vscode"`), Originator: "Codex Desktop"}},
+		{},
+	} {
+		t.Run(firstNonempty(route.launcher, "unlabeled"), func(t *testing.T) {
+			testActiveTimeDelayedHooks(t, route.thread, route.launcher)
+		})
+	}
+}
+
+func testActiveTimeDelayedHooks(t *testing.T, inventoryThread codexThread, launcher string) {
 	for _, scenario := range []struct {
 		name         string
 		beforeHooks  bool
@@ -333,9 +350,17 @@ func TestActiveTimeReconcilesDelayedCLIBoundaries(t *testing.T) {
 				if previous := readState(t, store).Sessions[key]; previous != nil {
 					known = *previous
 				}
-				thread := codexThread{ID: chat, CWD: root, Preview: "Measure CLI work", Source: json.RawMessage(`"cli"`), UpdatedAt: base + seconds}
+				thread := inventoryThread
+				thread.ID, thread.CWD, thread.Preview, thread.UpdatedAt = chat, root, "Measure CLI work", base+seconds
 				thread.Status.Type, thread.Status.Flags = status, flags
 				session := engine.providers[CodexAgent].(*Codex).threadSession(thread, known)
+				if launcher == codexDaemonLauncher {
+					// Daemon inventory sets the route after converting the thread.
+					session.Launcher = codexDaemonLauncher
+				}
+				if want := firstNonempty(launcher, known.Launcher); session.Launcher != want || session.Owned {
+					t.Fatalf("expected an external session with launcher %q, got %+v", want, session)
+				}
 				session.activeTime.at = at(seconds)
 				must(t, engine.applySnapshot(ctx, providerSnapshot{agent: CodexAgent, sessions: []Session{session}}))
 			}
@@ -1857,6 +1882,11 @@ func TestActiveTimeIgnoresReplayedNativeEvents(t *testing.T) {
 	resumed, session := read()
 	if resumed.Open == nil || session.taskStatus() != SessionActive {
 		t.Fatalf("resolving the native request did not resume timing: %+v, %s", resumed, session.Status)
+	}
+	writeActiveTimeHook(t, store, HookEvent{Event: "PermissionRequest", SessionID: session.ID, Timestamp: resumed.Observed + 1})
+	NewEngine(store, ProviderConfig{}).readHooks(context.Background())
+	if log, current := read(); !reflect.DeepEqual(log, resumed) || current.taskStatus() != SessionActive {
+		t.Fatalf("an external hook changed the owned turn: %+v, %s", log, current.Status)
 	}
 	codex = createProvider() // The in-memory request registry has been recreated.
 	event("item/tool/requestUserInput", `"replay"`, question)

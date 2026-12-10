@@ -517,6 +517,10 @@ func validHook(event string) bool {
 	}
 }
 
+func (session *Session) acceptsCodexHooks() bool {
+	return session.Agent == CodexAgent && !session.Owned
+}
+
 func (e *Engine) readHooks(ctx context.Context) {
 	root := filepath.Join(e.store.dataDir, "hooks", "inbox")
 	files, err := os.ReadDir(root)
@@ -541,16 +545,16 @@ func (e *Engine) readHooks(ctx context.Context) {
 		if err != nil {
 			return
 		}
-		var session Session
+		session := Session{Agent: CodexAgent}
 		if observed := state.Sessions[sessionKey(CodexAgent, hook.SessionID)]; observed != nil {
 			session = *observed
 		}
 		timing := activeTimeObservation{at: hook.Timestamp, hookEvent: hook.Event}
-		if session.Owned || (session.FromHook && session.Updated > hook.Timestamp && !timing.hasSavedHookTime()) {
+		if !session.acceptsCodexHooks() || (session.FromHook && session.Updated > hook.Timestamp && !timing.hasSavedHookTime()) {
 			_ = os.Remove(path)
 			continue
 		}
-		session.ID, session.Agent, session.CWD = hook.SessionID, CodexAgent, firstNonempty(hook.CWD, session.CWD)
+		session.ID, session.CWD = hook.SessionID, firstNonempty(hook.CWD, session.CWD)
 		session.Updated, session.Title, session.FromHook = hook.Timestamp, firstNonempty(session.Title, hook.Prompt), true
 		session.activeTime = timing
 		session.Launcher = firstNonempty(session.Launcher, "codex-cli")

@@ -104,13 +104,9 @@ func (obs activeTimeObservation) hasSavedHookTime() bool {
 	return obs.isSavedHookEnd() || obs.isSavedHookStart()
 }
 
-func (session *Session) usesCLIActivityHooks() bool {
-	return session.Agent == CodexAgent && !session.Owned && session.Launcher == "codex-cli" && session.TurnID == ""
-}
-
 func (session *Session) rememberObservedWait(at int64, turnID string) {
 	managedCodex := session.Agent == CodexAgent && session.Managed && session.Owned
-	if (!managedCodex && !session.usesCLIActivityHooks()) || session.taskStatus() != SessionWaiting {
+	if (!managedCodex && !session.acceptsCodexHooks()) || session.taskStatus() != SessionWaiting {
 		return
 	}
 	events := session.activityEvents()
@@ -459,8 +455,8 @@ func (state *State) observeActiveTime(run *Run, role string, session *Session, e
 				log.StartAfter = max(log.StartAfter, obs.at)
 			}
 		}
-		if obs.hookEvent == "" && session.usesCLIActivityHooks() && (log.StartAfter > 0 || !log.Incomplete) {
-			// The first CLI poll can precede its saved start. Respect timing
+		if obs.hookEvent == "" && session.acceptsCodexHooks() && session.TurnID == "" && (log.StartAfter > 0 || !log.Incomplete) {
+			// Inventory can precede the saved start. Respect timing
 			// already attributed to other attempts that used the same session.
 			log.StartAfter = max(log.StartAfter, state.latestTimingObservation(key))
 			log.HookStartPending = log.StartAfter < obs.at
@@ -582,7 +578,7 @@ func (state *State) recordActiveTime() {
 						}
 						task := state.Tasks[run.TaskKey]
 						currentWorker := role == workerTime && run.SessionID == session.ID && task != nil && task.RunID == run.ID
-						canOpen := currentWorker && log.Observed == latest && !session.Owned &&
+						canOpen := currentWorker && log.Observed == latest && session.acceptsCodexHooks() &&
 							session.taskStatus() == SessionActive && run.Phase == phaseActive
 						log.refineHookStart(key, obs.at, canOpen)
 					default:
