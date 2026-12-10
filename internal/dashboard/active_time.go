@@ -3,7 +3,10 @@
 
 package dashboard
 
-import "strings"
+import (
+	"slices"
+	"strings"
+)
 
 const (
 	workerTime   = "worker"
@@ -26,6 +29,14 @@ type activeTimeLog struct {
 	StartAfter   int64                            `json:"startAfter,omitempty"`
 	AwaitingHook bool                             `json:"awaitingHook,omitempty"`
 	Native       map[string]*nativeTimeBoundaries `json:"native,omitempty"`
+	HookActiveAt int64                            `json:"hookActiveAt,omitempty"`
+	HookStops    []hookTimeBoundary               `json:"hookStops,omitempty"`
+}
+
+type hookTimeBoundary struct {
+	Session  string `json:"session"`
+	Index    int    `json:"index"`
+	ActiveAt int64  `json:"activeAt"`
 }
 
 // The indexes are one-based. The first interval can still be open at the
@@ -55,6 +66,29 @@ type activeTimeObservation struct {
 
 func (obs activeTimeObservation) hasSavedNativeTime() bool {
 	return obs.savedTurns != nil || (obs.nativeTurn != "" && (obs.start > 0 || obs.end > 0))
+}
+
+func (obs activeTimeObservation) savedNativeEnd(turn string) int64 {
+	if turn == "" {
+		return 0
+	}
+	var end int64
+	if obs.nativeTurn == turn {
+		end = obs.end
+	}
+	if obs.savedTurns != nil {
+		if saved := (*obs.savedTurns)[turn].End; saved > 0 {
+			end = saved
+		}
+	}
+	if end <= obs.at {
+		return end
+	}
+	return 0
+}
+
+func (obs activeTimeObservation) isSavedHookStop() bool {
+	return obs.at > 0 && (obs.hookEvent == "Stop" || obs.hookEvent == "SessionEnd")
 }
 
 func (session *Session) rememberObservedWait(at int64, turnID string) {
@@ -88,9 +122,28 @@ func (log *activeTimeLog) close(end int64) {
 		}
 		bounds.EndInterval = len(log.Intervals) + 1
 	}
+	if log.HookActiveAt > 0 && log.HookActiveAt < interval.End {
+		// A poll can observe the end before the runner drains the saved hook.
+		log.HookStops = append(log.HookStops, hookTimeBoundary{Session: log.Session, Index: len(log.Intervals), ActiveAt: log.HookActiveAt})
+	}
 	log.Intervals = append(log.Intervals, interval)
 	log.Open = nil
 	log.StartAfter, log.AwaitingHook = 0, false
+	log.HookActiveAt = 0
+}
+
+func (log *activeTimeLog) refineHookStop(key string, at int64) {
+	for i, pending := range log.HookStops {
+		if pending.Session != key || at < pending.ActiveAt {
+			continue
+		}
+		interval := &log.Intervals[pending.Index]
+		if at > interval.Start && at <= interval.End {
+			interval.End = at
+			log.HookStops = slices.Delete(log.HookStops, i, i+1)
+			return
+		}
+	}
 }
 
 func (log *activeTimeLog) loseConfirmation() {
@@ -245,8 +298,15 @@ func (run *Run) observeActiveTime(role string, session *Session, eligible bool) 
 		newHookTurn := obs.at > log.Observed && obs.hookEvent == "UserPromptSubmit"
 		hookContinuityLost := log.AwaitingHook && obs.at > log.Observed && obs.hookEvent == ""
 		switch {
-		case log.Session != key || obs.missingBefore >= log.Observed || status == SessionUnknown || staleTurn || newHookTurn || hookContinuityLost:
+		case log.Session != key || obs.missingBefore >= log.Observed || status == SessionUnknown || newHookTurn || hookContinuityLost:
 			log.loseConfirmation()
+		case staleTurn:
+			if end := obs.savedNativeEnd(log.Turn); native && end > 0 {
+				// The saved completion establishes how far this still-open turn ran.
+				log.close(end)
+			} else {
+				log.loseConfirmation()
+			}
 		case status != SessionActive && obs.at != 0:
 			log.bindTurn(key, session, native)
 			end := obs.at
@@ -255,6 +315,9 @@ func (run *Run) observeActiveTime(role string, session *Session, eligible bool) 
 				if obs.end > 0 && obs.end <= end {
 					end = obs.end
 				}
+			}
+			if obs.hookEvent != "" {
+				log.HookActiveAt = 0
 			}
 			log.close(end)
 			log.Observed = obs.at
@@ -295,6 +358,9 @@ func (run *Run) observeActiveTime(role string, session *Session, eligible bool) 
 	log.Open.End = obs.at
 	log.bindTurn(key, session, native)
 	log.Observed = obs.at
+	if obs.hookEvent != "" {
+		log.HookActiveAt = obs.at
+	}
 }
 
 func repairTimeEligible(run *Run, session *Session, activeOrWaiting bool) bool {
@@ -365,14 +431,19 @@ func (state *State) recordActiveTime() {
 	// Apply saved timestamps after recording the status transition. The
 	// measured interval can belong to a session that the card has since left.
 	for key, session := range state.Sessions {
+		obs := session.activeTime
 		session.rememberObservedTurn(session.TurnID)
-		if !session.activeTime.timestampsOnly {
-			session.rememberObservedWait(session.activeTime.at, session.activeTime.waitTurn)
+		if !obs.timestampsOnly {
+			session.rememberObservedWait(obs.at, obs.waitTurn)
 		}
-		if session.activeTime.hasSavedNativeTime() {
+		if hookStop := obs.isSavedHookStop(); hookStop || obs.hasSavedNativeTime() {
 			for _, run := range state.Runs {
 				for _, log := range run.ActiveTime {
-					log.refineNativeTime(key, session.activeTime)
+					if hookStop {
+						log.refineHookStop(key, obs.at)
+					} else {
+						log.refineNativeTime(key, obs)
+					}
 				}
 			}
 		}
@@ -394,6 +465,7 @@ func (state *State) restoreActiveTime() {
 				if session != nil && session.FromHook && session.Updated == log.Observed && session.taskStatus() == SessionActive {
 					// Hooks can save the rest of this turn while the runner is offline.
 					log.AwaitingHook = true
+					log.HookActiveAt = session.Updated
 				} else {
 					log.loseConfirmation()
 				}

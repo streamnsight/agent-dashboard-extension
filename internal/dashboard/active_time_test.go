@@ -133,6 +133,70 @@ func TestActiveTimeRecoversSavedHookStopAfterRestart(t *testing.T) {
 	}
 }
 
+func TestActiveTimeRefinesIdlePollWithSavedHookStop(t *testing.T) {
+	for _, scenario := range []string{"same runner", "restart before Stop", "later attempt"} {
+		t.Run(scenario, func(t *testing.T) {
+			ctx := context.Background()
+			store, root := testStore(t)
+			engine := NewEngine(store, ProviderConfig{})
+			const chat = "late-stop"
+			key := sessionKey(CodexAgent, chat)
+			taskKey := "external:" + key
+			base := (time.Now().Unix() - 30) * 1_000
+			hook := HookEvent{Event: "UserPromptSubmit", SessionID: chat, CWD: root, Timestamp: base + 1_000, Prompt: "Measure CLI work"}
+			writeActiveTimeHook(t, store, hook)
+			engine.readHooks(ctx)
+			started := readState(t, store)
+			runID := started.Tasks[taskKey].RunID
+			thread := codexThread{ID: chat, CWD: root, UpdatedAt: (base + 9_000) / 1_000}
+			thread.Status.Type = "idle"
+			session := engine.providers[CodexAgent].(*Codex).threadSession(thread, *started.Sessions[key])
+			session.activeTime.at = base + 9_000
+			must(t, engine.applySnapshot(ctx, providerSnapshot{agent: CodexAgent, started: base + 4_000, sessions: []Session{session}}))
+			log := readState(t, store).Runs[runID].ActiveTime[workerTime]
+			if log == nil || log.Open != nil || !reflect.DeepEqual(log.Intervals, []activeInterval{{base + 1_000, base + 9_000}}) {
+				t.Fatalf("idle poll should close a provisional interval: %+v", log)
+			}
+			if scenario == "later attempt" {
+				must(t, store.Change(ctx, func(state *State) error {
+					state.Runs[runID].Phase, state.Tasks[taskKey].Status = phaseDone, Done
+					return nil
+				}))
+				hook.Timestamp = base + 12_000
+				writeActiveTimeHook(t, store, hook)
+				engine.readHooks(ctx)
+			}
+
+			hook.Event, hook.Timestamp = "Stop", base+5_000
+			writeActiveTimeHook(t, store, hook)
+			if scenario == "restart before Stop" {
+				must(t, store.Close())
+				reopened, err := OpenStore(store.dataDir)
+				must(t, err)
+				t.Cleanup(func() { _ = reopened.Close() })
+				store, engine = reopened, NewEngine(reopened, ProviderConfig{})
+			}
+			before := readState(t, store)
+			engine.readHooks(ctx)
+			writeActiveTimeHook(t, store, hook)
+			engine.readHooks(ctx)
+			after := readState(t, store)
+			log = after.Runs[runID].ActiveTime[workerTime]
+			want := []activeInterval{{base + 1_000, base + 5_000}}
+			if log.Open != nil || !reflect.DeepEqual(log.Intervals, want) {
+				t.Fatalf("timing after saved Stop and replay = %+v, want %v", log, want)
+			}
+			if scenario == "later attempt" {
+				next := before.Tasks[taskKey].RunID
+				if next == runID || after.Tasks[taskKey].RunID != next || after.Sessions[key].taskStatus() != SessionActive ||
+					!reflect.DeepEqual(before.Runs[next].ActiveTime, after.Runs[next].ActiveTime) {
+					t.Fatalf("the previous Stop changed the later attempt: %+v", after.Runs[next])
+				}
+			}
+		})
+	}
+}
+
 func TestActiveTimeWaitResumeRestartAndProjectScope(t *testing.T) {
 	ctx := context.Background()
 	root := t.TempDir()
@@ -670,6 +734,79 @@ func TestActiveTimeRecoversSavedTranscriptDuringPollingAndDetails(t *testing.T) 
 			}
 			if reads := fullReads.Load(); reads != wantReads {
 				t.Fatalf("%s made %d full reads, want %d", scenario, reads, wantReads)
+			}
+		})
+	}
+}
+
+func TestActiveTimePollingMovesToSavedLiveTurn(t *testing.T) {
+	for _, scenario := range []string{"provisional first start", "saved first start"} {
+		t.Run(scenario, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			store, createProvider, _ := activeTimeCodexFixture(t)
+			codex := createProvider()
+			engine := NewEngine(store, ProviderConfig{})
+			base := time.Now().Unix() - 60
+			at := func(offset int64) int64 { return (base + offset) * 1_000 }
+			key := sessionKey(CodexAgent, "thread")
+			apply := func(session Session) {
+				t.Helper()
+				must(t, engine.applySnapshot(ctx, providerSnapshot{agent: CodexAgent, sessions: []Session{session}}))
+			}
+			first := codexTurn{ID: "first", Status: "inProgress"}
+			if scenario == "saved first start" {
+				first.StartedAt = base + 1
+			}
+			header := codexThread{ID: "thread", UpdatedAt: base + 2, Turns: []codexTurn{first}}
+			header.Status.Type = "active"
+			known := *readState(t, store).Sessions[key]
+			session := codex.threadSession(header, known)
+			session.activeTime.at = at(2)
+			apply(session)
+
+			header.UpdatedAt, header.Turns = base+15, nil
+			history := header
+			first.Status, first.StartedAt, first.CompletedAt = "completed", base+1, base+5
+			next := codexTurn{ID: "second", Status: "inProgress", StartedAt: base + 12}
+			history.Turns = []codexTurn{first, next}
+			listReply, err := json.Marshal(map[string]any{"data": []codexThread{header}})
+			must(t, err)
+			historyReply, err := json.Marshal(map[string]any{"thread": history})
+			must(t, err)
+			socketDir, err := socketTestTemp("ade-turn-rollover-")
+			must(t, err)
+			t.Cleanup(func() { _ = os.RemoveAll(socketDir) })
+			t.Setenv("CODEX_HOME", socketDir)
+			codex.socket, codex.version = filepath.Join(socketDir, "codex.sock"), "fixture"
+			serveCodexFixture(t, codex.socket, func(message rpcMessage) string {
+				switch message.Method {
+				case "thread/list":
+					return string(listReply)
+				case "thread/read":
+					return string(historyReply)
+				}
+				return "{}"
+			})
+			client, err := codex.connected(ctx)
+			must(t, err)
+			defer client.conn.Close()
+			codex.recordSubscription(client, "thread")
+			for range 2 {
+				known = *readState(t, store).Sessions[key]
+				sessions, err := codex.Inventory(ctx, []Session{known})
+				must(t, err)
+				if len(sessions) != 1 || sessions[0].TurnID != next.ID || sessions[0].taskStatus() != SessionActive {
+					t.Fatalf("inventory should identify the live second turn: %+v", sessions)
+				}
+				sessions[0].activeTime.at = at(15)
+				apply(sessions[0])
+			}
+			log := readState(t, store).Runs["attempt"].ActiveTime[workerTime]
+			want := []activeInterval{{at(1), at(5)}}
+			wantOpen := activeInterval{at(12), at(15)}
+			if log == nil || log.Incomplete || !reflect.DeepEqual(log.Intervals, want) || log.Open == nil || *log.Open != wantOpen {
+				t.Fatalf("polled timing = %+v, want %v and open %v", log, want, wantOpen)
 			}
 		})
 	}

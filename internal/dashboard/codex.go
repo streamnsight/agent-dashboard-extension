@@ -354,6 +354,10 @@ type codexTurn struct {
 	} `json:"error"`
 }
 
+func (turn codexTurn) finished() bool {
+	return turn.Status == "completed" || turn.Status == "failed" || turn.Status == "interrupted"
+}
+
 func (obs *activeTimeObservation) addSavedTurnTimes(turns []codexTurn) {
 	for _, turn := range turns {
 		if turn.ID == "" || (turn.StartedAt <= 0 && turn.CompletedAt <= 0) {
@@ -429,7 +433,7 @@ func (c *Codex) threadSession(thread codexThread, known Session) Session {
 	c.eventsMu.Unlock()
 	if len(thread.Turns) > 0 {
 		last := thread.Turns[len(thread.Turns)-1]
-		finished := last.Status == "completed" || last.Status == "failed" || last.Status == "interrupted"
+		finished := last.finished()
 		if result.Managed && result.Owned {
 			result.activeTime.addSavedTurnTimes(thread.Turns)
 		}
@@ -532,7 +536,7 @@ func (c *Codex) Inventory(ctx context.Context, tracked []Session) ([]Session, er
 	}
 	var timingReads map[string]bool
 	if len(tracked) > 0 {
-		timingReads = c.pendingActiveTimeReads(ctx)
+		timingReads = c.pendingActiveTimeReads(ctx, result)
 	}
 	for index, session := range result {
 		if session.Owned && session.Managed && (session.TurnInterrupted || session.Status == SessionUnknown ||
@@ -560,7 +564,7 @@ func (c *Codex) Inventory(ctx context.Context, tracked []Session) ([]Session, er
 	return result, nil
 }
 
-func (c *Codex) pendingActiveTimeReads(ctx context.Context) map[string]bool {
+func (c *Codex) pendingActiveTimeReads(ctx context.Context, observed []Session) map[string]bool {
 	if c.store == nil {
 		return nil
 	}
@@ -569,8 +573,21 @@ func (c *Codex) pendingActiveTimeReads(ctx context.Context) map[string]bool {
 		return nil
 	}
 	pending := make(map[string]bool)
+	advanced := make(map[string]string)
+	for _, session := range observed {
+		key := sessionKey(session.Agent, session.ID)
+		previous := state.Sessions[key]
+		if session.Managed && session.Owned && session.taskStatus() == SessionActive && session.TurnID != "" &&
+			previous != nil && session.TurnID == previous.TurnID && session.Updated > previous.Updated {
+			advanced[key] = session.TurnID
+		}
+	}
 	for _, run := range state.Runs {
 		for _, log := range run.ActiveTime {
+			// thread/list can advance without identifying the new turn.
+			if turn := advanced[log.Session]; log.Open != nil && turn != "" && turn == log.Turn {
+				pending[state.Sessions[log.Session].ID] = true
+			}
 			for _, bounds := range log.Native {
 				if session := state.Sessions[bounds.Session]; session != nil && session.Agent == CodexAgent && session.Managed && session.Owned {
 					pending[session.ID] = true
@@ -608,11 +625,32 @@ func (c *Codex) readInventoryTiming(ctx context.Context, client *rpcSocket, sess
 		c.connectMu.Unlock()
 		if due {
 			if thread, err := readCodexThread(probe, client, session.ID, true); err == nil {
-				// The live inventory already supplied this observation's status.
-				session.activeTime.addSavedTurnTimes(thread.Turns)
+				session.applyInventoryTiming(thread.Turns)
 			}
 		}
 	}
+}
+
+func (session *Session) applyInventoryTiming(turns []codexTurn) {
+	session.activeTime.addSavedTurnTimes(turns)
+	if session.taskStatus() != SessionActive || session.activeTime.savedNativeEnd(session.TurnID) <= 0 {
+		return
+	}
+	// The live poll confirms activity. A saved completion and a later
+	// in-progress turn can identify which turn the activity belongs to.
+	current := slices.IndexFunc(turns, func(turn codexTurn) bool { return turn.ID == session.TurnID })
+	if current < 0 || !turns[current].finished() {
+		return
+	}
+	last := turns[len(turns)-1]
+	if current < len(turns)-1 && last.Status == "inProgress" && last.ID != "" && last.ID != session.TurnID && !session.supersededTurn(last.ID) {
+		session.TurnID, session.TurnInterrupted = last.ID, false
+		session.Input = replayCodexInput(session.Input, last)
+		session.activeTime.status = ""
+		return
+	}
+	session.rememberActivityEvent(session.TurnID, "")
+	session.activeTime.status = SessionDone
 }
 
 func (c *Codex) Start(ctx context.Context, launch Launch, bind func(Session) error) error {

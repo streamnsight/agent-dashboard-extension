@@ -49,7 +49,7 @@ func (e *Engine) applySnapshot(ctx context.Context, snapshot providerSnapshot) e
 			previous := state.Sessions[key]
 			session, current := mergeObservation(observed, previous)
 			if !current {
-				if observed.activeTime.hasSavedNativeTime() {
+				if observed.activeTime.hasSavedNativeTime() || observed.activeTime.isSavedHookStop() {
 					previous.activeTime = observed.activeTime
 					previous.activeTime.timestampsOnly = true
 				}
@@ -159,7 +159,8 @@ func mergeObservation(session Session, previous *Session) (Session, bool) {
 	if previous.FromHook && !session.FromHook && session.Status == SessionUnknown && fresh(previous.Updated) {
 		session.FromHook, session.Status, session.Reason, session.Updated = true, previous.Status, previous.Reason, previous.Updated
 	}
-	if session.Updated < previous.Updated && (previous.Owned || (session.FromHook && previous.FromHook)) {
+	if session.Updated < previous.Updated &&
+		(previous.Owned || (session.FromHook && (previous.FromHook || session.activeTime.isSavedHookStop()))) {
 		return *previous, false
 	}
 	if previous.Owned && previous.Managed && previous.supersededTurn(session.TurnID) {
@@ -538,13 +539,14 @@ func (e *Engine) readHooks(ctx context.Context) {
 		if observed := state.Sessions[sessionKey(CodexAgent, hook.SessionID)]; observed != nil {
 			session = *observed
 		}
-		if session.Owned || (session.FromHook && session.Updated > hook.Timestamp) {
+		timing := activeTimeObservation{at: hook.Timestamp, hookEvent: hook.Event}
+		if session.Owned || (session.FromHook && session.Updated > hook.Timestamp && !timing.isSavedHookStop()) {
 			_ = os.Remove(path)
 			continue
 		}
 		session.ID, session.Agent, session.CWD = hook.SessionID, CodexAgent, firstNonempty(hook.CWD, session.CWD)
 		session.Updated, session.Title, session.FromHook = hook.Timestamp, firstNonempty(session.Title, hook.Prompt), true
-		session.activeTime = activeTimeObservation{at: hook.Timestamp, hookEvent: hook.Event}
+		session.activeTime = timing
 		session.Launcher = firstNonempty(session.Launcher, "codex-cli")
 		session.TaskID = strings.TrimSpace(hook.TaskID)
 		if prompt, marked := strings.CutPrefix(hook.Prompt, "Dashboard task "); session.TaskID == "" && hook.Event == "UserPromptSubmit" && marked {
