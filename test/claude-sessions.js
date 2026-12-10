@@ -110,9 +110,20 @@ async function verifyClaudeSessions(runner, first, worktree) {
     const history = await saveHistory(job.id, job.cwd, jobPrompt);
     const original = await fs.readFile(history, 'utf8');
     await changeInventory(stateFile, rows => Object.assign(rows.find(row => row.sessionId === job.id), {
-      state: 'blocked', status: 'waiting', waitingFor
+      state: 'done', updatedAt: Date.now()
     }));
-    await until(async () => (await workerSession())?.reason === waitingFor);
+    await until(async () => (await workerSession())?.status === 'done', 'the runner did not observe the completed job');
+    const removeJob = rows => rows.splice(rows.findIndex(row => row.id === job.token), 1)[0];
+    let completed;
+    await changeInventory(stateFile, rows => { completed = removeJob(rows); });
+    await until(async () => (await workerSession())?.agentViewMissing, 'the runner did not observe the completed job leaving Agent View');
+    await changeInventory(stateFile, rows => rows.push({ ...completed, sessionId: undefined, state: 'blocked',
+      status: 'waiting', pid: 1234, waitingFor, updatedAt: Date.now() }));
+    await until(async () => {
+      const session = await workerSession();
+      return session?.id === job.id && session.status === 'waiting' && session.reason === waitingFor && session.pid === 1234;
+    }, 'the short-token observation did not update the recorded UUID and pending request');
+    assert.equal((await getBoard()).sessions[`claude:${job.token}`], undefined);
     await fs.rm(resumed, { force: true });
     await openCard('global', 'Managed Claude fixture');
     const worker = await projectWindow(browser, job.cwd, master);
@@ -121,12 +132,12 @@ async function verifyClaudeSessions(runner, first, worktree) {
     assert.equal((await workerSession()).reason, waitingFor);
     assert.equal(await fs.readFile(history, 'utf8'), original);
     await assert.rejects(fs.access(resumed), { code: 'ENOENT' });
-    console.log('A waiting managed job kept its original token, working directory, transcript, and pending request');
+    console.log('A job that returned by short token attached in its worktree and kept its original UUID, transcript, and pending request');
 
     await fs.rm(attach);
     await openCard('project', 'Managed Claude fixture');
     const jobAction = await terminalChoice(worker, /cannot attach to a live Agent View job/, attach);
-    await changeInventory(stateFile, rows => rows.splice(rows.findIndex(row => row.sessionId === job.id), 1));
+    await changeInventory(stateFile, removeJob);
     await until(async () => {
       const session = await workerSession();
       return session?.agentViewMissing && !session.pid;

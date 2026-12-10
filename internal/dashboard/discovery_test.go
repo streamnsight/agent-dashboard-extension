@@ -80,6 +80,42 @@ func TestClaudeAgentViewRetiredJob(t *testing.T) {
 	}
 }
 
+func TestClaudeAgentViewResolvesTokenOnlyObservation(t *testing.T) {
+	ctx := context.Background()
+	store, root := testStore(t)
+	engine, _, claude := simulatedEngine(store)
+	job := Session{ID: "f0f95163-c4e9-4d9d-96c6-9de763817689", Agent: ClaudeAgent, CWD: root,
+		Title: "Dashboard fixture job", Launcher: "claude-background", Token: "f0f95163",
+		Managed: true, Status: SessionDone, Updated: nowMillis()}
+	other := job
+	other.ID, other.CWD = "f0f95163-2194-4cbe-b170-2e55c54488a4", t.TempDir()
+	key, otherKey := sessionKey(ClaudeAgent, job.ID), sessionKey(ClaudeAgent, other.ID)
+	run := Run{ID: "run", TaskKey: "task", Agent: ClaudeAgent, SessionID: job.ID, Worktree: root, Phase: phaseDone}
+	must(t, store.Change(ctx, func(state *State) error {
+		state.Sessions[key], state.Sessions[otherKey] = &job, &other
+		state.Runs[run.ID] = &run
+		state.Tasks[run.TaskKey] = &Task{Key: run.TaskKey, RunID: run.ID, Status: Done}
+		return nil
+	}))
+	engine.reconcile(ctx)
+
+	const pending = "Approve the resumed Agent View job"
+	claude.add(claudeSession{ID: job.Token, Name: job.Title, CWD: root, Kind: "background",
+		State: "blocked", Status: "waiting", WaitingFor: pending, PID: 1234, UpdatedAt: job.Updated + 1}.session())
+	engine.reconcile(ctx)
+	state := readState(t, store)
+	if observed := state.Sessions[key]; observed == nil || observed.AgentViewMissing || observed.Status != SessionWaiting ||
+		observed.Reason != pending || observed.PID != 1234 || observed.ID != job.ID || observed.Token != job.Token {
+		t.Fatalf("a token-only observation should update the original job and its pending request: %+v", observed)
+	}
+	if state.Sessions[sessionKey(ClaudeAgent, job.Token)] != nil || state.Runs[run.ID].SessionID != job.ID || state.Tasks[run.TaskKey].Status != Done {
+		t.Fatal("the observation changed the completed card or created a second session")
+	}
+	if observed := state.Sessions[otherKey]; !observed.AgentViewMissing || observed.Status != SessionDone || observed.PID != 0 {
+		t.Fatalf("the same token in another worktree changed an unrelated job: %+v", observed)
+	}
+}
+
 func TestLinkedADE14StaysDoneWhenOriginalChatIsReused(t *testing.T) {
 	ctx := context.Background()
 	store, root := testStore(t)
