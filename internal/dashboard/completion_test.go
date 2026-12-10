@@ -105,11 +105,11 @@ func TestReviewPolicyChangeRechecksFinishedProject(t *testing.T) {
 	}
 
 	// A native single-folder Workspace setting updates the same folder override.
-	engine.reviewPolicyChanged.Store(false)
+	engine.reviewWorkRequested.Store(false)
 	must(t, engine.syncReviewPolicy(ctx, reviewPolicyUpdate{
 		ReviewDefault: &optional, ReviewFolders: []projectPreferenceUpdate{{Path: project.Path, Folder: &optional}},
 	}))
-	if !engine.reviewPolicyChanged.Swap(false) {
+	if !engine.reviewWorkRequested.Swap(false) {
 		t.Fatal("the changed policy did not request finished-work review")
 	}
 	engine.reviewFinishedWork(ctx)

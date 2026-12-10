@@ -19,23 +19,23 @@ const { legacySocketIdentity, processRunning } = require('../extension/runner-pl
 const run = promisify(execFile);
 
 async function main() {
-  const flags = ['launcher', 'chat-intake', 'package-smoke', 'review-policy', 'worker-input', 'project-run',
+  const flags = ['launcher', 'chat-intake', 'package-smoke', 'review-policy', 'review-recovery', 'worker-input', 'project-run',
     'project-complete', 'project-agent-limit', 'project-activity', 'planning-chat', 'plan-review'];
   const { values, positionals } = parseArgs({
     options: Object.fromEntries(flags.map(flag => [flag, { type: 'boolean' }])),
     allowPositionals: true
   });
-  const { launcher, 'chat-intake': chatIntake, 'package-smoke': smoke, 'review-policy': reviewPolicy,
+  const { launcher, 'chat-intake': chatIntake, 'package-smoke': smoke, 'review-policy': reviewPolicy, 'review-recovery': reviewRecovery,
     'worker-input': workerInput, 'project-run': projectRun, 'project-complete': projectComplete, 'project-agent-limit': projectAgentLimit,
     'project-activity': projectActivity, 'planning-chat': planningChat, 'plan-review': planReview } = values;
   const selectedModes = Object.values(values).filter(Boolean).length;
   if (selectedModes > 1 ||
       positionals.length > (launcher || chatIntake || reviewPolicy ? 1 : 2) ||
-      (smoke && !positionals.length) || (planReview && positionals.length !== 1) ||
+      (smoke && !positionals.length) || ((planReview || reviewRecovery) && positionals.length !== 1) ||
       ((workerInput || projectRun || projectComplete || projectAgentLimit || projectActivity || planningChat) && positionals.length)) {
     throw new Error(`Usage: test/run-vscode.js [--${flags.join(' | --')}] [initial.vsix] [update.vsix]`);
   }
-  const useCodexFixture = launcher || workerInput || planningChat || reviewPolicy || projectComplete || !selectedModes;
+  const useCodexFixture = launcher || workerInput || planningChat || reviewPolicy || reviewRecovery || projectComplete || !selectedModes;
   const [initialPackage, updatePackage] = positionals.map(filename => path.resolve(filename));
   const windows = process.platform === 'win32';
   const root = await fs.mkdtemp(path.join(windows ? os.tmpdir() : '/tmp', 'agent-dashboard-vscode-'));
@@ -76,9 +76,9 @@ async function main() {
       }));
       await fs.writeFile(path.join(extensionDevelopmentPath, 'index.js'), 'exports.activate = () => {};\n');
       install(initialPackage, smoke ? smokeProfile : undefined);
-      if (reviewPolicy) {
+      if (reviewPolicy || reviewRecovery) {
         const installed = (await fs.readdir(extensions)).find(entry => entry.startsWith('local-agent-tools.agent-dashboard-'));
-        assert.ok(installed, 'the review policy test must use the installed Dashboard extension');
+        assert.ok(installed, 'the review test must use the installed Dashboard extension');
         runner = new Runner(path.join(extensions, installed), () => ({ codex: codexExecutable, claude }));
       }
     }
@@ -107,19 +107,19 @@ async function main() {
         '-c', 'commit.gpgsign=false', 'commit', '--allow-empty', '-m', 'Initialize project']);
     } else if (!smoke) {
       await prepareWorkflow();
-      if (projectRun) await fs.writeFile(claudeState, '[]');
+      if (projectRun || reviewRecovery) await fs.writeFile(claudeState, '[]');
     }
     if (useCodexFixture) {
       execFileSync('go', ['build', '-o', codex, './test/fixtures/native-agent'], { cwd: sourcePath });
       const socket = path.join(await fs.realpath(dataDir), 'codex.sock');
-      fixture = spawn(codex, ['serve-input-fixture', socket], { stdio: 'inherit' });
+      fixture = spawn(codex, [reviewRecovery ? 'serve-review-fixture' : 'serve-input-fixture', socket], { stdio: 'inherit' });
       fixtureExited = once(fixture, 'exit');
       await Promise.race([
         onceSocket(socket),
         fixtureExited.then(([code]) => { throw new Error(`The Codex fixture exited with ${code}`); })
       ]);
     }
-    if (reviewPolicy || projectAgentLimit) {
+    if (reviewPolicy || reviewRecovery || projectAgentLimit) {
       await fs.writeFile(master, JSON.stringify({ folders: [{ path: first }, { path: second }] }));
     }
     if (reviewPolicy) {
@@ -131,6 +131,7 @@ async function main() {
       projectRun ? [['projectRun', first], ['projectRunReopen', first]] :
       projectComplete ? [['projectComplete', master]] :
       planReview ? [['planReview', master]] :
+      reviewRecovery ? [['reviewRecovery', master]] :
       projectActivity ? [['projectActivity', first]] :
       projectAgentLimit ? [['projectAgentLimit', master]] :
       reviewPolicy ? [['reviewMaster', master], ['reviewWorktree', worktree]] :
@@ -209,10 +210,11 @@ async function main() {
         await fs.writeFile(path.join(userData, 'User', 'settings.json'), JSON.stringify({
           'agentDashboard.codexExecutable': codexExecutable,
           'agentDashboard.claudeExecutable': claude,
+          ...(reviewRecovery && { 'agentDashboard.requireReviewOfFinishedWork': false }),
           'workbench.startupEditor': 'none', 'telemetry.telemetryLevel': 'off', 'window.restoreWindows': 'none', 'window.title': '${rootPath}',
           'files.simpleDialog.enable': true,
           'git.openRepositoryInParentFolders': 'never',
-          ...((launcher || reviewPolicy || planReview || projectComplete) && { 'chat.disableAIFeatures': true }),
+          ...((launcher || reviewPolicy || reviewRecovery || planReview || projectComplete) && { 'chat.disableAIFeatures': true }),
           ...((launcher || reviewPolicy) && { 'extensions.autoUpdate': false, 'extensions.autoCheckUpdates': false }),
           ...(launcher && {
             'chatgpt.cliExecutable': path.join(await fs.realpath(dataDir), 'bin', 'codex-sidebar'),
@@ -246,7 +248,7 @@ async function main() {
         env.AGENT_DASHBOARD_TEST_UPGRADE_STATE = updatePackage ? upgradeState : '';
       }
       if (['launcher', 'chatIntake', 'workerInput', 'planningChat', 'projectRun', 'projectRunReopen', 'projectComplete', 'projectAgentLimit',
-        'projectActivity', 'planReview', 'master', 'project', 'masterWithFolder', 'reviewMaster', 'reviewWorktree'].includes(scope)) {
+        'projectActivity', 'planReview', 'master', 'project', 'masterWithFolder', 'reviewMaster', 'reviewWorktree', 'reviewRecovery'].includes(scope)) {
         const port = await loopbackPort();
         launchArgs.push('--remote-debugging-address=127.0.0.1', `--remote-debugging-port=${port}`);
         env.AGENT_DASHBOARD_TEST_UI_PORT = String(port);

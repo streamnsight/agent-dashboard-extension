@@ -17,6 +17,7 @@ import (
 )
 
 const reviewReportPrefix = "Dashboard review: "
+const finishedReviewQueued = "queued"
 
 type finishedReviewTurn struct {
 	Turn    coordinationTurn `json:"turn"`
@@ -38,6 +39,27 @@ func (p *Project) reviewForTask(key string) *finishedReviewTurn {
 	return p.WaitingReviews[key]
 }
 
+func (p *Project) ownsReviewer(id string) bool {
+	if turn := p.reviewCodexTurn(); turn != nil && turn.SessionID == id {
+		return true
+	}
+	for _, ticket := range p.WaitingReviews {
+		if ticket.Turn.SessionID == id {
+			return true
+		}
+	}
+	return false
+}
+
+func (p *Project) parkReview(phase string) {
+	ticket := p.ReviewTurn
+	ticket.Turn.Phase = phase
+	if p.WaitingReviews == nil {
+		p.WaitingReviews = make(map[string]*finishedReviewTurn)
+	}
+	p.WaitingReviews[ticket.TaskKey], p.ReviewTurn = ticket, nil
+}
+
 func (e *Engine) reviewDirectory(id string) string {
 	return filepath.Join(e.store.dataDir, "reviews", id)
 }
@@ -57,8 +79,11 @@ func pendingLegacyReview(state State, project *Project, task *Task, run *Run) bo
 }
 
 func waitingForFinishedReview(state State, task *Task, run *Run, project *Project) bool {
-	if !managedFinishedReview(task, run) || project == nil || project.WaitingReviews[task.Key] != nil || pendingLegacyReview(state, project, task, run) {
+	if !managedFinishedReview(task, run) || project == nil || pendingLegacyReview(state, project, task, run) {
 		return false
+	}
+	if ticket := project.WaitingReviews[task.Key]; ticket != nil {
+		return ticket.Turn.Phase == finishedReviewQueued && ticket.Result.matches(state, task, run)
 	}
 	proof := run.currentProjectReview()
 	return proof == nil || proof.RunUpdated != run.Updated || proof.Status == projectReviewStale ||
@@ -130,17 +155,22 @@ func (e *Engine) reserveFinishedReviews(state *State) ([]finishedReviewTurn, err
 		if legacy := project.coordinationTurn(); legacy != nil && len(legacy.Reviews) != 0 {
 			continue
 		}
-		id, err := newID()
-		if err != nil {
-			return nil, err
+		if ticket := project.WaitingReviews[task.Key]; ticket != nil {
+			project.ReviewTurn = ticket
+			delete(project.WaitingReviews, task.Key)
+		} else {
+			id, err := newID()
+			if err != nil {
+				return nil, err
+			}
+			project.ReviewTurn = &finishedReviewTurn{
+				Turn:    coordinationTurn{ID: id, Directory: e.reviewDirectory(id)},
+				TaskKey: task.Key,
+				Result:  projectReview{ID: id, RunID: run.ID, RunUpdated: run.Updated, Dedicated: true, Definition: taskDefinition(task.Spec)},
+			}
 		}
-		ticket := finishedReviewTurn{
-			Turn:    coordinationTurn{ID: id, Directory: e.reviewDirectory(id), Phase: coordinationReserved},
-			TaskKey: task.Key,
-			Result:  projectReview{ID: id, RunID: run.ID, RunUpdated: run.Updated, Dedicated: true, Definition: taskDefinition(task.Spec)},
-		}
-		project.ReviewTurn = &ticket
-		claims = append(claims, ticket)
+		project.ReviewTurn.Turn.Phase = coordinationReserved
+		claims = append(claims, *project.ReviewTurn)
 		available--
 	}
 	return claims, nil
@@ -164,6 +194,10 @@ func (e *Engine) startFinishedReview(ctx context.Context, ticket finishedReviewT
 		if turn == nil || turn.ID != ticket.Turn.ID || turn.Phase == coordinationSubmitted {
 			return nil
 		}
+		if errors.Is(problem, errProjectPaused) {
+			project.parkReview(finishedReviewQueued)
+			return nil
+		}
 		var rejected *rpcError
 		var hold *HoldError
 		if turn.Phase == coordinationSending && !errors.As(problem, &rejected) && !errors.As(problem, &hold) {
@@ -173,11 +207,11 @@ func (e *Engine) startFinishedReview(ctx context.Context, ticket finishedReviewT
 		}
 		cleanup, project.ReviewTurn = project.Path, nil
 		if problem != nil && ticket.Result.matches(*state, task, run) &&
-			!errors.Is(problem, errProjectPaused) && !errors.Is(problem, errCompletionChanged) {
+			!errors.Is(problem, errCompletionChanged) {
 			var blocked reviewPreparationHold
 			if errors.As(problem, &blocked) {
 				ticket.Result.Status, ticket.Result.Reason = projectReviewBlocked, blocked.Error()
-				run.ProjectReviews = append(run.ProjectReviews, ticket.Result)
+				run.recordFinishedReview(ticket.Result)
 			} else {
 				run.CompletionIssue, task.RetryAt = bounded(problem.Error(), 850), nowMillis()+4500
 			}
@@ -191,6 +225,7 @@ func (e *Engine) startFinishedReview(ctx context.Context, ticket finishedReviewT
 		slog.Warn("save finished-work review start", "error", err)
 	} else if cleanup != "" {
 		removeReviewCheckout(cleanup, ticket.Turn.Directory)
+		e.Signal()
 	}
 }
 
@@ -208,31 +243,46 @@ func (e *Engine) sendFinishedReview(ctx context.Context, ticket *finishedReviewT
 		return errProjectPaused
 	}
 	result := &ticket.Result
-	result.TargetBranch = integrationBranch(ctx, *project)
-	result.WorkerTurn, err = e.finishedWorkerTurn(ctx, state, run)
-	if err != nil {
-		return err
-	}
-	result.Commit, err = reviewedCommit(ctx, *project, run)
-	if err != nil {
-		var failure *approvalFailure
-		if errors.As(err, &failure) {
-			return e.queueApprovalRepair(ctx, *project, task, run, nil, failure, true)
+	if result.WorkerTurn == "" {
+		result.TargetBranch = integrationBranch(ctx, *project)
+		result.WorkerTurn, err = e.finishedWorkerTurn(ctx, state, run)
+		if err != nil {
+			return err
 		}
-		return err
-	}
-	if !run.Spec.equal(task.Spec) {
-		return e.queueVerificationRepair(ctx, *project, task, run, result.Commit, errors.New("The published task definition changed. Verify the result against the updated requirements."))
+		result.Commit, err = reviewedCommit(ctx, *project, run)
+		if err != nil {
+			var failure *approvalFailure
+			if errors.As(err, &failure) {
+				return e.queueApprovalRepair(ctx, *project, task, run, nil, failure, true)
+			}
+			return err
+		}
+		if !run.Spec.equal(task.Spec) {
+			return e.queueVerificationRepair(ctx, *project, task, run, result.Commit, errors.New("The published task definition changed. Verify the result against the updated requirements."))
+		}
+		if err := os.MkdirAll(filepath.Dir(ticket.Turn.Directory), 0o700); err != nil {
+			return err
+		}
+		// A restart can leave an unfinished checkout before preparation was saved.
+		removeReviewCheckout(project.Path, ticket.Turn.Directory)
+		if err := result.prepareCheckout(ctx, *project, run.Base, ticket.Turn.Directory); err != nil {
+			return err
+		}
+		if err := e.store.Change(ctx, func(state *State) error {
+			registered := state.Projects[project.ID]
+			turn := registered.reviewCodexTurn()
+			if turn == nil || turn.ID != ticket.Turn.ID || !result.matches(*state, state.Tasks[task.Key], state.Runs[run.ID]) {
+				return errCompletionChanged
+			}
+			registered.ReviewTurn.Result = *result
+			return nil
+		}); err != nil {
+			return err
+		}
 	}
 	session := state.Sessions[sessionKey(run.Agent, run.SessionID)]
 	response, err := e.workerCompletion(ctx, run, *session)
 	if err != nil {
-		return err
-	}
-	if err := os.MkdirAll(filepath.Dir(ticket.Turn.Directory), 0o700); err != nil {
-		return err
-	}
-	if err := result.prepareCheckout(ctx, *project, run.Base, ticket.Turn.Directory); err != nil {
 		return err
 	}
 	instructions, err := os.ReadFile(filepath.Join(project.Path, "AGENTS.md"))
@@ -273,12 +323,11 @@ func (e *Engine) sendFinishedReview(ctx context.Context, ticket *finishedReviewT
 				return err
 			}
 			turn.Phase, turn.Started = coordinationSending, nowMillis()
-			registered.ReviewTurn.Result = *result
 			stored.CompletionIssue, current.RetryAt = "", 0
 			return nil
 		})
 	}
-	return codex.Start(ctx, launch, func(session Session) error {
+	bind := func(session Session) error {
 		return e.store.Change(ctx, func(state *State) error {
 			turn := state.Projects[project.ID].reviewCodexTurn()
 			if turn == nil || turn.ID != ticket.Turn.ID {
@@ -296,7 +345,36 @@ func (e *Engine) sendFinishedReview(ctx context.Context, ticket *finishedReviewT
 			state.Sessions[key] = &session
 			return nil
 		})
-	})
+	}
+	if previous := state.Sessions[sessionKey(CodexAgent, ticket.Turn.SessionID)]; previous != nil {
+		client, err := codex.connected(ctx)
+		if err != nil {
+			return err
+		}
+		thread, err := codex.readCoordinationThread(ctx, client, *previous)
+		if !errors.Is(err, errManagedCodexThreadMissing) {
+			if err != nil {
+				return err
+			}
+			if len(thread.Turns) != 0 || thread.Status.Type == "active" {
+				return reviewPreparationHold("Open the review session to finish its current turn.")
+			}
+			approvals := codex.projectApprovals(ctx, client, project)
+			if thread.Status.Type == "notLoaded" {
+				if err := codex.resumeThread(ctx, client, *previous, approvals); err != nil {
+					return err
+				}
+			}
+			nativeID, err := codex.startTurn(ctx, client, *previous, Reply{Text: launch.Prompt, beforeTurn: launch.beforeTurn}, approvals)
+			if err != nil {
+				return err
+			}
+			reviewSession := *previous
+			reviewSession.Status, reviewSession.TurnID = SessionActive, nativeID
+			return bind(reviewSession)
+		}
+	}
+	return codex.Start(ctx, launch, bind)
 }
 
 func (r finishedReviewTurn) prompt(run *Run, result *projectReview, instructions, response string) string {

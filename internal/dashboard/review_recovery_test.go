@@ -1,0 +1,222 @@
+// Copyright (c) 2020-2022 Oracle and/or its affiliates. All rights reserved.
+// Licensed under the Universal Permissive License v 1.0 as shown at http://oss.oracle.com/licenses/upl.
+
+package dashboard
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestReviewRecoveryResumesPreparedReviewer(t *testing.T) {
+	ctx := context.Background()
+	engine, fixture, project, _, run, source := reviewWorkerFixture(t, "auto_review", "pilot")
+	var ticket finishedReviewTurn
+	must(t, engine.store.Change(ctx, func(state *State) error {
+		claims, err := engine.reserveFinishedReviews(state)
+		if err == nil && len(claims) == 1 {
+			ticket = claims[0]
+			return nil
+		}
+		return fmt.Errorf("reserve reviewer: %v, %d claims", err, len(claims))
+	}))
+	result := &ticket.Result
+	result.Commit, result.TargetBranch = source, "pilot"
+	var err error
+	result.WorkerTurn, err = engine.finishedWorkerTurn(ctx, readState(t, engine.store), run)
+	must(t, err)
+	must(t, os.MkdirAll(filepath.Dir(ticket.Turn.Directory), 0o700))
+	must(t, result.prepareCheckout(ctx, project, run.Base, ticket.Turn.Directory))
+	var sessionID string
+	codex := engine.providers[CodexAgent].(*Codex)
+	must(t, codex.Start(ctx, Launch{Directory: ticket.Turn.Directory, project: &project}, func(session Session) error {
+		sessionID = session.ID
+		return engine.store.Change(ctx, func(state *State) error {
+			saved := state.Projects[project.ID].ReviewTurn
+			saved.Result, saved.Turn.SessionID = *result, session.ID
+			state.Sessions[sessionKey(CodexAgent, session.ID)] = &session
+			return nil
+		})
+	}))
+	engine = fixture.restart(t, engine)
+	runCycle(t, engine)
+	active := requireReviewTurn(t, engine, project, run)
+	if active.Turn.ID != ticket.Turn.ID || active.Turn.SessionID != sessionID || active.Result.PreparedCommit != source ||
+		len(fixture.prompts(sessionID)) != 1 {
+		t.Fatal("the runner replaced the prepared attempt or its original reviewer session")
+	}
+}
+
+func TestReviewRecoveryKeepsAttemptAndQueuesRepairAcrossProjects(t *testing.T) {
+	ctx := context.Background()
+	engine, fixture, first, _, run, source := reviewWorkerFixture(t, "auto_review", "pilot")
+	second := registerTestProject(t, engine.store, filepath.Join(t.TempDir(), "approval project"), CodexAgent)
+	write(t, filepath.Join(second.Path, "PLAN.md"), "## Tasks\n"+taskMarkdown("OTHER-01", "none", CodexAgent))
+	publishTestPlan(t, engine.store, second)
+	optional, required := false, true
+	must(t, engine.syncReviewPolicy(ctx, reviewPolicyUpdate{ReviewDefault: &optional,
+		ReviewFolders: []projectPreferenceUpdate{{Path: second.Path, Folder: &required}}}))
+	target := commitReviewFile(t, first.Path, "parallel target change\n")
+	engine.dispatch(ctx)
+	engine.running.Wait()
+	reviewer := requireReviewTurn(t, engine, first, run)
+	assertConflictedCandidate(t, fixture, reviewer, source, target)
+	otherKey := projectTaskKey(second.ID, "OTHER-01")
+	state := readState(t, engine.store)
+	other := state.Runs[state.Tasks[otherKey].RunID]
+	const handoff = "Keep the owner's accepted handoff through review and repair."
+	must(t, engine.saveReviewDraft(ctx, run.TaskKey, run.ID, handoff))
+	// Simulate losing the start receipt after the native server accepted it.
+	must(t, engine.store.Change(ctx, func(state *State) error {
+		turn := state.Projects[first.ID].reviewCodexTurn()
+		turn.NativeID, turn.Phase = "", coordinationSending
+		return nil
+	}))
+	engine = fixture.restart(t, engine)
+	runCycle(t, engine)
+	resumed := requireReviewTurn(t, engine, first, run)
+	if resumed.Turn.NativeID != reviewer.Turn.NativeID || resumed.Turn.SessionID != reviewer.Turn.SessionID ||
+		resumed.Turn.ID != reviewer.Turn.ID || len(fixture.prompts(resumed.Turn.SessionID)) != 1 {
+		t.Fatal("restart did not recover the original reviewer prompt and attempt")
+	}
+	checkBoards := func(lane, stage, reason string, projectActive, globalActive int) {
+		t.Helper()
+		for scope, active := range map[string]int{"": globalActive, first.ID: projectActive} {
+			board, err := engine.Board(ctx, scope)
+			must(t, err)
+			if board.Tasks[run.TaskKey].Status != lane || board.ReviewStage[run.TaskKey] != stage ||
+				!strings.Contains(board.Blocked[run.TaskKey], reason) || board.Running != active {
+				t.Fatalf("scope %q reported %s/%s with %d active and reason %q", scope, board.Tasks[run.TaskKey].Status,
+					board.ReviewStage[run.TaskKey], board.Running, board.Blocked[run.TaskKey])
+			}
+		}
+	}
+	checkBoards(Review, "conflict", "tracked.txt", 1, 2)
+	must(t, engine.Settings(ctx, Settings{MaxConcurrent: 1}))
+	bad := resolveCandidate(t, resumed, "parallel target change\nincorrect result\n")
+	failed := failingCandidateReview(t, resumed, bad)
+	finishReview(t, fixture, resumed, failed, 11)
+	runCycle(t, engine)
+	checkBoards(InProgress, "changes", "Waiting for an agent slot", 0, 1)
+	state = readState(t, engine.store)
+	queued := state.Runs[run.ID].currentRepair()
+	if queued == nil || queued.State != repairQueued || !strings.Contains(queued.Failure.Output, failed.Checks[0].Command) ||
+		len(state.Runs[run.ID].ProjectReviews) != 1 || len(fixture.prompts(run.SessionID)) != 1 {
+		t.Fatal("the queue omitted the evidence or sent feedback before capacity was free")
+	}
+	engine = fixture.restart(t, engine)
+	engine.restoreApprovalRepairs(ctx)
+	runCycle(t, engine)
+	checkBoards(InProgress, "changes", "Waiting for an agent slot", 0, 1)
+	const question = "Which setting should the second project use?"
+	fixture.finish(t, other.SessionID, blockingInputMarker+"\n"+question, 0)
+	runCycle(t, engine)
+	checkBoards(InProgress, "changes", "Repairing in the original session", 1, 1)
+	state = readState(t, engine.store)
+	worker := state.Runs[state.Tasks[run.TaskKey].RunID]
+	prompts := fixture.prompts(run.SessionID)
+	if worker.ID != run.ID || worker.SessionID != run.SessionID || worker.Worktree != run.Worktree ||
+		worker.currentRepair().ID != queued.ID || len(prompts) != 2 || !strings.Contains(prompts[1], queued.marker()) {
+		t.Fatal("the original worker did not receive exactly one repair")
+	}
+	// Reopen again with the repair prompt present but its receipt missing.
+	must(t, engine.store.Change(ctx, func(state *State) error {
+		state.Runs[run.ID].Phase = phaseRepairStarting
+		pending := state.Runs[run.ID].currentRepair()
+		pending.State, pending.NativeTurn = repairSending, ""
+		return nil
+	}))
+	engine = fixture.restart(t, engine)
+	engine.restoreApprovalRepairs(ctx)
+	runCycle(t, engine)
+	checkBoards(InProgress, "changes", "Repairing in the original session", 1, 1)
+	board, err := engine.Board(ctx, second.ID)
+	must(t, err)
+	if board.Waiting != 1 || board.Running != 0 || board.ReviewStage[otherKey] != "decision" || !strings.Contains(board.Tasks[otherKey].Reason, question) {
+		t.Fatal("the second project's request or activity was lost")
+	}
+	fixed := commitReviewFile(t, run.Worktree, "corrected worker result\n")
+	fixture.finish(t, run.SessionID, "Verified the corrected result.", 0)
+	runCycle(t, engine)
+	fresh := requireReviewTurn(t, engine, first, run)
+	assertConflictedCandidate(t, fixture, fresh, fixed, target)
+	if fresh.Turn.ID == resumed.Turn.ID || len(fixture.prompts(run.SessionID)) != 2 {
+		t.Fatal("fresh review reused a previous attempt or resent the repair")
+	}
+	candidate := resolveCandidate(t, fresh, "parallel target change\ncorrected worker result\n")
+	finishReview(t, fixture, fresh, verifiedReview(candidate, "Reviewed the repaired result."), 7)
+	must(t, engine.SetProjectPaused(ctx, first.ID, true))
+	runCycle(t, engine)
+	checkBoards(Review, "integration", projectPausedReason, 0, 0)
+	board, err = engine.Board(ctx, first.ID)
+	must(t, err)
+	if board.ReviewerSessions[run.TaskKey] != fresh.Turn.SessionID || gitMust(t, first.Path, "rev-parse", "pilot") != target {
+		t.Fatal("Pause lost the checked result or allowed Git integration")
+	}
+	must(t, engine.SetProjectPaused(ctx, first.ID, false))
+	runCycle(t, engine)
+	state = readState(t, engine.store)
+	if state.Tasks[run.TaskKey].Status != Done || state.Runs[run.ID].Integration != candidate || state.Runs[run.ID].Handoff != handoff ||
+		len(state.Runs[run.ID].ProjectReviews) != 2 || gitMust(t, first.Path, "rev-parse", "pilot") != candidate {
+		t.Fatal("Run did not integrate exactly the fresh result and preserve both attempts and the handoff")
+	}
+}
+
+func TestReviewRecoveryFinalizesManualApprovalAfterGitUpdate(t *testing.T) {
+	ctx := context.Background()
+	engine, fixture, project, _, run, commit := reviewWorkerFixture(t, "user", "pilot")
+	runCycle(t, engine)
+	reviewer := requireReviewTurn(t, engine, project, run)
+	report := verifiedReview(commit, "The reviewer supplied passing checks.")
+	report.ApprovalReason = "Repository requires owner sign-off."
+	finishReview(t, fixture, reviewer, report, 0)
+	runCycle(t, engine)
+	board := assertProjectReviewHeld(t, engine, project, run, report.ApprovalReason, false)
+	if board.ReviewStage[run.TaskKey] != "decision" || board.ReviewerSessions[run.TaskKey] != reviewer.Turn.SessionID ||
+		gitMust(t, project.Path, "rev-parse", "pilot") != run.Base {
+		t.Fatal("the verified result did not hold for the owner")
+	}
+	approval := acceptance{Approve: true, RunID: run.ID, RunUpdated: &board.Runs[run.ID].Updated, Handoff: "Signed off by the owner."}
+	must(t, engine.SetProjectPaused(ctx, project.ID, true))
+	if err := engine.accept(ctx, run.TaskKey, approval); !errors.Is(err, errProjectPaused) {
+		t.Fatalf("paused approval: %v", err)
+	}
+	must(t, engine.SetProjectPaused(ctx, project.ID, false))
+	// Interrupt only the result write so Git has applied the verified commit.
+	_, err := engine.store.db.Exec(fmt.Sprintf(`CREATE TRIGGER interrupt_accept BEFORE UPDATE ON dashboard_state
+WHEN json_extract(new.payload, '$.runs."%s".phase') = 'done' BEGIN SELECT RAISE(ABORT, 'interrupted acceptance'); END`, run.ID))
+	must(t, err)
+	if err := engine.accept(ctx, run.TaskKey, approval); err == nil || !strings.Contains(err.Error(), "interrupted acceptance") {
+		t.Fatalf("expected the acceptance write to be interrupted: %v", err)
+	}
+	state := readState(t, engine.store)
+	intent := state.Runs[run.ID].ReviewIntegration
+	if intent == nil || !intent.UserApproved || intent.Handoff != approval.Handoff || state.Tasks[run.TaskKey].Status != Review ||
+		gitMust(t, project.Path, "rev-parse", "HEAD") != commit || gitMust(t, project.Path, "status", "--porcelain", "--untracked-files=no") != "" {
+		t.Fatal("Git did not finish before the interrupted write or owner approval was lost")
+	}
+	_, err = engine.store.db.Exec("DROP TRIGGER interrupt_accept")
+	must(t, err)
+	must(t, engine.SetProjectPaused(ctx, project.ID, true))
+	advanced := commitReviewFile(t, project.Path, "an unrelated subsequent result\n")
+	engine = fixture.restart(t, engine)
+	runCycle(t, engine)
+	state = readState(t, engine.store)
+	accepted := state.Runs[run.ID]
+	if state.Tasks[run.TaskKey].Status != Done || accepted.AcceptedAt == 0 || accepted.Integration != commit || accepted.Handoff != approval.Handoff ||
+		accepted.ReviewIntegration != nil || accepted.currentProjectReview().Status != projectReviewAccepted ||
+		gitMust(t, project.Path, "rev-parse", "pilot") != advanced {
+		t.Fatal("restart did not settle the original signed-off result already on the target")
+	}
+	engine = fixture.restart(t, engine)
+	runCycle(t, engine)
+	again := readState(t, engine.store).Runs[run.ID]
+	if again.AcceptedAt != accepted.AcceptedAt || len(again.ProjectReviews) != 1 || len(fixture.prompts(reviewer.Turn.SessionID)) != 1 {
+		t.Fatal("acceptance or the reviewer turn was repeated after recovery")
+	}
+}

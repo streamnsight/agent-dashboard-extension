@@ -102,11 +102,12 @@ type Run struct {
 	// Retain the interrupted native turn until the original session advances.
 	ProjectPauseTurn string `json:"projectPauseTurn,omitempty"`
 
-	ApprovalRepairs []approvalRepair    `json:"approvalRepairs,omitempty"`
-	ReviewDraft     *string             `json:"reviewDraft,omitempty"`
-	Completion      *completionEvidence `json:"completion,omitempty"`
-	CompletionIssue string              `json:"completionIssue,omitempty"`
-	ProjectReviews  []projectReview     `json:"projectReviews,omitempty"`
+	ApprovalRepairs   []approvalRepair    `json:"approvalRepairs,omitempty"`
+	ReviewDraft       *string             `json:"reviewDraft,omitempty"`
+	Completion        *completionEvidence `json:"completion,omitempty"`
+	CompletionIssue   string              `json:"completionIssue,omitempty"`
+	ProjectReviews    []projectReview     `json:"projectReviews,omitempty"`
+	ReviewIntegration *reviewIntegration  `json:"reviewIntegration,omitempty"`
 
 	// This run was linked or resumed with an explicit task association.
 	ExplicitAssociation bool `json:"explicitAssociation,omitempty"`

@@ -72,6 +72,8 @@ type SessionDetails struct {
 	Tests              []string        `json:"tests"`
 	HandoffDraft       string          `json:"handoffDraft,omitempty"`
 	ImportedReview     *importedReview `json:"importedReview,omitempty"`
+	ReviewerSession    string          `json:"reviewerSession,omitempty"`
+	ReviewerRequests   []Request       `json:"reviewerRequests,omitempty"`
 	logOnly            bool
 	completionResponse string
 }

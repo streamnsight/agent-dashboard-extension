@@ -67,6 +67,12 @@ func (run *Run) currentProjectReview() *projectReview {
 	return &run.ProjectReviews[len(run.ProjectReviews)-1]
 }
 
+func (run *Run) recordFinishedReview(result projectReview) {
+	if !slices.ContainsFunc(run.ProjectReviews, func(review projectReview) bool { return review.ID == result.ID }) {
+		run.ProjectReviews = append(run.ProjectReviews, result)
+	}
+}
+
 func (review *projectReview) matches(state State, task *Task, run *Run) bool {
 	return managedFinishedReview(task, run) && task.RunID == review.RunID && run.Updated == review.RunUpdated &&
 		(!review.Dedicated || (review.Definition == taskDefinition(task.Spec) && currentPrerequisites(state, task, run)))
@@ -263,9 +269,14 @@ func (e *Engine) updateProjectReview(ctx context.Context, runID, reviewID, statu
 				if run.Updated == review.RunUpdated {
 					run.Updated = max(nowMillis(), run.Updated+1)
 				}
-				if task := state.Tasks[run.TaskKey]; review.TargetCommit != "" && task != nil {
+				if task := state.Tasks[run.TaskKey]; task != nil {
 					if project := state.Projects[task.ProjectID]; project != nil {
-						cleanup = project.Path
+						if review.Dedicated {
+							cleanup = project.Path
+						}
+						if intent := run.ReviewIntegration; intent.matches(review) && !intent.applied(ctx, *project) {
+							run.ReviewIntegration = nil
+						}
 					}
 				}
 			}
@@ -284,6 +295,7 @@ func (review *projectReview) canApply() bool {
 }
 
 func (e *Engine) resolveProjectReviews(ctx context.Context) {
+	e.recoverReviewIntegrations(ctx)
 	state, err := e.store.Read(ctx)
 	if err != nil {
 		return
@@ -291,7 +303,7 @@ func (e *Engine) resolveProjectReviews(ctx context.Context) {
 	for _, task := range state.Tasks {
 		run, project := state.Runs[task.RunID], state.Projects[task.ProjectID]
 		review := run.currentProjectReview()
-		if review == nil || project == nil || project.Paused {
+		if review == nil || project == nil || (project.Paused && (!review.canApply() || review.Report.Decision != "revise")) {
 			continue
 		}
 		if !review.canApply() {
@@ -364,7 +376,7 @@ func (e *Engine) recheckIntegratedHold(ctx context.Context, state State, project
 }
 
 func (e *Engine) applyProjectReview(ctx context.Context, state State, task *Task, run *Run, project Project, review *projectReview) error {
-	if project.Paused {
+	if project.Paused && review.Report.Decision != "revise" {
 		return errProjectPaused
 	}
 	if !review.matches(state, task, run) || !currentTaskDefinition(state, task, run) || !review.belongsTo(&project) {
@@ -379,6 +391,9 @@ func (e *Engine) applyProjectReview(ctx context.Context, state State, task *Task
 			return err
 		}
 		return errCompletionChanged
+	}
+	if intent := run.ReviewIntegration; intent.matches(review) && intent.UserApproved {
+		return e.accept(ctx, task.Key, acceptance{Approve: true, RunID: run.ID, RunUpdated: &review.RunUpdated, Handoff: intent.Handoff})
 	}
 	if review.Status == projectReviewManual && (review.Report.ApprovalReason != "" || strings.HasPrefix(review.Reason, humanSignOffPrefix) ||
 		(review.Reason == finishedWorkReviewHold && requiresFinishedWorkReview(state, &project)) ||
@@ -496,6 +511,46 @@ func projectApprovalHold(reviewer string) string {
 	}
 }
 
+func finishedReviewStage(state State, task *Task, run *Run, project *Project, manual string) (stage, sessionID string) {
+	if ticket := project.reviewForTask(task.Key); ticket != nil {
+		sessionID = ticket.Turn.SessionID
+		if session := state.Sessions[sessionKey(CodexAgent, sessionID)]; session != nil && session.taskStatus() == SessionWaiting {
+			return "decision", sessionID
+		}
+		if ticket.Turn.Phase == finishedReviewQueued || ticket.Turn.Phase == coordinationReserved {
+			return "queued", sessionID
+		}
+		if len(ticket.Result.Conflicts) != 0 {
+			return "conflict", sessionID
+		}
+		return "checking", sessionID
+	}
+	if pendingLegacyReview(state, project, task, run) {
+		if session := state.Sessions[sessionKey(CodexAgent, project.PlanningSession)]; session != nil && session.taskStatus() == SessionWaiting {
+			return "decision", ""
+		}
+		return "checking", ""
+	}
+	if review := run.currentProjectReview(); review != nil && review.RunUpdated == run.Updated {
+		if review.Dedicated {
+			sessionID = review.SessionID
+		}
+		switch review.Status {
+		case projectReviewPending:
+			if review.Report != nil && review.Report.Decision == "revise" {
+				return "changes", sessionID
+			}
+			return "integration", sessionID
+		case projectReviewGit, projectReviewManual, projectReviewWorker, projectReviewBlocked:
+			return "decision", sessionID
+		}
+	}
+	if manual != "" {
+		return "decision", ""
+	}
+	return "queued", ""
+}
+
 func projectReviewHold(state State, task *Task, run *Run, project *Project) (reason string, openPlanning bool) {
 	if !managedFinishedReview(task, run) || project == nil {
 		return "", false
@@ -509,6 +564,15 @@ func projectReviewHold(state State, task *Task, run *Run, project *Project) (rea
 			if reviewer.Status == SessionWaiting {
 				return firstNonempty(reviewer.Reason, "The reviewer needs input"), false
 			}
+		}
+		if ticket.Turn.Phase == finishedReviewQueued || ticket.Turn.Phase == coordinationReserved {
+			if project.Paused {
+				return projectPausedReason + " · Waiting for the reviewer", false
+			}
+			if ticket.Turn.Phase == finishedReviewQueued {
+				return "", false // The board displays the current capacity or provider hold.
+			}
+			return "Preparing the candidate for the reviewer", false
 		}
 		if paths := ticket.Result.Conflicts; len(paths) != 0 {
 			return "The reviewer is resolving a merge conflict in " + bounded(strings.Join(paths, ", "), 300), false
@@ -528,10 +592,17 @@ func projectReviewHold(state State, task *Task, run *Run, project *Project) (rea
 	}
 	if review != nil && (review.RunUpdated == run.Updated || review.Status == projectReviewStale) {
 		if review.Status == projectReviewPending {
-			if project.Paused {
-				return "Review submitted · " + projectPausedReason, !review.Dedicated
+			if review.Report != nil && review.Report.Decision == "revise" {
+				return review.Report.Summary, !review.Dedicated
 			}
-			return "Review submitted", !review.Dedicated
+			reason := "Waiting for integration"
+			if review.TargetBranch != "" {
+				reason = "Waiting to integrate into " + review.TargetBranch
+			}
+			if project.Paused {
+				reason += " · " + projectPausedReason
+			}
+			return reason, !review.Dedicated
 		}
 		if review.Status == projectReviewRecheck {
 			return "The reviewed commit is on " + review.TargetBranch + ". Waiting for the reviewer to recheck the hold.", false

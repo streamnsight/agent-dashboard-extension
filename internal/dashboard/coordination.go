@@ -318,7 +318,6 @@ func projectAgentCommand(executable, dataDir, action, turnID string) string {
 }
 
 func (e *Engine) restoreCoordination(ctx context.Context) {
-	checkouts := map[string]string{}
 	if err := e.store.Change(ctx, func(state *State) error {
 		for _, project := range state.Projects {
 			if turn := project.coordinationTurn(); turn != nil {
@@ -332,8 +331,7 @@ func (e *Engine) restoreCoordination(ctx context.Context) {
 			if turn := project.reviewCodexTurn(); turn != nil {
 				switch turn.Phase {
 				case coordinationReserved:
-					checkouts[turn.Directory] = project.Path
-					project.ReviewTurn = nil
+					project.parkReview(finishedReviewQueued)
 				case coordinationSending:
 					turn.Phase = coordinationSubmitted
 				}
@@ -342,9 +340,5 @@ func (e *Engine) restoreCoordination(ctx context.Context) {
 		return nil
 	}); err != nil {
 		slog.Warn("restore project assignments", "error", err)
-		return
-	}
-	for directory, repo := range checkouts {
-		removeReviewCheckout(repo, directory)
 	}
 }

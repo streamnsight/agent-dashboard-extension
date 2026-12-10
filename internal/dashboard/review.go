@@ -190,6 +190,13 @@ func (e *Engine) detailsForRun(ctx context.Context, state State, task *Task, run
 	if provider := e.providers[run.Agent]; provider != nil {
 		details, err = provider.Details(ctx, session)
 	}
+	if reviewer := pendingReviewer(state, task); reviewer != nil {
+		if codex := e.providers[CodexAgent]; codex != nil {
+			if decision, err := codex.Details(ctx, *reviewer); err == nil {
+				details.ReviewerSession, details.ReviewerRequests = reviewer.ID, decision.Requests
+			}
+		}
+	}
 	if run.Imported && readyForApproval(task) {
 		if err != nil {
 			details = SessionDetails{Session: session}
@@ -211,6 +218,34 @@ func (e *Engine) detailsForRun(ctx context.Context, state State, task *Task, run
 		}
 	}
 	return details, err
+}
+
+func pendingReviewer(state State, task *Task) *Session {
+	if project := state.Projects[task.ProjectID]; project != nil {
+		if ticket := project.reviewForTask(task.Key); ticket != nil && ticket.Turn.Phase == coordinationSubmitted {
+			session := state.Sessions[sessionKey(CodexAgent, ticket.Turn.SessionID)]
+			if session != nil && session.taskStatus() == SessionWaiting {
+				return session
+			}
+		}
+	}
+	return nil
+}
+
+func (e *Engine) replyToReviewer(ctx context.Context, key, id string, reply Reply) error {
+	state, err := e.store.Read(ctx)
+	if err != nil {
+		return err
+	}
+	if task := state.Tasks[key]; task != nil && reply.RequestID != "" {
+		if session := pendingReviewer(state, task); session != nil && session.ID == id {
+			if codex := e.providers[CodexAgent]; codex != nil {
+				reply.project = state.Projects[task.ProjectID]
+				return codex.Reply(ctx, *session, reply)
+			}
+		}
+	}
+	return errors.New("Open the current review request on this card.")
 }
 
 func handoffDraft(activity []Activity) string {

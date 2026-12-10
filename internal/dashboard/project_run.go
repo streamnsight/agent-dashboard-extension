@@ -32,6 +32,9 @@ func (e *Engine) SetProjectPaused(ctx context.Context, id string, paused bool) e
 		return nil
 	})
 	if err == nil {
+		if !paused {
+			e.reviewWorkRequested.Store(true)
+		}
 		e.Signal()
 	}
 	return err

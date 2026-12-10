@@ -381,7 +381,7 @@ async function verifyReviewCompletion(browser, frame, runner, site, tool, setPro
   await updateWorker('done', evidence => [['user', 'Integrate the fixture file.'], ['assistant', final({ ...evidence, commit: autoBase })]]);
   review = await openDrawer(site, 'review', 'Automatic fixture');
   const repair = review.locator('.approval-repair');
-  await repair.getByText('Requested changes', { exact: true }).waitFor();
+  await repair.getByText('Changes requested', { exact: true }).waitFor();
   await repair.getByText(/does not contain the expected fixture result/).waitFor();
   assert.equal(gitHead(site.path), autoBase);
 
@@ -489,6 +489,230 @@ async function verifyReviewCompletion(browser, frame, runner, site, tool, setPro
     await dialog.getByRole('button', { name: 'Close details' }).click();
   }
   console.log('The held result integrated into pilot after restart and released its dependent. The other project used Approve. Both boards kept the unverified discovered card actionable.');
+}
+
+async function verifyReviewRecoveryWorkbench(runner, first, second, socket) {
+  const { DatabaseSync } = require('node:sqlite');
+  const browser = await connectWorkbench();
+  const git = (directory, ...args) => execFileSync('git', ['-c', 'commit.gpgsign=false', ...args], { cwd: directory, encoding: 'utf8' }).trim();
+  const head = directory => git(directory, 'rev-parse', 'HEAD');
+  const commit = async (directory, content) => {
+    await fs.writeFile(path.join(directory, 'tracked.txt'), content);
+    git(directory, 'add', 'tracked.txt');
+    git(directory, 'commit', '-m', 'Fixture result');
+    return head(directory);
+  };
+  const getBoard = project => runner.call('board', { projectId: project?.id });
+  const waitFor = (condition, message) => until(condition, message, 225);
+  const taskTitle = 'Recover the checked result';
+  const approvalTitle = 'Approve the checked result';
+  const verified = (commit, handoff) => ({ decision: 'integrate', commit, handoff, summary: 'Verified the fixture result.',
+    checks: [{ command: 'git diff --check', status: 'passed', detail: 'No whitespace errors.' }],
+    criteria: [{ status: 'passed', detail: 'Checked the fixture content.' }] });
+  const native = (thread, operation) => reviewFixtureTurn(socket, { thread, ...operation });
+  const submit = (ticket, report) => native(ticket.turn.SessionID, { finish: `Dashboard review: ${JSON.stringify(report)}` });
+  const reviewTicket = async project => {
+    let ticket;
+    await waitFor(async () => {
+      ticket = (await getBoard()).projects[project.id].reviewTurn;
+      return ticket?.turn.Phase === 'submitted';
+    }, `the reviewer did not start for ${project.name}`);
+    return ticket;
+  };
+  const restart = async () => {
+    const { pid } = await runner.health();
+    await runner.stop();
+    assert.notEqual((await runner.start()).pid, pid);
+  };
+  try {
+    await Promise.all([commit(first, 'starting value\n'), commit(second, 'starting value\n')]);
+    const site = await runner.call('register', { path: first, agent: 'codex' });
+    const tool = await runner.call('register', { path: second, agent: 'codex' });
+    await runner.call('projectCodexApprovals', { projectId: site.id, codexApprovalReviewer: 'auto_review' });
+    await runner.call('projectCodexApprovals', { projectId: tool.id, codexApprovalReviewer: 'user' });
+    await waitFor(async () => {
+      const board = await getBoard();
+      return board.reviewDefault === false && board.projects[tool.id].codexApprovalReviewer === 'user';
+    }, 'project settings did not synchronize');
+    const publish = async (project, title) => {
+      await fs.writeFile(path.join(project.path, 'PLAN.md'), `## Tasks\n\n### FLOW-01 ${title}\n\nVerify the fixture.\n\n#### Acceptance criteria\n- The fixture content is verified.\n`);
+      const { revision } = await runner.call('preview', { projectId: project.id });
+      await runner.call('publish', { projectId: project.id, revision, start: true });
+      return `${project.id}:FLOW-01`;
+    };
+    await runner.call('settings', { settings: { maxConcurrent: 2 } });
+    const key = await publish(site, taskTitle);
+    const approvalKey = await publish(tool, approvalTitle);
+    const worker = key => getBoard().then(board => board.runs[board.tasks[key].runId]);
+    await waitFor(async () => (await worker(key))?.phase === 'active' && (await worker(approvalKey))?.phase === 'active', 'both workers did not start');
+    const run = await worker(key), other = await worker(approvalKey);
+    const target = await commit(site.path, 'parallel target change\n');
+    const source = await commit(run.worktree, 'incorrect worker result\n');
+    const otherSource = await commit(other.worktree, 'verified second result\n');
+
+    await vscode.commands.executeCommand('agentDashboard.openGlobalBoard');
+    const { frame: global } = await findBoard(browser, undefined, '');
+    const card = (view, project, column, title) => lane(view, project.name).locator(`.column.${column} article.card`)
+      .filter({ has: view.getByRole('button', { name: title, exact: true }) });
+    const control = (view, project, name) => lane(view, project.name).getByRole('button', { name, exact: true });
+    await runner.call('settings', { settings: { maxConcurrent: 1 } });
+    await native(run.sessionId, { finish: 'Submitted the original worker result.' });
+    const reviewCard = card(global, site, 'review', taskTitle);
+    await reviewCard.getByText('Waiting for reviewer', { exact: true }).waitFor();
+    await reviewCard.getByRole('button', { name: 'Review', exact: true }).click();
+    const { frame: project } = await findProjectBoard(browser, site);
+    const drawer = project.getByRole('dialog', { name: taskTitle, exact: true });
+    await drawer.getByText('Waiting for a reviewer slot', { exact: true }).waitFor();
+    await drawer.getByRole('button', { name: 'Close details' }).click();
+    const showOnBoth = async (column, label, reason) => {
+      for (const view of [global, project]) {
+        const visible = card(view, site, column, taskTitle);
+        await visible.getByText(label, { exact: true }).waitFor();
+        if (reason) await visible.getByText(reason).waitFor();
+      }
+    };
+    await control(global, site, 'Pause').click();
+    await showOnBoth('review', 'Waiting for reviewer', /Project paused/);
+    await runner.call('settings', { settings: { maxConcurrent: 2 } });
+    assert.equal((await getBoard()).projects[site.id].reviewTurn, undefined);
+    await control(project, site, 'Run').click();
+    await showOnBoth('review', 'Repairing merge conflict', /tracked\.txt/);
+    let ticket = await reviewTicket(site);
+    const originalTicket = ticket;
+    assert.equal(ticket.result.commit, source);
+    assert.equal(ticket.result.targetCommit, target);
+    assert.equal((await getBoard(site)).running, 1);
+    assert.equal((await getBoard(tool)).running, 1);
+    assert.equal((await getBoard()).running, 2);
+    await restart();
+    await showOnBoth('review', 'Repairing merge conflict', /tracked\.txt/);
+    ticket = await reviewTicket(site);
+    assert.equal(ticket.turn.SessionID, originalTicket.turn.SessionID);
+    assert.equal(ticket.turn.NativeID, originalTicket.turn.NativeID);
+    assert.equal((await native(ticket.turn.SessionID)).length, 1);
+    const wrong = await commit(ticket.turn.Directory, 'parallel target change\nincorrect worker result\n');
+    const finding = 'The merged result contains the incorrect worker value.';
+    const check = "git grep -q '^corrected$' -- tracked.txt";
+    assert.throws(() => git(ticket.turn.Directory, 'grep', '-q', '^corrected$', wrong, '--', 'tracked.txt'), { status: 1 });
+    await runner.call('settings', { settings: { maxConcurrent: 1 } });
+    await submit(ticket, { decision: 'revise', commit: wrong, summary: finding,
+      checks: [{ command: check, status: 'failed', detail: 'Expected the corrected worker value.' }] });
+    await showOnBoth('in_progress', 'Changes requested', /Waiting for an agent slot/);
+    for (const view of [global, project]) {
+      const repairCard = card(view, site, 'in_progress', taskTitle);
+      await repairCard.getByText(finding, { exact: false }).waitFor();
+      await repairCard.getByRole('button', { name: 'Open Worker Session' }).waitFor();
+    }
+    await card(project, site, 'in_progress', taskTitle).getByRole('button', { name: 'Details' }).click();
+    await drawer.locator('.approval-repair').getByText(check, { exact: false }).waitFor();
+    await drawer.getByRole('button', { name: 'Close details' }).click();
+    assert.equal((await native(run.sessionId)).length, 1);
+    await restart();
+    await showOnBoth('in_progress', 'Changes requested', /Waiting for an agent slot/);
+    assert.equal((await native(run.sessionId)).length, 1);
+    await native(other.sessionId, { question: 'Can the second worker use the proposed result?' });
+    await showOnBoth('in_progress', 'Changes requested', /Repairing in the original session/);
+    assert.equal((await getBoard(site)).running, 1);
+    assert.equal((await getBoard(tool)).waiting, 1);
+    const current = await worker(key);
+    assert.deepEqual([current.id, current.sessionId, current.worktree], [run.id, run.sessionId, run.worktree]);
+    const prompts = await native(run.sessionId);
+    assert.equal(prompts.length, 2);
+    assert.ok(prompts[1].items[0].content[0].text.includes(check));
+    const corrected = await commit(run.worktree, 'corrected\n');
+    await native(run.sessionId, { finish: 'The corrected worker result is ready.' });
+    await showOnBoth('review', 'Repairing merge conflict', /tracked\.txt/);
+    ticket = await reviewTicket(site);
+    assert.notEqual(ticket.turn.ID, originalTicket.turn.ID);
+    assert.equal(ticket.result.commit, corrected);
+    const merge = await commit(ticket.turn.Directory, 'parallel target change\ncorrected\n');
+    git(ticket.turn.Directory, 'diff', '--check', target, merge, '--');
+    git(ticket.turn.Directory, 'grep', '-q', '^corrected$', merge, '--', 'tracked.txt');
+    assert.deepEqual(git(ticket.turn.Directory, 'show', '-s', '--format=%P', merge).split(' '), [target, corrected]);
+    await control(project, site, 'Pause').click();
+    await waitFor(async () => (await getBoard()).projects[site.id].paused, 'Pause did not hold integration');
+    const handoff = 'Keep the accepted workbench handoff.';
+    await runner.call('reviewDraft', { taskKey: key, runId: run.id, handoff });
+    await submit(ticket, verified(merge, 'Checked the worker and target together.'));
+    await showOnBoth('review', 'Verified result', /Project paused/);
+    await card(global, site, 'review', taskTitle).getByRole('button', { name: 'Open Review Session' }).waitFor();
+    assert.equal(head(site.path), target);
+    const db = new DatabaseSync(path.join(process.env.AGENT_DASHBOARD_DATA_DIR, 'dashboard.sqlite'));
+    try {
+      assert.match(run.id, /^[\da-f-]+$/);
+      db.exec(`PRAGMA busy_timeout = 5000;
+        CREATE TRIGGER interrupt_accept BEFORE UPDATE ON dashboard_state
+        WHEN json_extract(new.payload, '$.runs."${run.id}".phase') = 'done' BEGIN SELECT RAISE(ABORT, 'interrupted acceptance'); END;`);
+      await control(global, site, 'Run').click();
+      await waitFor(() => head(site.path) === merge, 'Git did not reach the tested merge before the interrupted write');
+      assert.equal((await getBoard()).tasks[key].status, 'review');
+      await runner.stop();
+      db.exec('DROP TRIGGER interrupt_accept');
+      await runner.start();
+    } finally {
+      db.close();
+    }
+    for (const view of [global, project]) await card(view, site, 'done', taskTitle).waitFor();
+    const accepted = await worker(key);
+    assert.equal(accepted.handoff, handoff);
+    assert.equal(accepted.integration, merge);
+    assert.equal(accepted.projectReviews.length, 2);
+    assert.equal((await native(run.sessionId)).length, 2);
+    assert.equal(head(run.worktree), corrected);
+    console.log('Both boards recovered the same review, displayed the capacity-held repair immediately, and settled the checked merge after restart.');
+
+    const approveCard = card(global, tool, 'review', approvalTitle);
+    const openApproval = async () => {
+      await approveCard.getByRole('button', { name: 'Review', exact: true }).click();
+      return (await findProjectBoard(browser, tool)).frame.getByRole('dialog', { name: approvalTitle, exact: true });
+    };
+    const answer = async (dialog, text) => {
+      await dialog.locator('.request').filter({ hasText: text }).getByRole('combobox').selectOption('Use the proposed result');
+      await dialog.getByRole('button', { name: 'Send Answers' }).click();
+      await dialog.getByRole('button', { name: 'Send Answers' }).waitFor({ state: 'hidden' });
+    };
+    let approval = await openApproval();
+    await answer(approval, 'Can the second worker use the proposed result?');
+    await native(other.sessionId, { finish: 'The second worker verified its result.' });
+    const toolReview = await reviewTicket(tool);
+    const question = 'Should the reviewer accept the selected fixture result?';
+    await native(toolReview.turn.SessionID, { question });
+    await approveCard.getByText('Needs a decision', { exact: true }).waitFor();
+    await approval.locator('.request').filter({ hasText: question }).getByRole('combobox').waitFor();
+    await restart();
+    await approveCard.getByText('Needs a decision', { exact: true }).waitFor();
+    await answer(approval, question);
+    assert.equal((await native(toolReview.turn.SessionID)).length, 1);
+    git(toolReview.turn.Directory, 'diff', '--check', other.base, otherSource, '--');
+    await submit(toolReview, { ...verified(otherSource, 'Independent reviewer checked the second project.'),
+      approvalReason: 'The repository requires owner sign-off.' });
+    await approval.getByText('The repository requires owner sign-off.', { exact: true }).waitFor();
+    assert.equal(head(tool.path), other.base);
+    await approval.getByRole('button', { name: 'Approve', exact: true }).click();
+    await card(global, tool, 'done', approvalTitle).waitFor();
+    assert.equal(head(tool.path), otherSource);
+    assert.equal((await worker(key)).acceptedAt, accepted.acceptedAt);
+    console.log('The native reviewer request survived restart and the second project waited for owner sign-off.');
+  } finally {
+    await browser.close();
+  }
+}
+
+function reviewFixtureTurn(socketPath, data) {
+  return new Promise((resolve, reject) => {
+    const request = http.request({ socketPath, path: '/turn', method: 'POST', timeout: 3000 }, response => {
+      response.setEncoding('utf8');
+      let body = '';
+      response.on('data', chunk => { body += chunk; });
+      response.on('end', () => {
+        if (response.statusCode === 200) resolve(JSON.parse(body));
+        else reject(new Error(`Fixture turn ${data.thread} returned HTTP ${response.statusCode}\n${body}`));
+      });
+    });
+    request.on('error', reject);
+    request.on('timeout', () => request.destroy(new Error('Fixture turn timed out')));
+    request.end(JSON.stringify(data));
+  });
 }
 
 async function verifyReviewWorktree(runner, projectPath) {
@@ -2255,5 +2479,5 @@ module.exports = {
   verifyBoardRouting, verifyChatIntakeWorkbench, verifyPackageSmoke, verifyWorkerInputWorkbench,
   verifyProjectRunWorkbench, verifyProjectCompletion, verifyProjectAgentLimit, verifyProjectActivityWorkbench,
   verifyPlanReviewWorkbench, verifyWorkbench, verifyPlanningReopen,
-  verifyPlanningChatFailure, verifyReviewPolicy, verifyReviewWorktree, until, importedFixtureId
+  verifyPlanningChatFailure, verifyReviewPolicy, verifyReviewWorktree, verifyReviewRecoveryWorkbench, until, importedFixtureId
 };

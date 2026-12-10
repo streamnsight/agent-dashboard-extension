@@ -1073,13 +1073,16 @@ class Dashboard {
         const id = task && connection.state.reviewerSessions?.[task.key];
         const session = id && connection.state.sessions?.[`codex:${id}`];
         const runtime = session && await this.runner.health();
-        if (runtime) await this.sessions.open(session, runtime, { terminal: true });
+        if (runtime) {
+          const cwd = session.cwd && await fs.stat(session.cwd).then(info => info.isDirectory() ? session.cwd : undefined, () => undefined);
+          await this.sessions.open({ ...session, cwd: cwd || connection.state.projects[task.projectId]?.path }, runtime, { terminal: true });
+        }
         break;
       }
       case 'originatingChat': if (task) await this.openOriginatingChat(connection, task); break;
       case 'worktree': if (task && connection.state.runs[task.runId]?.worktree) await this.openFolder(connection.state.runs[task.runId].worktree); break;
       case 'changes': if (task) await this.showChanges(connection, task); break;
-      case 'reply': if (task) await this.runner.call('reply', { taskKey: task.key, reply: msg.reply }); break;
+      case 'reply': if (task) await this.runner.call('reply', { taskKey: task.key, sessionId: msg.reviewerSession, reply: msg.reply }); break;
       case 'reviewDraft': if (task) await this.saveReviewDraft(task, msg); return;
       case 'accept': if (task) await this.accept(connection, task, msg); break;
       case 'reviewedPatch': if (task) await this.showReviewedPatch(task, msg.resultId); break;

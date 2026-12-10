@@ -12,7 +12,7 @@ const {
   verifyBoardRouting, verifyChatIntakeWorkbench, verifyPackageSmoke, verifyWorkerInputWorkbench,
   verifyProjectRunWorkbench, verifyProjectCompletion, verifyProjectAgentLimit, verifyProjectActivityWorkbench,
   verifyPlanReviewWorkbench, verifyWorkbench, verifyPlanningReopen,
-  verifyPlanningChatFailure, verifyReviewPolicy, verifyReviewWorktree, until, importedFixtureId
+  verifyPlanningChatFailure, verifyReviewPolicy, verifyReviewWorktree, verifyReviewRecoveryWorkbench, until, importedFixtureId
 } = require('./workbench');
 
 async function run() {
@@ -95,6 +95,11 @@ async function run() {
     if (scope === 'reviewMaster') await verifyReviewPolicy(runner, first, second);
     else await verifyReviewWorktree(runner, first);
     console.log(`Agent Dashboard ${scope} passed`);
+    return;
+  }
+  if (scope === 'reviewRecovery') {
+    const runtime = await vscode.commands.executeCommand('agentDashboard.startRunner');
+    await verifyReviewRecoveryWorkbench(runner, first, second, runtime.codexSocket);
     return;
   }
   if (scope === 'chatIntake') {

@@ -31,14 +31,14 @@ func countActivity(state State, includes func(key, reservedProject string) bool)
 			}
 		}
 	}
-	reserve := func(key, projectID string) {
+	reserve := func(key, projectID string, showActive bool) {
 		holdsSlot, seen := counted[key]
 		if holdsSlot {
 			return
 		}
 		counted[key] = true
 		occupied++
-		if !seen && (includes == nil || includes(key, projectID)) {
+		if showActive && !seen && (includes == nil || includes(key, projectID)) {
 			running++
 		}
 	}
@@ -51,25 +51,27 @@ func countActivity(state State, includes func(key, reservedProject string) bool)
 		session := state.Sessions[key]
 		confirmingPause := run.Phase == phaseActive && run.ProjectPauseTurn != "" &&
 			(session == nil || session.taskStatus() == SessionUnknown)
-		if workerStartReserved(run) || confirmingPause {
+		repair := run.currentRepair()
+		repairStarting := run.Phase == phaseRepairStarting || (repair != nil && repair.State == repairSending && run.Phase != phaseDone)
+		if workerStartReserved(run) || confirmingPause || repairStarting {
 			if run.SessionID == "" {
 				key = "run:" + run.ID
 			}
-			reserve(key, task.ProjectID)
+			reserve(key, task.ProjectID, !repairStarting)
 		}
 	}
 	for _, project := range state.Projects {
 		if turn := project.coordinationTurn(); turn != nil {
 			// Retain the coordinator's slot while a native request can
 			// resume its turn without a separate dispatch.
-			reserve(sessionKey(CodexAgent, turn.SessionID), project.ID)
+			reserve(sessionKey(CodexAgent, turn.SessionID), project.ID, true)
 		}
 		if turn := project.reviewCodexTurn(); turn != nil {
 			key := "review:" + turn.ID
 			if turn.SessionID != "" {
 				key = sessionKey(CodexAgent, turn.SessionID)
 			}
-			reserve(key, project.ID)
+			reserve(key, project.ID, true)
 		}
 	}
 	return running, waiting, occupied
@@ -95,6 +97,11 @@ func projectActivityFilter(ctx context.Context, state State, projectID string) f
 			continue
 		}
 		key := sessionKey(run.Agent, run.SessionID)
+		for _, review := range run.ProjectReviews {
+			if review.Dedicated && review.SessionID != "" {
+				pinned[sessionKey(CodexAgent, review.SessionID)] = task.ProjectID
+			}
+		}
 		if matched := bySession[key]; matched != nil {
 			previous := state.Runs[matched.RunID]
 			// Discovery prefers a managed run, then a current linked plan task.
