@@ -4,6 +4,7 @@
 'use strict';
 
 const assert = require('node:assert/strict');
+const { execFileSync } = require('node:child_process');
 const { readFileSync } = require('node:fs');
 const fs = require('node:fs/promises');
 const os = require('node:os');
@@ -229,6 +230,22 @@ test('Claude saved sessions and stopped managed jobs open by full ID in the nati
 test('a saved Claude session in a long worktree path opens with the original ID', async t => {
   const { launcher, chat, calls } = await claudeWindow(t, { longDirectory: true });
   assert.equal(await launcher.open(chat, claudeRuntime), true);
+  assert.deepEqual(calls, [['vscode.open', `vscode-insiders://anthropic.claude-code/open?session=${claudeId}&windowId=3`]]);
+});
+
+test('a saved Claude worktree session can use history stored in its registered checkout', async t => {
+  const { launcher, chat, calls } = await claudeWindow(t);
+  const worktree = path.join(chat.cwd, 'linked worktree');
+  const unrelated = path.join(chat.cwd, 'unrelated repo');
+  const git = (...args) => execFileSync('git', args, { cwd: chat.cwd });
+  git('init', '--quiet');
+  git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test', '-c', 'commit.gpgSign=false',
+    'commit', '--quiet', '--allow-empty', '-m', 'fixture');
+  git('worktree', 'add', '--quiet', '--detach', worktree);
+  git('init', '--quiet', unrelated);
+
+  assert.equal(await launcher.hasClaudeHistory({ ...chat, cwd: unrelated }), false);
+  assert.equal(await launcher.open({ ...chat, cwd: worktree }, claudeRuntime), true);
   assert.deepEqual(calls, [['vscode.open', `vscode-insiders://anthropic.claude-code/open?session=${claudeId}&windowId=3`]]);
 });
 

@@ -4,10 +4,14 @@
 'use strict';
 
 const vscode = require('vscode');
+const { execFile } = require('node:child_process');
 const { constants } = require('node:fs');
 const fs = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
+const { promisify } = require('node:util');
+
+const run = promisify(execFile);
 
 function workspaceContains(directory) {
   return directory && vscode.workspace.workspaceFolders?.some(folder => {
@@ -190,13 +194,31 @@ class Sessions {
     if (configured && typeof name === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(name) && !/^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])$/i.test(name)) {
       return hasTranscript(name);
     }
-    const bucket = session.cwd.replace(/[^a-zA-Z0-9]/g, '-');
-    if (await hasTranscript(bucket)) return true;
-    // Claude shortens long project directory names and appends a hash.
-    if (bucket.length <= 200) return false;
-    const prefix = `${bucket.slice(0, 200)}-`;
-    const matches = (await fs.readdir(projects).catch(() => [])).filter(name => name.startsWith(prefix));
-    return (await Promise.all(matches.map(hasTranscript))).some(Boolean);
+    let directories;
+    const hasCheckoutTranscript = async checkout => {
+      const bucket = checkout.replace(/[^a-zA-Z0-9]/g, '-');
+      if (await hasTranscript(bucket)) return true;
+      // Claude shortens long project directory names and appends a hash.
+      if (bucket.length <= 200) return false;
+      const prefix = `${bucket.slice(0, 200)}-`;
+      directories ??= await fs.readdir(projects).catch(() => []);
+      const matches = directories.filter(name => name.startsWith(prefix));
+      return (await Promise.all(matches.map(hasTranscript))).some(Boolean);
+    };
+    if (await hasCheckoutTranscript(session.cwd)) return true;
+
+    // Claude can save a worktree session under a related checkout's project directory.
+    const gitEnv = { ...process.env };
+    for (const name of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_CONFIG_COUNT']) delete gitEnv[name];
+    const { stdout } = await run('git', ['worktree', 'list', '--porcelain', '-z'], {
+      cwd: session.cwd, env: gitEnv, timeout: 5000, windowsHide: true
+    }).catch(() => ({ stdout: '' }));
+    for (const field of stdout.split('\0')) {
+      if (!field.startsWith('worktree ')) continue;
+      const checkout = field.slice('worktree '.length);
+      if (checkout !== session.cwd && await hasCheckoutTranscript(checkout)) return true;
+    }
+    return false;
   }
 
   async sharedCodex(runtime) {

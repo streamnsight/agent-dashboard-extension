@@ -66,7 +66,7 @@ async function verifyClaudeSessions(runner, first, worktree) {
 
     const imported = { sessionId: randomUUID(), name: 'Saved worktree chat', cwd: await fs.realpath(worktree), kind: 'interactive', status: 'busy' };
     const worktreePrompt = 'Claude fixture saved the worktree conversation';
-    await saveHistory(imported.sessionId, imported.cwd, worktreePrompt);
+    await saveHistory(imported.sessionId, imported.cwd, worktreePrompt, project.path);
     await changeInventory(stateFile, rows => rows.push(imported));
     const importedKey = `external:claude:${imported.sessionId}`;
     const getBoard = () => runner.call('board');
@@ -190,8 +190,8 @@ async function changeInventory(filename, update) {
   await fs.rename(temporary, filename);
 }
 
-async function saveHistory(sessionId, cwd, prompt) {
-  const bucket = process.env.CLAUDE_CODE_PROJECT_DIR_NAME || cwd.replace(/[^a-zA-Z0-9]/g, '-');
+async function saveHistory(sessionId, cwd, prompt, storageCwd = cwd) {
+  const bucket = process.env.CLAUDE_CODE_PROJECT_DIR_NAME || storageCwd.replace(/[^a-zA-Z0-9]/g, '-');
   const project = path.join(process.env.CLAUDE_CONFIG_DIR, 'projects', bucket);
   await fs.mkdir(project, { recursive: true });
   const filename = path.join(project, `${sessionId}.jsonl`);
