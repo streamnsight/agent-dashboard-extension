@@ -247,6 +247,7 @@ function lane(project, tasks, collapsible) {
     more.append(node('summary', '', 'More'));
     const options = node('div', 'more-options');
     options.append(button('Open Plan', () => { more.removeAttribute('open'); send('plan', { projectId: project.id }); }),
+      button('Edit Plan', () => { more.removeAttribute('open'); send('editPlan', { projectId: project.id }); }),
       button('Planning Instructions', () => { more.removeAttribute('open'); send('planningInstructions', { projectId: project.id }); }));
     if (!projectId) {
       more.dataset.projectMore = project.id;

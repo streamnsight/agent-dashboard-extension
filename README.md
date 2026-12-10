@@ -14,7 +14,7 @@ Agent Dashboard tracks local Codex and Claude Code work in VS Code. The Global B
 
 **Planning Chat** opens the project folder in VS Code and returns to its pinned conversation. If the saved Codex chat is unavailable, **Choose Chat** lets you open an existing conversation or start a new one. For a live chat owned by another client, the dashboard opens that conversation where supported or shows its original client, working directory, and session ID.
 
-Click a project name on the Global Board to open or focus its folder window. Its Project Board opens in the editor alongside the pinned Codex Planning Chat when the Codex sidebar is available. Use **More → Open Plan** to read its `PLAN.md`. From the Project Board, click **View All Projects** or run **Agent Dashboard: View All Projects** from the Command Palette.
+Click a project name on the Global Board to open or focus its folder window. Its Project Board opens in the editor alongside the pinned Codex Planning Chat when the Codex sidebar is available. On either board, use **More → Open Plan** to read the selected project's `PLAN.md` in VS Code's Markdown preview or **More → Edit Plan** to open the source. From the Project Board, click **View All Projects** or run **Agent Dashboard: View All Projects** from the Command Palette.
 
 The runner starts as a separate local process and keeps dispatching while VS Code is closed and the computer is awake. All VS Code windows for the same user reconnect to the runner. Use **Agent Dashboard: Stop Runner** to stop the scheduler.
 
@@ -108,6 +108,7 @@ Use Go 1.23 or newer, Node.js 22 or newer, and a native C compiler for SQLite. U
 | Extension utilities | `npm run test:extension` | Node unit tests without VS Code or a runner. |
 | Local runner portability | `npm run test:local-runner` | Independent extension clients, private endpoint access, Git and agent paths with spaces, and SQLite history after restart. Run on each target OS. |
 | Board routing | `npm run build`, then `npm run test:vscode:launcher` | Isolated VS Code windows check Activity Bar scope, window and tab reuse, and pinned-chat routing with a Codex sidebar fixture. |
+| Open and edit plans | `npm run build`, then `npm run test:vscode -- --open-plan` | Both boards open Markdown preview and save source edits for two registered projects. A missing file shows a board error. |
 | Codex chat intake | `npm run build`, then `npm run test:vscode -- --chat-intake` | An isolated macOS VS Code profile checks intake, card provenance, skill setup, and the adoption link. |
 | Project Run and Pause | `npm run build`, then `npm run test:vscode -- --project-run` | Both boards share project state and one worker slot across runner and editor restarts. |
 | Review recovery | `npm run package`, then `npm run test:vscode -- --review-recovery dist/agent-dashboard-<platform>.vsix` | The installed boards show reviewer activity and repairs across two projects. The fixture restarts the runner during review and after the Git update, and tests native input and required sign-off. |
