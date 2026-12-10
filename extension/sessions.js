@@ -149,7 +149,7 @@ class Sessions {
     }
   }
 
-  async openManagedPlanningSidebar(id, runtime) {
+  async openManagedCodexSidebar(id, runtime) {
     if (await this.sharedCodex(runtime)) return this.codexSidebar(id);
     if (!this.configuredCodexSidebar(runtime)) return false;
     // In a newly opened project window, revealing the sidebar can start the configured bridge.

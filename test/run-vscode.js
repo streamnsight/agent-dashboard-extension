@@ -36,6 +36,8 @@ async function main() {
     throw new Error(`Usage: test/run-vscode.js [--${flags.join(' | --')}] [initial.vsix] [update.vsix]`);
   }
   const useCodexFixture = launcher || workerInput || planningChat || reviewPolicy || reviewRecovery || projectComplete || !selectedModes;
+  const useSidebarFixture = launcher || reviewRecovery;
+  const sharedProfile = reviewPolicy ? 'review' : reviewRecovery ? 'reviewRecovery' : undefined;
   const [initialPackage, updatePackage] = positionals.map(filename => path.resolve(filename));
   const windows = process.platform === 'win32';
   const root = await fs.mkdtemp(path.join(windows ? os.tmpdir() : '/tmp', 'agent-dashboard-vscode-'));
@@ -98,8 +100,6 @@ async function main() {
       await fs.copyFile(path.join(__dirname, 'fixtures', 'claude.js'), claude);
       await fs.chmod(claude, 0o700);
       await fs.writeFile(master, JSON.stringify({ folders: [{ path: first }] }));
-      await fs.cp(path.join(__dirname, 'fixtures', 'codex-sidebar'), sidebarFixture, { recursive: true });
-      await fs.copyFile(path.join(sourcePath, 'media', 'activity-bar.svg'), path.join(sidebarFixture, 'icon.svg'));
     } else if (workerInput || planningChat) {
       await fs.mkdir(first);
       git(first, ['init', '-b', 'main']);
@@ -108,6 +108,10 @@ async function main() {
     } else if (!smoke) {
       await prepareWorkflow();
       if (projectRun || reviewRecovery) await fs.writeFile(claudeState, '[]');
+    }
+    if (useSidebarFixture) {
+      await fs.cp(path.join(__dirname, 'fixtures', 'codex-sidebar'), sidebarFixture, { recursive: true });
+      await fs.copyFile(path.join(sourcePath, 'media', 'activity-bar.svg'), path.join(sidebarFixture, 'icon.svg'));
     }
     if (useCodexFixture) {
       execFileSync('go', ['build', '-o', codex, './test/fixtures/native-agent'], { cwd: sourcePath });
@@ -131,7 +135,7 @@ async function main() {
       projectRun ? [['projectRun', first], ['projectRunReopen', first]] :
       projectComplete ? [['projectComplete', master]] :
       planReview ? [['planReview', master]] :
-      reviewRecovery ? [['reviewRecovery', master]] :
+      reviewRecovery ? [['reviewRecovery', master], ['reviewRecoveryReopen', master]] :
       projectActivity ? [['projectActivity', first]] :
       projectAgentLimit ? [['projectAgentLimit', master]] :
       reviewPolicy ? [['reviewMaster', master], ['reviewWorktree', worktree]] :
@@ -201,7 +205,7 @@ async function main() {
         upgrade: { previous, expected: updated, stale: true } });
     }
 
-    async function runWindow(scope, folder, { profile = `profile-${reviewPolicy ? 'review' : scope}`,
+    async function runWindow(scope, folder, { profile = `profile-${sharedProfile || scope}`,
       extensionsDir = extensions, upgrade } = {}) {
       console.log(`Testing VS Code ${scope} window`);
       const userData = path.join(root, profile);
@@ -215,12 +219,12 @@ async function main() {
           'files.simpleDialog.enable': true,
           'git.openRepositoryInParentFolders': 'never',
           ...((launcher || reviewPolicy || reviewRecovery || planReview || projectComplete) && { 'chat.disableAIFeatures': true }),
-          ...((launcher || reviewPolicy) && { 'extensions.autoUpdate': false, 'extensions.autoCheckUpdates': false }),
-          ...(launcher && {
+          ...((useSidebarFixture || reviewPolicy) && { 'extensions.autoUpdate': false, 'extensions.autoCheckUpdates': false }),
+          ...(useSidebarFixture && {
             'chatgpt.cliExecutable': path.join(await fs.realpath(dataDir), 'bin', 'codex-sidebar'),
             'extensions.confirmedUriHandlerExtensionIds': ['openai.chatgpt'] }),
           ...(chatIntake && { 'extensions.confirmedUriHandlerExtensionIds': ['local-agent-tools.agent-dashboard'] }),
-          ...((planningChat || planReview) && { 'window.dialogStyle': 'custom' })
+          ...((planningChat || planReview || reviewRecovery) && { 'window.dialogStyle': 'custom' })
         }));
       }
       let updatedVersion = '';
@@ -242,18 +246,45 @@ async function main() {
         AGENT_DASHBOARD_TEST_UPDATED_VERSION: updatedVersion, AGENT_DASHBOARD_TEST_PREVIOUS_PID: previousPID };
       if (scope === 'chatIntake') env.AGENT_DASHBOARD_TEST_PROFILE = userData;
       if (scope === 'planningChat') env.AGENT_DASHBOARD_TEST_PLANNING_RESUME = path.join(root, 'planning-resume.jsonl');
+      if (reviewRecovery) env.AGENT_DASHBOARD_TEST_REVIEW_RESUME = path.join(root, 'review-resume.jsonl');
       if (scope === 'packageSmoke') {
         env.PATH = runtimePath;
         env.AGENT_DASHBOARD_TEST_PACKAGE_UPGRADE = JSON.stringify(upgrade || null);
         env.AGENT_DASHBOARD_TEST_UPGRADE_STATE = updatePackage ? upgradeState : '';
       }
       if (['launcher', 'chatIntake', 'workerInput', 'planningChat', 'projectRun', 'projectRunReopen', 'projectComplete', 'projectAgentLimit',
-        'projectActivity', 'planReview', 'master', 'project', 'masterWithFolder', 'reviewMaster', 'reviewWorktree', 'reviewRecovery'].includes(scope)) {
+        'projectActivity', 'planReview', 'master', 'project', 'masterWithFolder', 'reviewMaster', 'reviewWorktree', 'reviewRecovery',
+        'reviewRecoveryReopen'].includes(scope)) {
         const port = await loopbackPort();
         launchArgs.push('--remote-debugging-address=127.0.0.1', `--remote-debugging-port=${port}`);
         env.AGENT_DASHBOARD_TEST_UI_PORT = String(port);
       }
-      const developmentPaths = launcher ? [extensionDevelopmentPath, sidebarFixture] : [extensionDevelopmentPath];
+      if (scope === 'reviewRecoveryReopen') {
+        // VS Code suppresses modal prompts in extension-test windows. Drive a normal workbench for this phase.
+        const { verifyReviewerWindowReopen, until } = require('./workbench');
+        const runtime = await runner.health();
+        assert.ok(runtime, 'the review runner stays connected after the editor closes');
+        const app = spawn(vscodeExecutablePath, [...launchArgs, '--shared-data-dir', path.join(userData, 'shared-data'),
+          '--no-sandbox', '--disable-updates', '--skip-release-notes',
+          `--extensionDevelopmentPath=${sidebarFixture}`], { env: { ...process.env, ...env }, stdio: 'inherit' });
+        const exited = once(app, 'exit');
+        const port = env.AGENT_DASHBOARD_TEST_UI_PORT;
+        const verify = async () => {
+          await until(() => fetch(`http://127.0.0.1:${port}/json/version`).then(response => response.ok, () => false),
+            'the reopened workbench did not start', 225);
+          await verifyReviewerWindowReopen(runner, first, second, runtime.codexSocket, port, env.AGENT_DASHBOARD_TEST_REVIEW_RESUME);
+        };
+        try {
+          await Promise.race([verify(), exited.then(([code, signal]) => {
+            throw new Error(`The reopened workbench exited during testing with ${code ?? signal}`);
+          })]);
+        } finally {
+          if (app.exitCode === null && app.signalCode === null) app.kill();
+          await exited;
+        }
+        return;
+      }
+      const developmentPaths = useSidebarFixture ? [extensionDevelopmentPath, sidebarFixture] : [extensionDevelopmentPath];
       if (windows) {
         // Pass paths directly to the executable so cmd.exe never interprets them.
         const child = run(vscodeExecutablePath, [...launchArgs, '--disable-updates', '--skip-release-notes',

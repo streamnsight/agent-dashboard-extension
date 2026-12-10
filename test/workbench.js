@@ -10,7 +10,7 @@ const path = require('node:path');
 const { execFile, execFileSync } = require('node:child_process');
 const { isDeepStrictEqual, promisify } = require('node:util');
 const { chromium } = require('playwright-core');
-const vscode = require('vscode');
+const vscode = process.versions.electron ? require('vscode') : undefined;
 
 const draft = '# Test project\n\n## Tasks\n\n### TEST-01 Sample task\n\nDraft text.\n\n#### Acceptance criteria\n\n- The test passes.\n';
 const importedFixtureId = '2b31aad7-18c5-41aa-a7f8-6b64c8a61c24';
@@ -506,9 +506,6 @@ async function verifyReviewRecoveryWorkbench(runner, first, second, socket) {
   const waitFor = (condition, message) => until(condition, message, 225);
   const taskTitle = 'Recover the checked result';
   const approvalTitle = 'Approve the checked result';
-  const verified = (commit, handoff) => ({ decision: 'integrate', commit, handoff, summary: 'Verified the fixture result.',
-    checks: [{ command: 'git diff --check', status: 'passed', detail: 'No whitespace errors.' }],
-    criteria: [{ status: 'passed', detail: 'Checked the fixture content.' }] });
   const native = (thread, operation) => reviewFixtureTurn(socket, { thread, ...operation });
   const submit = (ticket, report) => native(ticket.turn.SessionID, { finish: `Dashboard review: ${JSON.stringify(report)}` });
   const reviewTicket = async project => {
@@ -548,7 +545,7 @@ async function verifyReviewRecoveryWorkbench(runner, first, second, socket) {
     const run = await worker(key), other = await worker(approvalKey);
     const target = await commit(site.path, 'parallel target change\n');
     const source = await commit(run.worktree, 'incorrect worker result\n');
-    const otherSource = await commit(other.worktree, 'verified second result\n');
+    await commit(other.worktree, 'verified second result\n');
 
     await vscode.commands.executeCommand('agentDashboard.openGlobalBoard');
     const { frame: global } = await findBoard(browser, undefined, '');
@@ -633,7 +630,7 @@ async function verifyReviewRecoveryWorkbench(runner, first, second, socket) {
     await waitFor(async () => (await getBoard()).projects[site.id].paused, 'Pause did not hold integration');
     const handoff = 'Keep the accepted workbench handoff.';
     await runner.call('reviewDraft', { taskKey: key, runId: run.id, handoff });
-    await submit(ticket, verified(merge, 'Checked the worker and target together.'));
+    await submit(ticket, verifiedReviewFixture(merge, 'Checked the worker and target together.'));
     await showOnBoth('review', 'Verified result', /Project paused/);
     await card(global, site, 'review', taskTitle).getByRole('button', { name: 'Open Review Session' }).waitFor();
     assert.equal(head(site.path), target);
@@ -662,36 +659,118 @@ async function verifyReviewRecoveryWorkbench(runner, first, second, socket) {
     console.log('Both boards recovered the same review, displayed the capacity-held repair immediately, and settled the checked merge after restart.');
 
     const approveCard = card(global, tool, 'review', approvalTitle);
-    const openApproval = async () => {
-      await approveCard.getByRole('button', { name: 'Review', exact: true }).click();
-      return (await findProjectBoard(browser, tool)).frame.getByRole('dialog', { name: approvalTitle, exact: true });
-    };
-    const answer = async (dialog, text) => {
-      await dialog.locator('.request').filter({ hasText: text }).getByRole('combobox').selectOption('Use the proposed result');
-      await dialog.getByRole('button', { name: 'Send Answers' }).click();
-      await dialog.getByRole('button', { name: 'Send Answers' }).waitFor({ state: 'hidden' });
-    };
-    let approval = await openApproval();
-    await answer(approval, 'Can the second worker use the proposed result?');
+    await approveCard.getByRole('button', { name: 'Review', exact: true }).click();
+    const { page: toolPage, frame: toolBoard } = await findProjectBoard(browser, tool);
+    const approval = toolBoard.getByRole('dialog', { name: approvalTitle, exact: true });
+    await answerReviewOption(approval, 'Can the second worker use the proposed result?');
     await native(other.sessionId, { finish: 'The second worker verified its result.' });
     const toolReview = await reviewTicket(tool);
-    const question = 'Should the reviewer accept the selected fixture result?';
+    const question = reviewerQuestion;
     await native(toolReview.turn.SessionID, { question });
     await approveCard.getByText('Needs a decision', { exact: true }).waitFor();
     await approval.locator('.request').filter({ hasText: question }).getByRole('combobox').waitFor();
-    await restart();
+    const reviewer = { id: toolReview.turn.SessionID, cwd: toolReview.turn.Directory, question };
+    await assert.rejects(runner.call('watchCodex', { taskKey: approvalKey, sessionId: other.sessionId }), /requested reviewer session/);
+    await openReviewer(approval);
+    await verifySidebarThread(toolPage, reviewer, 1);
+    await openReviewer(approveCard);
+    await verifySidebarThread(toolPage, reviewer, 2);
+    console.log('Both boards opened the exact reviewer thread, worktree, and pending question in the project window.');
+  } finally {
+    await browser.close();
+  }
+}
+
+const reviewerQuestion = 'Should the reviewer accept the selected fixture result?';
+const openReviewer = view => view.getByRole('button', { name: 'Open Review Session', exact: true }).click();
+
+function verifiedReviewFixture(commit, handoff) {
+  return { decision: 'integrate', commit, handoff, summary: 'Verified the fixture result.',
+    checks: [{ command: 'git diff --check', status: 'passed', detail: 'No whitespace errors.' }],
+    criteria: [{ status: 'passed', detail: 'Checked the fixture content.' }] };
+}
+
+async function answerReviewOption(dialog, question) {
+  await dialog.locator('.request').filter({ hasText: question }).getByRole('combobox').selectOption('Use the proposed result');
+  await dialog.getByRole('button', { name: 'Send Answers' }).click();
+  await dialog.getByRole('button', { name: 'Send Answers' }).waitFor({ state: 'hidden' });
+}
+
+async function verifyReviewerWindowReopen(runner, first, second, socket, port, receipt) {
+  const browser = await connectWorkbench(port);
+  try {
+    const state = await runner.call('board');
+    const [site, tool] = await Promise.all([first, second].map(directory => runner.call('resolveProject', { path: directory })));
+    const siteRunId = state.tasks[`${site.id}:FLOW-01`].runId;
+    const key = `${tool.id}:FLOW-01`;
+    const run = state.runs[state.tasks[key].runId];
+    const title = state.tasks[key].spec.title;
+    const id = state.reviewerSessions[key];
+    const reviewer = { id, cwd: state.sessions[`codex:${id}`].cwd, question: reviewerQuestion };
+    assert.equal(state.reviewStage[key], 'decision');
+    const { page: master, frame: global } = await findBoard(browser, undefined, '');
+    assert.equal(browser.contexts().flatMap(context => context.pages()).filter(page => page.url().startsWith('vscode-file:')).length, 1);
+    const reviewCard = frame => lane(frame, tool.name).locator('.column.review article.card')
+      .filter({ has: frame.getByRole('button', { name: title, exact: true }) });
+    const approveCard = reviewCard(global);
+    await openReviewer(approveCard);
+    const reopened = await projectWindow(browser, tool.path, master);
+    await verifySidebarThread(reopened, reviewer, 1);
+    console.log('Reopened the project window and recovered the same reviewer.');
+    const { frame: reopenedBoard } = await findBoard(browser, reopened, tool.id);
+
+    const dataDir = path.dirname(socket);
+    const unavailable = path.join(dataDir, 'codex-sidebar-unavailable');
+    await fs.writeFile(unavailable, '');
+    for (const name of await fs.readdir(dataDir)) {
+      if (/^codex-sidebar-\d+$/.test(name)) await fs.rm(path.join(dataDir, name));
+    }
+    const warning = reopened.getByRole('dialog').filter({ hasText: 'This window’s Codex sidebar is separate from the runner.' });
+    await openReviewer(reviewCard(reopenedBoard));
+    await warning.getByText(/Connect the sidebar to the runner’s Codex App Server to open the Review Session here/).waitFor();
+    await warning.getByRole('button', { name: 'Reload Window', exact: true }).waitFor();
+    await assert.rejects(fs.access(receipt), { code: 'ENOENT' });
+    await warning.getByRole('button', { name: 'Open in Terminal', exact: true }).click();
+    let terminal;
+    await until(async () => {
+      terminal = await fs.readFile(receipt, 'utf8').catch(() => '');
+      return terminal.endsWith('\n');
+    }, 'the reviewer terminal did not launch');
+    assert.deepEqual(JSON.parse(terminal), { args: ['resume', '--remote', `unix://${socket}`, reviewer.id], cwd: reviewer.cwd });
+    console.log('An unavailable sidebar explained how to reconnect and resumed the reviewer after an explicit terminal choice.');
+
+    await openReviewer(reviewCard(reopenedBoard));
+    const reload = warning.getByRole('button', { name: 'Reload Window', exact: true });
+    await reload.waitFor();
+    await fs.rm(unavailable);
+    await reload.click();
+    await until(async () => (await fs.readdir(dataDir)).some(name => /^codex-sidebar-\d+$/.test(name)),
+      'the reloaded window did not reconnect its sidebar');
+    const { page: reloaded, frame: reloadedBoard } = await findProjectBoard(browser, tool);
+    await verifySidebarThread(reloaded, reviewer, 1);
+    console.log('Reload Window reconnected the sidebar and reopened the same reviewer.');
+
+    await reviewCard(reloadedBoard).getByRole('button', { name: 'Review', exact: true }).click();
+    const approval = reloadedBoard.getByRole('dialog', { name: title, exact: true });
+    const { pid } = await runner.health();
+    await runner.stop();
+    assert.notEqual((await runner.start()).pid, pid);
     await approveCard.getByText('Needs a decision', { exact: true }).waitFor();
-    await answer(approval, question);
-    assert.equal((await native(toolReview.turn.SessionID)).length, 1);
-    git(toolReview.turn.Directory, 'diff', '--check', other.base, otherSource, '--');
-    await submit(toolReview, { ...verified(otherSource, 'Independent reviewer checked the second project.'),
-      approvalReason: 'The repository requires owner sign-off.' });
+    await answerReviewOption(approval, reviewer.question);
+    assert.equal((await reviewFixtureTurn(socket, { thread: id })).length, 1);
+    const git = (cwd, ...args) => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
+    const commit = git(run.worktree, 'rev-parse', 'HEAD');
+    assert.equal(git(reviewer.cwd, 'rev-parse', 'HEAD'), commit);
+    git(reviewer.cwd, 'diff', '--check', run.base, commit, '--');
+    const report = { ...verifiedReviewFixture(commit, 'Independent reviewer checked the second project.'),
+      approvalReason: 'The repository requires owner sign-off.' };
+    await reviewFixtureTurn(socket, { thread: id, finish: `Dashboard review: ${JSON.stringify(report)}` });
     await approval.getByText('The repository requires owner sign-off.', { exact: true }).waitFor();
-    assert.equal(head(tool.path), other.base);
+    assert.equal(git(tool.path, 'rev-parse', 'HEAD'), run.base);
     await approval.getByRole('button', { name: 'Approve', exact: true }).click();
-    await card(global, tool, 'done', approvalTitle).waitFor();
-    assert.equal(head(tool.path), otherSource);
-    assert.equal((await worker(key)).acceptedAt, accepted.acceptedAt);
+    await lane(global, tool.name).locator('.column.done').getByRole('button', { name: title, exact: true }).waitFor();
+    assert.equal(git(tool.path, 'rev-parse', 'HEAD'), commit);
+    assert.equal((await runner.call('board')).runs[siteRunId].acceptedAt, state.runs[siteRunId].acceptedAt);
     console.log('The native reviewer request survived restart and the second project waited for owner sign-off.');
   } finally {
     await browser.close();
@@ -795,16 +874,7 @@ async function verifyBoardRouting(runner, first, second, worktree) {
       await until(() => page.evaluate(() => document.hasFocus()), `VS Code did not focus ${project.name}`);
       return { page, frame: await showProject(page, project) };
     };
-    const verifyPinnedChat = async (page, opens) => {
-      await page.locator('[id="workbench.parts.auxiliarybar"]').waitFor();
-      await until(async () => {
-        for (const frame of page.frames()) {
-          const thread = frame.locator(`body[data-opens="${opens}"]`).getByText(pinned.id, { exact: true });
-          if (await thread.isVisible().catch(() => false)) return true;
-        }
-        return false;
-      }, `the destination Codex sidebar did not open the exact pinned chat on attempt ${opens}`);
-    };
+    const verifyPinnedChat = (page, opens) => verifySidebarThread(page, pinned, opens);
     const taskCard = (frame, project) => lane(frame, project.name).locator('article.card').filter({ hasText: 'TEST-01' });
     const taskDrawer = frame => frame.getByRole('dialog', { name: 'Sample task', exact: true });
     const navigateTask = async (project, activate, status, description, existingPage) => {
@@ -2282,8 +2352,20 @@ async function findProjectBoard(browser, project) {
   return findBoard(browser, await projectWindow(browser, project.path), project.id);
 }
 
-function connectWorkbench() {
-  const port = process.env.AGENT_DASHBOARD_TEST_UI_PORT;
+async function verifySidebarThread(page, { id, cwd, question }, opens) {
+  await page.locator('[id="workbench.parts.auxiliarybar"]').waitFor();
+  const expected = [id, cwd, question].filter(Boolean);
+  await until(async () => {
+    for (const frame of page.frames()) {
+      const body = frame.locator(`body[data-opens="${opens}"]`);
+      const visible = await Promise.all(expected.map(text => body.getByText(text, { exact: true }).isVisible().catch(() => false)));
+      if (visible.every(Boolean)) return true;
+    }
+    return false;
+  }, `the destination Codex sidebar did not open thread ${id} with its expected context on attempt ${opens}`);
+}
+
+function connectWorkbench(port = process.env.AGENT_DASHBOARD_TEST_UI_PORT) {
   assert.match(port, /^\d+$/, 'expect a disposable VS Code debug port');
   return chromium.connectOverCDP(`http://127.0.0.1:${port}`, { timeout: 15000 });
 }
@@ -2479,5 +2561,5 @@ module.exports = {
   verifyBoardRouting, verifyChatIntakeWorkbench, verifyPackageSmoke, verifyWorkerInputWorkbench,
   verifyProjectRunWorkbench, verifyProjectCompletion, verifyProjectAgentLimit, verifyProjectActivityWorkbench,
   verifyPlanReviewWorkbench, verifyWorkbench, verifyPlanningReopen,
-  verifyPlanningChatFailure, verifyReviewPolicy, verifyReviewWorktree, verifyReviewRecoveryWorkbench, until, importedFixtureId
+  verifyPlanningChatFailure, verifyReviewPolicy, verifyReviewWorktree, verifyReviewRecoveryWorkbench, verifyReviewerWindowReopen, until, importedFixtureId
 };

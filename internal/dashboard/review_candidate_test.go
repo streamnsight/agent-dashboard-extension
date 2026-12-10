@@ -174,6 +174,14 @@ func TestFinishedReviewYieldsForConflictDecisionAndRechecksConcurrentApproval(t 
 		len(next.Result.Conflicts) != 0 || next.Result.PreparedCommit == parallel {
 		t.Fatal("the unanswered conflict lost its session or blocked a second candidate for the same target")
 	}
+	reviewer, err := engine.watchCodex(ctx, runs[0].TaskKey, waiting.Turn.SessionID)
+	must(t, err)
+	if reviewer.ID != waiting.Turn.SessionID || reviewer.CWD != waiting.Turn.Directory || reviewer.Input.Question != question {
+		t.Fatalf("watching the reviewer lost its thread, worktree, or question: %+v", reviewer)
+	}
+	if _, err := engine.watchCodex(ctx, runs[0].TaskKey, next.Turn.SessionID); err == nil {
+		t.Fatal("watching the review opened a different reviewer's thread")
+	}
 	if err := engine.accept(ctx, runs[0].TaskKey, acceptance{Approve: true, RunID: runs[0].ID}); err == nil {
 		t.Fatal("approval bypassed the reviewer's pending decision")
 	}

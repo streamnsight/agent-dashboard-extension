@@ -140,28 +140,45 @@ func sameDirectory(path, other string) bool {
 	return err == nil && path == canonical
 }
 
-func (e *Engine) watchCodex(ctx context.Context, key string) error {
+func (e *Engine) watchCodex(ctx context.Context, key, reviewerID string) (Session, error) {
 	state, err := e.store.Read(ctx)
 	if err != nil {
-		return err
+		return Session{}, err
 	}
-	_, run, err := runForTask(state, key)
+	task, run, err := runForTask(state, key)
 	if err != nil {
-		return err
+		return Session{}, err
 	}
-	session, err := sessionForRun(state, run)
-	if err != nil {
-		return err
+	var session Session
+	if reviewerID == "" {
+		session, err = sessionForRun(state, run)
+		if err != nil {
+			return Session{}, err
+		}
+	} else {
+		project := state.Projects[task.ProjectID]
+		saved := state.Sessions[sessionKey(CodexAgent, reviewerID)]
+		if project != nil && saved != nil && managedFinishedReview(task, run) {
+			if _, current := finishedReviewStage(state, task, run, project, ""); current == reviewerID {
+				session = *saved
+			}
+		}
+		if session.ID == "" {
+			return Session{}, errors.New("Reopen the current review session from the board. The requested reviewer session is no longer available for this task.")
+		}
 	}
 	codex, ok := e.providers[CodexAgent].(*Codex)
-	if !ok || run.Agent != CodexAgent || !session.Owned {
-		return errors.New("this task has no managed Codex session to watch")
+	if !ok || session.Agent != CodexAgent || !session.Owned {
+		return Session{}, errors.New("this task has no managed Codex session to watch")
 	}
 	client, err := codex.connected(ctx)
 	if err != nil {
-		return err
+		return Session{}, err
 	}
-	return codex.restoreSubscription(ctx, client, session.ID)
+	if err := codex.restoreSubscription(ctx, client, session.ID); err != nil {
+		return Session{}, err
+	}
+	return session, nil
 }
 
 func (e *Engine) Details(ctx context.Context, key string, refreshCost bool) (SessionDetails, error) {
