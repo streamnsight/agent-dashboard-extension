@@ -60,7 +60,7 @@ In VS Code User settings, **Agent Dashboard: Open Codex Sessions In** controls w
 
 On macOS and Linux, **Agent Dashboard: Connect or Disconnect Codex Sidebar** uses the official extension's experimental CLI setting to share a Codex App Server with the runner. VS Code windows pick up the setting as they reload. A reply continues the original thread, moves its card to **In Progress**, and counts toward its recorded usage. Run the same command to restore your previous Codex CLI setting.
 
-Use a card's **Review** action for history, changed files, tests, pending requests, and final acceptance. **Open in Terminal** connects to the same Codex thread and reuses the terminal in that window. Discovered Codex IDE conversations link to their Codex sidebar. Claude Code background jobs open through `claude attach`. For Claude Code worktree trust, use **Open Claude Code to Trust Worktree**, accept native workspace trust, and retry the task.
+Use a card's **Review** action for history, changed files, tests, pending requests, and final acceptance. **Open in Terminal** connects to the same Codex thread and reuses the terminal in that window. Discovered Codex IDE conversations link to their Codex sidebar. For Claude Code worktree trust, use **Open Claude Code to Trust Worktree**, accept native workspace trust, and retry the task.
 
 Managed Codex uses the approval settings from the pinned Planning Chat’s latest saved turn. When the chat has no saved settings, the runner reads Codex’s defaults for the project folder. Use **Project Settings → Codex Approvals** to choose the reviewer for a project. **Auto-review** lets Codex evaluate eligible tool requests. A project or repository that requires manual approval keeps the reviewed commit and test evidence in **Review**. Pending approvals and decisions also hold the card. [Codex Auto-review](https://learn.chatgpt.com/docs/sandboxing/auto-review)
 
@@ -88,7 +88,9 @@ When discovery hooks observe a chat from the Codex desktop app, clicking its car
 
 Completed linked tasks stay Done when their original chats are reused for other work. To follow up in a Codex chat with discovery hooks, begin the new prompt with `Dashboard task <ID>`.
 
-In the project window, a live Claude chat started in VS Code opens in its original sidebar. Live chats started in a terminal stay there, with available details on the card. Saved Claude chats can open beside the board, including chats from sibling Git worktrees with Claude Code for VS Code 2.1.300 or later. [Claude Code session links](https://code.claude.com/docs/en/vs-code-settings#launch-a-vs-code-tab-from-other-tools)
+Both boards and **Planning Chat** open saved Claude conversations in the official Claude Code chat panel in their original project or worktree folder. A live Claude chat started in VS Code can be revealed from its original window. For a live Agent View job, choose **Open in Terminal** to attach to the original job and see its pending requests. [Claude Code session links](https://code.claude.com/docs/en/vs-code-settings#open-a-claude-code-tab-from-other-tools) · [Agent View attach](https://code.claude.com/docs/en/agent-view#attach-to-a-session)
+
+When native resume is unavailable, the Dashboard explains why and offers the terminal when it can safely open the same session. New Dashboard-created Claude Planning Chats use the terminal to start their reserved session ID with the planning guide. The terminal also supplies the guide when reopening those chats.
 
 The local data directory holds `dashboard.sqlite`, `Dashboard.code-workspace`, `GLOBAL_PLAN.md`, runner binaries and logs, and task worktrees. Project draft files live in their selected project folders. Codex and Claude Code use their native credentials and session files.
 

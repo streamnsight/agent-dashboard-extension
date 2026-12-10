@@ -11,6 +11,8 @@ const { randomUUID } = require('node:crypto');
 
 const stateFile = process.env.AGENT_DASHBOARD_TEST_CLAUDE_STATE;
 if (!stateFile) throw new Error('The Claude test fixture requires an isolated state file.');
+const scope = process.env.AGENT_DASHBOARD_TEST_SCOPE;
+const planningTitle = 'Test planning chat';
 const args = process.argv[2] === '--setting-sources' ? process.argv.slice(4) : process.argv.slice(2);
 const planningAction = args[0] === '--session-id' ? 'started' : args[0] === '--resume' ? 'resumed' : '';
 const planningTerminal = planningAction && !args.includes('--print');
@@ -26,7 +28,9 @@ if (args[0] === '--version') {
 } else if (args[0] === 'auth' && args[1] === 'status') {
   console.log(JSON.stringify({ loggedIn: true, authMethod: 'claude.ai', apiProvider: 'firstParty', subscriptionType: 'max' }));
 } else if (args[0] === 'agents') {
-  console.log(JSON.stringify(inventory()));
+  // A quick Planning Chat exit can leave a saved transcript without an Agent View row.
+  const sessions = inventory();
+  console.log(JSON.stringify(scope === 'claudeSessions' ? sessions.filter(session => session.name !== planningTitle) : sessions));
 } else if (args[0] === 'logs') {
   console.log('Task completed.\nTests: fixture repository check passed.\n\n## Handoff\nAdded verified.txt. The repository check passed.');
 } else if (args[0] === 'attach') {
@@ -55,7 +59,7 @@ if (args[0] === '--version') {
     execFileSync('git', ['add', 'verified.txt'], { cwd });
     execFileSync('git', ['commit', '-m', 'Complete fixture task'], { cwd });
   }
-  const state = ['projectRun', 'projectActivity'].includes(process.env.AGENT_DASHBOARD_TEST_SCOPE) ? 'working' : 'done';
+  const state = ['projectRun', 'projectActivity', 'claudeSessions'].includes(scope) ? 'working' : 'done';
   const session = { id, sessionId, name, cwd, kind: 'background', state, startedAt: Date.now() };
   if (/\b(?:AUTO-01|AUTO-02|HUM-01|MAN-01)\b/.test(name)) {
     const prefix = 'Dashboard verification: ';
@@ -86,7 +90,7 @@ if (args[0] === '--version') {
   if (sessions.some(session => session.sessionId === sessionId)) throw new Error('A saved planning session was started again.');
   const append = args.indexOf('--append-system-prompt');
   const instructions = append < 0 ? undefined : args[append + 1];
-  sessions.push({ sessionId, cwd, name: 'Test planning chat', kind: 'interactive', status: 'idle', startedAt: Date.now() });
+  sessions.push({ sessionId, cwd, name: planningTitle, kind: 'interactive', status: 'idle', startedAt: Date.now() });
   appendPlanningRecord(sessionId, cwd, { type: 'system', subtype: 'local_command', content: 'Session renamed' });
   saveInventory(sessions);
   fs.writeFileSync(stateFile + '.planning-started', JSON.stringify({ sessionId, cwd, instructions }));
@@ -95,11 +99,13 @@ if (args[0] === '--version') {
   const sessions = inventory();
   const sessionId = args[1];
   const session = sessions.find(entry => entry.sessionId === sessionId);
-  if (!session) throw new Error('The planning chat ID is missing.');
   const cwd = fs.realpathSync(process.cwd());
+  if (!session && (args.includes('--print') || !fs.existsSync(planningTranscript(sessionId, cwd)))) {
+    throw new Error('The Claude chat ID and its saved transcript are missing.');
+  }
   const append = args.indexOf('--append-system-prompt');
   const instructions = append < 0 ? undefined : args[append + 1];
-  if (instructions && session.name !== 'Test planning chat') {
+  if (instructions && session && session.name !== planningTitle) {
     throw new Error('An adopted chat should use its own instructions.');
   }
   fs.writeFileSync(stateFile + '.planning-resumed', JSON.stringify({ sessionId, cwd, instructions }));
@@ -123,9 +129,14 @@ if (args[0] === '--version') {
 }
 
 function appendPlanningRecord(sessionId, cwd, record) {
-  const project = path.join(process.env.CLAUDE_CONFIG_DIR, 'projects', cwd.replace(/[^A-Za-z0-9]/g, '-'));
-  fs.mkdirSync(project, { recursive: true });
-  fs.appendFileSync(path.join(project, `${sessionId}.jsonl`), JSON.stringify({ sessionId, ...record }) + '\n');
+  const transcript = planningTranscript(sessionId, cwd);
+  fs.mkdirSync(path.dirname(transcript), { recursive: true });
+  fs.appendFileSync(transcript, JSON.stringify({ sessionId, ...record }) + '\n');
+}
+
+function planningTranscript(sessionId, cwd) {
+  const bucket = process.env.CLAUDE_CODE_PROJECT_DIR_NAME || cwd.replace(/[^A-Za-z0-9]/g, '-');
+  return path.join(process.env.CLAUDE_CONFIG_DIR, 'projects', bucket, `${sessionId}.jsonl`);
 }
 
 function draftPlan(session, request) {

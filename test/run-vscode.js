@@ -20,25 +20,27 @@ const run = promisify(execFile);
 
 async function main() {
   const flags = ['launcher', 'chat-intake', 'package-smoke', 'review-policy', 'review-recovery', 'worker-input', 'project-run',
-    'project-complete', 'project-agent-limit', 'project-activity', 'planning-chat', 'plan-review', 'open-plan'];
+    'project-complete', 'project-agent-limit', 'project-activity', 'planning-chat', 'plan-review', 'open-plan', 'claude-sessions'];
   const { values, positionals } = parseArgs({
     options: Object.fromEntries(flags.map(flag => [flag, { type: 'boolean' }])),
     allowPositionals: true
   });
   const { launcher, 'chat-intake': chatIntake, 'package-smoke': smoke, 'review-policy': reviewPolicy, 'review-recovery': reviewRecovery,
     'worker-input': workerInput, 'project-run': projectRun, 'project-complete': projectComplete, 'project-agent-limit': projectAgentLimit,
-    'project-activity': projectActivity, 'planning-chat': planningChat, 'plan-review': planReview, 'open-plan': openPlan } = values;
+    'project-activity': projectActivity, 'planning-chat': planningChat, 'plan-review': planReview, 'open-plan': openPlan,
+    'claude-sessions': claudeSessions } = values;
   const selectedModes = Object.values(values).filter(Boolean).length;
   if (selectedModes > 1 ||
-      positionals.length > (launcher || chatIntake || reviewPolicy ? 1 : 2) ||
+      positionals.length > (launcher || chatIntake || reviewPolicy || claudeSessions ? 1 : 2) ||
       (smoke && !positionals.length) || ((planReview || reviewRecovery) && positionals.length !== 1) ||
       ((workerInput || projectRun || projectComplete || projectAgentLimit || projectActivity || planningChat || openPlan) && positionals.length)) {
-    throw new Error(`Usage: test/run-vscode.js [--${flags.join(' | --')}] [initial.vsix] [update.vsix]`);
+    throw new Error(`Usage: test/run-vscode.js [--${flags.join(' | --')}] [initial.vsix] [update.vsix]\nFor --claude-sessions, pass an official Claude Code VSIX to test native links or omit it to test fallback.`);
   }
   const useCodexFixture = launcher || workerInput || planningChat || reviewPolicy || reviewRecovery || projectComplete || !selectedModes;
   const useSidebarFixture = launcher || reviewRecovery;
   const sharedProfile = reviewPolicy ? 'review' : reviewRecovery ? 'reviewRecovery' : undefined;
-  const [initialPackage, updatePackage] = positionals.map(filename => path.resolve(filename));
+  const [initialPackage, updatePackage] = claudeSessions ? [] : positionals.map(filename => path.resolve(filename));
+  const claudePackage = claudeSessions && positionals[0] && path.resolve(positionals[0]);
   const windows = process.platform === 'win32';
   const root = await fs.mkdtemp(path.join(windows ? os.tmpdir() : '/tmp', 'agent-dashboard-vscode-'));
   const sourcePath = path.resolve(__dirname, '..');
@@ -103,6 +105,21 @@ async function main() {
     } else if (openPlan) {
       await fs.mkdir(first);
       await fs.mkdir(second, { recursive: true });
+    } else if (claudeSessions) {
+      if (claudePackage) install(claudePackage);
+      await fs.mkdir(first);
+      await fs.mkdir(claudeConfig);
+      await fs.copyFile(path.join(__dirname, 'fixtures', 'claude.js'), claude);
+      await fs.chmod(claude, 0o700);
+      await fs.writeFile(claudeState, '[]');
+      await fs.writeFile(path.join(first, 'PLAN.md'), '# Claude session fixture\n');
+      git(first, ['init', '-b', 'main']);
+      git(first, ['config', 'user.name', 'Dashboard test']);
+      git(first, ['config', 'user.email', 'dashboard-test@example.invalid']);
+      git(first, ['add', 'PLAN.md']);
+      git(first, ['-c', 'commit.gpgsign=false', 'commit', '-m', 'Initialize project']);
+      git(first, ['worktree', 'add', '-b', 'test/worktree', worktree]);
+      if (claudePackage) await fs.writeFile(master, JSON.stringify({ folders: [{ path: first }, { path: worktree }] }));
     } else if (workerInput || planningChat) {
       await fs.mkdir(first);
       git(first, ['init', '-b', 'main']);
@@ -134,6 +151,7 @@ async function main() {
       await fs.writeFile(path.join(worktree, '.vscode', 'settings.json'), '{"agentDashboard.requireReviewOfFinishedWork":true}');
     }
     const scopes = smoke ? [['packageSmoke', first]] : launcher ? [['launcher', master]] : planningChat ? [['planningChat', master]] :
+      claudeSessions ? [['claudeSessions', master]] :
       chatIntake ? [['chatIntake', master]] : workerInput ? [['workerInput', first]] :
       projectRun ? [['projectRun', first], ['projectRunReopen', first]] :
       projectComplete ? [['projectComplete', master]] :
@@ -228,6 +246,11 @@ async function main() {
             'chatgpt.cliExecutable': path.join(await fs.realpath(dataDir), 'bin', 'codex-sidebar'),
             'extensions.confirmedUriHandlerExtensionIds': ['openai.chatgpt'] }),
           ...(chatIntake && { 'extensions.confirmedUriHandlerExtensionIds': ['local-agent-tools.agent-dashboard'] }),
+          ...(claudeSessions && {
+            'extensions.autoUpdate': false, 'extensions.autoCheckUpdates': false, 'chat.disableAIFeatures': true,
+            'extensions.confirmedUriHandlerExtensionIds': ['anthropic.claude-code'],
+            'claudeCode.disableLoginPrompt': true, 'claudeCode.promptSuggestions': false, 'claudeCode.continueAfterReload': false
+          }),
           ...((planningChat || planReview || reviewRecovery) && { 'window.dialogStyle': 'custom' })
         }));
       }
@@ -251,12 +274,16 @@ async function main() {
       if (scope === 'chatIntake') env.AGENT_DASHBOARD_TEST_PROFILE = userData;
       if (scope === 'planningChat') env.AGENT_DASHBOARD_TEST_PLANNING_RESUME = path.join(root, 'planning-resume.jsonl');
       if (reviewRecovery) env.AGENT_DASHBOARD_TEST_REVIEW_RESUME = path.join(root, 'review-resume.jsonl');
+      if (claudeSessions) Object.assign(env, {
+        AGENT_DASHBOARD_TEST_CLAUDE_NATIVE: claudePackage ? '1' : '', CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
+        ANTHROPIC_BASE_URL: 'http://127.0.0.1:1', ANTHROPIC_API_KEY: '', ANTHROPIC_AUTH_TOKEN: '', CLAUDE_CODE_OAUTH_TOKEN: ''
+      });
       if (scope === 'packageSmoke') {
         env.PATH = runtimePath;
         env.AGENT_DASHBOARD_TEST_PACKAGE_UPGRADE = JSON.stringify(upgrade || null);
         env.AGENT_DASHBOARD_TEST_UPGRADE_STATE = updatePackage ? upgradeState : '';
       }
-      if (['launcher', 'chatIntake', 'workerInput', 'planningChat', 'projectRun', 'projectRunReopen', 'projectComplete', 'projectAgentLimit',
+      if (['launcher', 'chatIntake', 'workerInput', 'planningChat', 'claudeSessions', 'projectRun', 'projectRunReopen', 'projectComplete', 'projectAgentLimit',
         'projectActivity', 'planReview', 'openPlan', 'master', 'project', 'masterWithFolder', 'reviewMaster', 'reviewWorktree', 'reviewRecovery',
         'reviewRecoveryReopen'].includes(scope)) {
         const port = await loopbackPort();

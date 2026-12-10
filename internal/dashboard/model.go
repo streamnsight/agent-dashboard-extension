@@ -142,6 +142,8 @@ type Session struct {
 
 	// Dashboard-created Claude chats use the guide on every launch. Keep the stored JSON key for existing pins.
 	ClaudePlanningGuide bool `json:"planningGuidePending,omitempty"`
+	// A successful Agent View inventory omitted this recorded background job.
+	AgentViewMissing bool `json:"agentViewMissing,omitempty"`
 
 	Input           *codexInput `json:"input,omitempty"`
 	TurnID          string      `json:"turnId,omitempty"`

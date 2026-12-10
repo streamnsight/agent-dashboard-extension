@@ -320,6 +320,110 @@ test('Global Board task details wait for the matching Project Board to load', as
   assert.equal(messages.some(message => message.key === otherTask.key), false);
 });
 
+test('Claude board and Planning Chat opens route the exact session to its worktree', async () => {
+  const { dashboard, project, calls } = planningWindow();
+  const cwd = path.dirname(project.path);
+  const session = { agent: 'claude', id: 'original', cwd, status: 'idle' };
+  dashboard.planningInstructions = async directory => `Use ${directory} for planning.`;
+  Object.assign(project, { planningAgent: session.agent, planningSession: session.id });
+  const originalCall = dashboard.runner.call;
+  dashboard.runner.call = async (method, params) => {
+    if (method === 'planning') return session;
+    if (method === 'board') return { projects: { [project.id]: project }, sessions: { 'claude:original': session } };
+    return originalCall(method, params);
+  };
+  dashboard.projectWindowRoot = async () => project.path;
+  dashboard.openFolder = async directory => assert.equal(directory, cwd);
+  const requests = [];
+  dashboard.runner.queueWindowOpen = async (kind, root, request) => {
+    assert.equal(kind, 'claude-session');
+    assert.equal(root, cwd);
+    requests.push(request);
+  };
+  for (const projectId of ['', project.id]) {
+    await dashboard.openNativeSession({ projectId, panel: { viewColumn: 1 } }, {}, session, {});
+  }
+  await dashboard.planning(project);
+  assert.deepEqual(requests.map(request => [request.id, request.planningProjectId]), [
+    [session.id, undefined], [session.id, undefined], [session.id, project.id]
+  ]);
+  assert.equal(calls.some(([name]) => name === 'terminal'), false);
+  dashboard.runner.takeWindowOpen = async () => requests.shift();
+  dashboard.sessions.open = async (selected, runtime, { refreshSession, ...options }) => {
+    assert.deepEqual(selected, session);
+    assert.deepEqual(await refreshSession(), session);
+    if (options.planning) {
+      project.planningSession = 'replacement';
+      await assert.rejects(refreshSession(), /Planning Chat pin changed/);
+    }
+    calls.push(['claude', selected.id, options]);
+    return true;
+  };
+  while (requests.length) await dashboard.resumeWindowOpen('claude-session', cwd);
+  assert.deepEqual(calls.filter(([name]) => name === 'claude').map(([, , options]) => options), [
+    { terminal: false }, { terminal: false },
+    { terminal: false, planning: true, planningInstructions: `Use ${project.path} for planning.` }
+  ]);
+});
+
+test('opening a Claude job from its worktree checks current Agent View status', async () => {
+  const { dashboard, project } = planningWindow();
+  const id = 'f0f95163-c4e9-4d9d-96c6-9de763817689';
+  const key = `claude:${id}`;
+  const saved = { id, agent: 'claude', launcher: 'claude-background', cwd: project.path, token: id.slice(0, 8), status: 'done' };
+  const waiting = { ...saved, status: 'waiting', pid: 1234, reason: 'Approve the original request' };
+  let current = waiting;
+  dashboard.projectWindowRoot = async () => project.path;
+  dashboard.runner.call = async method => {
+    assert.equal(method, 'board');
+    return { sessions: { [key]: current }, projects: {} };
+  };
+  dashboard.sessions.open = async (session, runtime, options) => {
+    assert.deepEqual(session, waiting);
+    assert.equal(options.terminal, false);
+    current = { ...saved, agentViewMissing: true };
+    assert.deepEqual(await options.refreshSession(), current);
+    return true;
+  };
+  const connection = { panel: { viewColumn: 1 }, state: {
+    sessions: { [key]: saved }, runs: { job: { agent: 'claude', sessionId: id } }
+  } };
+  await dashboard.openSession(connection, { runId: 'job' });
+  assert.equal(current.agentViewMissing, true);
+});
+
+test('Claude cards and Planning Chat keep a waiting editor session in the current multi-root workspace', async () => {
+  const { dashboard, project, vscode } = planningWindow({ workspaceFile: 'Dashboard.code-workspace' });
+  vscode.workspace.workspaceFolders.push({ uri: { scheme: 'file', fsPath: path.dirname(project.path) } });
+  const id = '58a3673e-4a1c-48ad-b194-94ed705092a4';
+  const key = `claude:${id}`;
+  const saved = { id, agent: 'claude', launcher: 'claude-interactive', cwd: project.path, status: 'idle' };
+  const waiting = { ...saved, launcher: 'claude-vscode', status: 'waiting', pid: 1234, reason: 'Approve the original request' };
+  Object.assign(project, { planningAgent: 'claude', planningSession: id });
+  const originalCall = dashboard.runner.call;
+  dashboard.runner.call = async (method, args) => {
+    if (method === 'board') return { projects: { [project.id]: project }, sessions: { [key]: waiting } };
+    if (method === 'planning') return waiting;
+    return originalCall(method, args);
+  };
+  dashboard.runner.queueWindowOpen = async () => assert.fail('queued a new window for a live editor');
+  dashboard.openFolder = async () => assert.fail('opened a folder window for a live editor');
+  const opened = [];
+  dashboard.sessions.open = async (session, runtime, options) => {
+    assert.deepEqual(session, waiting);
+    assert.deepEqual(await options.refreshSession(), waiting);
+    opened.push(options.planning ? 'planning' : 'card');
+    return true;
+  };
+  const task = { projectId: project.id, runId: 'editor' };
+  const state = { runs: { editor: { agent: 'claude', sessionId: id } }, sessions: { [key]: saved } };
+  for (const projectId of ['', project.id]) {
+    await dashboard.openSession({ projectId, panel: { viewColumn: 1 }, state }, task);
+  }
+  await dashboard.planning(project);
+  assert.deepEqual(opened, ['card', 'card', 'planning']);
+});
+
 test('a selected window reload reopens the exact pin when the sidebar bridge is ready', async t => {
   for (const [name, workspaceFile] of [['bare folder', undefined], ['single-folder .code-workspace', 'Project.code-workspace']]) {
     await t.test(name, async () => {

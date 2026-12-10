@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -22,6 +23,9 @@ func (e *Engine) applySnapshot(ctx context.Context, snapshot providerSnapshot) e
 	state, err := e.store.Read(ctx)
 	if err != nil {
 		return err
+	}
+	if snapshot.agent == ClaudeAgent {
+		snapshot.sessions = resolveClaudeJobIDs(snapshot.sessions, state.Sessions)
 	}
 	projectIDs := map[string]string{}
 	match := projectMatcher(ctx, state)
@@ -55,6 +59,19 @@ func (e *Engine) applySnapshot(ctx context.Context, snapshot providerSnapshot) e
 			}
 		}
 		if snapshot.err == nil {
+			if snapshot.agent == ClaudeAgent {
+				for _, job := range snapshot.tracked {
+					if job.Launcher != "claude-background" {
+						continue
+					}
+					key := sessionKey(ClaudeAgent, job.ID)
+					session := state.Sessions[key]
+					// Only the job known when the poll started can be marked absent.
+					if session != nil && session.Launcher == job.Launcher && session.Token == job.Token && session.Updated == job.Updated {
+						session.AgentViewMissing = !seen[key]
+					}
+				}
+			}
 			for _, task := range state.Tasks {
 				run := state.Runs[task.RunID]
 				if run == nil || run.Agent != snapshot.agent || run.Phase == phaseDone || seen[sessionKey(run.Agent, run.SessionID)] {
@@ -100,6 +117,10 @@ func (e *Engine) applySnapshot(ctx context.Context, snapshot providerSnapshot) e
 					continue
 				}
 				session.QuotaLimited = false
+				if snapshot.agent == ClaudeAgent {
+					// Agent View includes every live process. A saved session can outlast its PID.
+					session.PID = 0
+				}
 				if session.FromHook && !fresh(session.Updated) && (session.Status == SessionActive || session.Status == SessionWaiting) {
 					session.Status = SessionUnknown
 				}
@@ -128,6 +149,35 @@ func (e *Engine) applySnapshot(ctx context.Context, snapshot providerSnapshot) e
 		}
 		return nil
 	})
+}
+
+func resolveClaudeJobIDs(observations []Session, known map[string]*Session) []Session {
+	type jobKey struct{ token, directory string }
+	ids := map[jobKey]string{}
+	for _, job := range known {
+		if job.Agent != ClaudeAgent || job.Launcher != "claude-background" || job.Token == "" ||
+			!filepath.IsAbs(job.CWD) || !claudeSessionUUID.MatchString(job.ID) {
+			continue
+		}
+		key := jobKey{job.Token, filepath.Clean(job.CWD)}
+		if previous, exists := ids[key]; exists && previous != job.ID {
+			ids[key] = "" // The token does not identify a unique UUID in this directory.
+		} else {
+			ids[key] = job.ID
+		}
+	}
+
+	resolved := slices.Clone(observations)
+	for i, job := range resolved {
+		if job.Agent != ClaudeAgent || job.Launcher != "claude-background" || job.Token == "" || job.ID != job.Token ||
+			!filepath.IsAbs(job.CWD) || claudeSessionUUID.MatchString(job.ID) {
+			continue
+		}
+		if id := ids[jobKey{job.Token, filepath.Clean(job.CWD)}]; id != "" {
+			resolved[i].ID = id
+		}
+	}
+	return resolved
 }
 
 func mergeObservation(session Session, previous *Session) (Session, bool) {
