@@ -53,7 +53,7 @@ class Sessions {
       const terminal = this.terminals.get(key) || vscode.window.terminals?.find(candidate => {
         const launch = candidate.creationOptions;
         return !candidate.exitStatus && session.agent === 'claude' && launch?.shellPath === runtime.claude &&
-          launch.shellArgs?.[0] === '--session-id' && launch.shellArgs[1] === session.id;
+          ['--session-id', '--resume'].includes(launch.shellArgs?.[0]) && launch.shellArgs[1] === session.id;
       });
       if (terminal && !terminal.exitStatus) {
         terminal.show();
@@ -112,7 +112,9 @@ class Sessions {
         return this.terminal({ ...session, id: jobId }, runtime.claude, ['attach', jobId]);
       }
       if (live && session.launcher !== 'claude-vscode') return false;
-      const native = !options.terminal && vscode.extensions.getExtension('anthropic.claude-code');
+      // Claude can rebuild its system prompt after compaction or when snapshots are disabled.
+      const planningGuide = !live && options.planning && session.planningGuidePending && options.planningInstructions;
+      const native = !planningGuide && !options.terminal && vscode.extensions.getExtension('anthropic.claude-code');
       const saved = ['done', 'idle'].includes(session.status);
       const hasNativeId = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(session.id);
       if (native && hasNativeId) {
@@ -129,7 +131,9 @@ class Sessions {
         }
       }
       if (live) return false;
-      return this.terminal(session, runtime.claude, ['--resume', session.id, '--permission-mode', 'manual']);
+      const args = ['--resume', session.id, '--permission-mode', 'manual'];
+      if (planningGuide) args.push('--append-system-prompt', planningGuide);
+      return this.terminal(session, runtime.claude, args);
     }
     return false;
   }

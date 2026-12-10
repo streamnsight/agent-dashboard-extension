@@ -23,14 +23,13 @@ type Provider interface {
 }
 
 type Launch struct {
-	RunID        string
-	Token        string
-	Title        string
-	Directory    string
-	Prompt       string
-	Instructions string
-	project      *Project
-	beforeTurn   func() error
+	RunID      string
+	Token      string
+	Title      string
+	Directory  string
+	Prompt     string
+	project    *Project
+	beforeTurn func() error
 }
 
 type Reply struct {

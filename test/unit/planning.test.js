@@ -49,6 +49,7 @@ function planningWindow({ sidebar = true, action, chat, available = true, worksp
     return name.startsWith('node:') ? require(name) : {};
   }, { exports: {} });
   const dashboard = Object.create(Dashboard.prototype);
+  dashboard.panels = new Map();
   dashboard.context = {
     subscriptions: [],
     workspaceState: { get: key => saved.get(key), update: async (key, value) => saved.set(key, value) }
@@ -301,6 +302,47 @@ test('a connection failure offers a persistent retry of the same pinned thread',
     ['codexPlanningSession', 'pinned'], ['error', true, 'The Codex App Server could not start.', 'Retry'],
     ['codexPlanningSession', 'pinned'], ['terminal', 'pinned', false]
   ]);
+});
+
+test('the board sends the bundled guide and owner question once when a new Codex chat opens', async () => {
+  const { dashboard, project, calls } = planningWindow({ sidebar: false, action: 'Retry' });
+  delete project.planningSession;
+  delete dashboard.planningInstructions;
+  dashboard.context.extensionPath = path.resolve(__dirname, '../..');
+  const create = [];
+  const call = dashboard.runner.call;
+  let reads = 0;
+  dashboard.runner.call = async (name, params) => {
+    if (name === 'planningChoices') return [];
+    if (name === 'planning') {
+      create.push(params);
+      return call(name, { ...params, sessionId: 'new-planning-chat' });
+    }
+    if (name === 'codexPlanningSession' && ++reads === 1) throw new Error('The Codex App Server disconnected.');
+    return call(name, params);
+  };
+  const board = { state: { projects: { [project.id]: project }, tasks: {} } };
+  for (let opening = 0; opening < 2; opening++) await dashboard.onMessage(board, { type: 'planning', projectId: project.id });
+
+  assert.equal(create.length, 1);
+  assert.equal(create[0].projectId, project.id);
+  const { instructions } = create[0];
+  const guide = fs.readFileSync(path.join(dashboard.context.extensionPath, 'templates', 'AGENTS.md'), 'utf8');
+  assert.ok(instructions.includes(JSON.stringify(project.path)));
+  assert.ok(instructions.includes(JSON.stringify(path.join(project.path, 'PLAN.md'))));
+  assert.ok(instructions.endsWith(guide));
+  assert.match(instructions, /What would you like this project to accomplish\?/);
+  assert.equal(reads, 3);
+  assert.deepEqual(calls.filter(([name]) => name === 'terminal'), [
+    ['terminal', 'new-planning-chat', false], ['terminal', 'new-planning-chat', false]
+  ]);
+});
+
+test('opening Planning Chat continues a pending Codex setup', async () => {
+  const { dashboard, project, calls } = planningWindow();
+  const opening = { ...project, planningSession: '', pendingCodexPlanning: { session: { id: 'reserved' } } };
+  assert.deepEqual(await dashboard.choosePlanning(opening), { agent: 'codex' });
+  assert.deepEqual(calls, []);
 });
 
 test('a missing pin presents an explicit replacement choice before changing the pin', async () => {

@@ -41,6 +41,7 @@ type Project struct {
 	Revision              string                  `json:"revision,omitempty"`
 	PlanningAgent         string                  `json:"planningAgent,omitempty"`
 	PlanningSession       string                  `json:"planningSession,omitempty"`
+	PendingCodexPlanning  *codexPlanningSetup     `json:"pendingCodexPlanning,omitempty"`
 	CodexApprovalReviewer string                  `json:"codexApprovalReviewer"`
 	Coordination          *projectCoordination    `json:"coordination,omitempty"`
 	ReviewTurn            *finishedReviewTurn     `json:"reviewTurn,omitempty"`
@@ -48,6 +49,13 @@ type Project struct {
 	AgentLimit            projectPreference[int]  `json:"agentLimit"`
 
 	WaitingReviews map[string]*finishedReviewTurn `json:"waitingReviews,omitempty"`
+}
+
+type codexPlanningSetup struct {
+	Session      Session `json:"session"`
+	Instructions string  `json:"instructions,omitempty"`
+	// Older pending setups without this flag may already have sent the guide.
+	GuideUnsent bool `json:"guideUnsent,omitempty"`
 }
 
 type Task struct {
@@ -131,6 +139,9 @@ type Session struct {
 	PID          int    `json:"pid,omitempty"`
 	FromHook     bool   `json:"fromHook,omitempty"`
 	QuotaLimited bool   `json:"quotaLimited,omitempty"`
+
+	// Dashboard-created Claude chats use the guide on every launch. Keep the stored JSON key for existing pins.
+	ClaudePlanningGuide bool `json:"planningGuidePending,omitempty"`
 
 	Input           *codexInput `json:"input,omitempty"`
 	TurnID          string      `json:"turnId,omitempty"`
