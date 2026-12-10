@@ -92,7 +92,6 @@ async function publishDesktopRelease(directory, env = process.env) {
   const files = readAssets(directory);
   const request = githubRequest(env);
   const tag = `v${version}`;
-  const releaseFields = { tag_name: tag, name: tag, target_commitish: env.GITHUB_SHA };
   let release = await findRelease(request, tag);
   if (release && !release.draft) {
     console.log(`${tag} is already published at ${release.html_url}`);
@@ -102,9 +101,13 @@ async function publishDesktopRelease(directory, env = process.env) {
     throw new Error(`Draft ${tag} is managed outside the Desktop VSIX workflow.`);
   }
 
-  await hasMatchingTag(request, tag, env.GITHUB_SHA);
+  const tagExists = await hasMatchingTag(request, tag, env.GITHUB_SHA);
   release ??= await request('releases', {
-    method: 'POST', data: { ...releaseFields, draft: true, body: draftMarker }
+    method: 'POST',
+    data: {
+      tag_name: tag, name: tag, target_commitish: tagExists ? undefined : env.GITHUB_SHA,
+      draft: true, body: draftMarker
+    }
   });
 
   const assetEndpoint = `releases/${release.id}/assets`;
@@ -142,8 +145,9 @@ async function publishDesktopRelease(directory, env = process.env) {
   }
   const runUrl = `${env.GITHUB_SERVER_URL}/${env.GITHUB_REPOSITORY}/actions/runs/${env.GITHUB_RUN_ID}`;
   const body = `${draftMarker}\n\nDesktop packages verified in [Desktop VSIX run ${env.GITHUB_RUN_ID}](${runUrl}).\n\n${notes.body}`;
+  // The verified tag supplies the commit. Explicit targets can trigger a workflow permission check.
   const published = await request(`releases/${release.id}`, {
-    method: 'PATCH', data: { ...releaseFields, draft: false, body }
+    method: 'PATCH', data: { name: tag, draft: false, body }
   });
   console.log(`Published ${tag} with four verified VSIXs at ${published.html_url}`);
 }

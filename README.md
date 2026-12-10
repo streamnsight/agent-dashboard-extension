@@ -135,6 +135,8 @@ Use `npm version <version> --no-git-tag-version` to update the extension version
 
 If the build or publication fails, open the original `main` push under **Actions → Desktop VSIX** and choose **Re-run all jobs** to rebuild the four artifacts for the same commit. An interrupted upload leaves a draft that the publishing job can finish. Published versions are skipped on later runs. If a tag already points to another commit, use a new extension version for the next commit.
 
+If GitHub denies draft or tag creation for an older commit after workflow files on `main` change, have a maintainer authorized to tag that commit create the missing `v<version>` tag at the full commit SHA shown on the original Actions run. Rerun that push. The publisher checks the tag against the tested commit before publishing. Reruns use the publisher from the original commit, so use a fresh version on `main` if the historical run still fails with a workflow permission error. [GitHub release permissions](https://docs.github.com/en/rest/releases/releases#create-a-release) · [Rerunning workflows](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/re-run-workflows-and-jobs)
+
 Run `node --test test/unit/desktop-release.test.js` to check the workflow gate and release recovery with fixtures.
 
 ## License

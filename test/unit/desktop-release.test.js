@@ -95,6 +95,7 @@ function artifactDirectory(t, names = filenames) {
 
 function githubFixture(t) {
   const state = { calls: [], assets: new Map(), release: undefined, ref: undefined };
+  const forbidden = () => new Response('Resource not accessible by integration', { status: 403 });
   let nextAssetId = 1;
   t.mock.method(globalThis, 'fetch', async (url, { method, headers, body }) => {
     assert.equal(headers.Authorization, `Bearer ${env.GITHUB_TOKEN}`);
@@ -108,16 +109,19 @@ function githubFixture(t) {
         return state.ref ? Response.json({ object: state.ref }) : new Response(null, { status: 404 });
       case `GET git/tags/${otherCommit}`:
         return Response.json({ object: { type: 'commit', sha: commit } });
-      case 'POST releases':
+      case 'POST releases': {
         assert.equal(state.release, undefined);
+        const draft = JSON.parse(body);
+        if (state.workflowChangedOnMain && Object.hasOwn(draft, 'target_commitish')) return forbidden();
         state.release = {
-          ...JSON.parse(body),
+          ...draft,
           id: 1,
           upload_url: `https://uploads.github.example/repos/${repository}/releases/1/assets{?name,label}`,
           html_url: `${env.GITHUB_SERVER_URL}/${repository}/releases/tag/${tag}`
         };
         assert.equal(state.release.draft, true);
         return Response.json(state.release, { status: 201 });
+      }
       case 'GET releases/1/assets':
         return Response.json([...state.assets.values()]);
       case 'POST releases/1/assets': {
@@ -143,16 +147,20 @@ function githubFixture(t) {
       case 'POST git/refs': {
         assert.equal(state.ref, undefined);
         assert.deepEqual(JSON.parse(body), { ref: `refs/tags/${tag}`, sha: commit });
+        if (state.workflowChangedOnMain) return forbidden();
         state.ref = { type: 'commit', sha: commit };
         return Response.json({ object: state.ref }, { status: 201 });
       }
-      case 'PATCH releases/1':
+      case 'PATCH releases/1': {
         assert.equal(state.release.draft, true);
         assert.ok(state.ref);
         assert.deepEqual([...state.assets.keys()].sort(), [...filenames].sort());
         assert.ok([...state.assets.values()].every(asset => asset.state === 'uploaded'));
-        Object.assign(state.release, JSON.parse(body));
+        const update = JSON.parse(body);
+        if (state.workflowChangedOnMain && Object.hasOwn(update, 'target_commitish')) return forbidden();
+        Object.assign(state.release, update);
         return Response.json(state.release);
+      }
       default: {
         const deletion = /^DELETE releases\/assets\/(\d+)$/.exec(route);
         assert.ok(deletion, `Unexpected request ${route}`);
@@ -213,6 +221,42 @@ test('an upload failure leaves a retryable draft and rerunning uploads one fresh
   assert.ok([...state.assets.values()].every(asset => !previousIds.has(asset.id)));
   assert.equal(state.calls.slice(afterFailure).filter(call => call === 'POST releases/1/assets').length, 4);
   assert.equal(state.calls.filter(call => call === 'POST releases').length, 1);
+});
+
+test('publishes a delayed retry after a maintainer creates the exact historical tag', async t => {
+  const directory = artifactDirectory(t);
+  const state = githubFixture(t);
+  state.failUpload = filenames[1];
+  await assert.rejects(publishDesktopRelease(directory, env), /HTTP 502/);
+  const draft = state.release;
+
+  state.failUpload = undefined;
+  state.workflowChangedOnMain = true;
+  await assert.rejects(publishDesktopRelease(directory, env), /POST .*\/git\/refs failed \(HTTP 403\)/);
+  assert.equal(draft.draft, true);
+
+  const historicalRef = { type: 'commit', sha: commit };
+  state.ref = historicalRef;
+  const afterTagCreation = state.calls.length;
+  await publishDesktopRelease(directory, env);
+  assert.equal(state.release, draft);
+  assert.equal(state.release.draft, false);
+  assert.equal(state.ref, historicalRef);
+  assert.ok(!state.calls.slice(afterTagCreation).includes('POST git/refs'));
+});
+
+test('creates a historical draft when the exact tag already exists', async t => {
+  const state = githubFixture(t);
+  const directory = artifactDirectory(t);
+  state.workflowChangedOnMain = true;
+  await assert.rejects(publishDesktopRelease(directory, env), /POST .*\/releases failed \(HTTP 403\)/);
+  assert.equal(state.release, undefined);
+
+  state.ref = { type: 'commit', sha: commit };
+  await publishDesktopRelease(directory, env);
+  assert.equal(state.release.tag_name, tag);
+  assert.equal(state.release.draft, false);
+  assert.ok(!state.calls.includes('POST git/refs'));
 });
 
 test('checks the server asset digests before creating the tag or publishing', async t => {
