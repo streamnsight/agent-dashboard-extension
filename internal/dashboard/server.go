@@ -235,7 +235,7 @@ func (api *localAPI) invoke(ctx context.Context, in apiRequest) (any, error) {
 	case "details":
 		return e.Details(ctx, in.TaskKey, in.RefreshCost)
 	case "watchCodex":
-		return nil, e.watchCodex(ctx, in.TaskKey)
+		return e.watchCodex(ctx, in.TaskKey, in.SessionID)
 	case "reply":
 		if in.SessionID != "" {
 			return nil, e.replyToReviewer(ctx, in.TaskKey, in.SessionID, in.Reply)

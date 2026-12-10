@@ -13,8 +13,10 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"time"
 
 	"agentdashboard/test/fixtures/codexinput"
+	"github.com/gorilla/websocket"
 )
 
 func main() {
@@ -36,6 +38,8 @@ func run(args []string) error {
 			return http.Serve(listener, &codexinput.ReviewServer{})
 		}
 		return http.Serve(listener, &codexinput.Server{})
+	case "sidebar-review":
+		return sidebarReview(args[1], args[2])
 	case "--version":
 		fmt.Println("2.1.337 (Claude Code)")
 	case "--setting-sources":
@@ -61,7 +65,11 @@ func run(args []string) error {
 		}
 		return os.WriteFile(os.Getenv("AGENT_DASHBOARD_TEST_CODEX_ARGS"), data, 0o600)
 	case "resume":
-		receipt := os.Getenv("AGENT_DASHBOARD_TEST_PLANNING_RESUME")
+		planning := os.Getenv("AGENT_DASHBOARD_TEST_PLANNING_RESUME")
+		receipt := os.Getenv("AGENT_DASHBOARD_TEST_REVIEW_RESUME")
+		if planning != "" {
+			receipt = planning
+		}
 		if receipt == "" {
 			return errors.New("unexpected Codex resume")
 		}
@@ -79,7 +87,7 @@ func run(args []string) error {
 		if err != nil {
 			return err
 		}
-		if os.IsNotExist(previous) {
+		if planning != "" && os.IsNotExist(previous) {
 			return errors.New("fixture terminal failed during startup")
 		}
 		fmt.Println("Codex fixture resumed")
@@ -88,4 +96,44 @@ func run(args []string) error {
 		return errors.New("unexpected agent command")
 	}
 	return nil
+}
+
+func sidebarReview(socket, id string) error {
+	dialer := websocket.Dialer{NetDial: func(_, _ string) (net.Conn, error) {
+		return net.DialTimeout("unix", socket, 3*time.Second)
+	}}
+	conn, _, err := dialer.Dial("ws://localhost", nil)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+	if err := conn.WriteJSON(map[string]any{"id": 1, "method": "thread/resume", "params": map[string]string{"threadId": id}}); err != nil {
+		return err
+	}
+	var question string
+	for {
+		var event struct {
+			ID     json.RawMessage
+			Method string
+			Result struct{ Thread struct{ ID, CWD string } }
+			Params struct {
+				ThreadID  string
+				Questions []struct{ Question string }
+			}
+		}
+		if err := conn.ReadJSON(&event); err != nil {
+			return err
+		}
+		if event.Method == "item/tool/requestUserInput" && event.Params.ThreadID == id && len(event.Params.Questions) != 0 {
+			question = event.Params.Questions[0].Question
+		}
+		if string(event.ID) == "1" {
+			thread := event.Result.Thread
+			if thread.ID != id {
+				return errors.New("the sidebar resumed a different thread")
+			}
+			return json.NewEncoder(os.Stdout).Encode(map[string]string{"id": thread.ID, "cwd": thread.CWD, "question": question})
+		}
+	}
 }
