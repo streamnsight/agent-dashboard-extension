@@ -58,9 +58,34 @@ func TestPlanReviewFollowsSavedDraft(t *testing.T) {
 	_, err := store.Publish(ctx, project.ID, revision, false)
 	must(t, err)
 	check(draft, 0, 0, false)
+
+	notes := "# Updated planning notes\n\n" + draft
+	write(t, plan, notes)
+	check(notes, 0, 0, false)
+	edited := strings.Replace(notes, "Implement APP-01", "Revise APP-01", 1)
+	write(t, plan, edited)
+	check(edited, 1, 0, true)
+	write(t, plan, notes)
+	check(notes, 0, 0, false)
+
+	invalid = notes + "\n## Tasks\n"
+	write(t, plan, invalid)
+	check(invalid, 0, 1, true)
+
 	// Removing all tasks is a reviewable change to a published plan.
 	write(t, plan, "## Tasks\n")
 	check("## Tasks\n", 1, 0, true)
+
+	intake := notes + taskMarkdown("APP-02", "none", ClaudeAgent)
+	write(t, plan, intake)
+	intakeRevision := check(intake, 1, 0, true)
+	_, err = store.QueueTask(ctx, project.ID, "APP-02", intakeRevision)
+	must(t, err)
+	check(intake, 0, 0, false)
+
+	// The original revision now omits the card added through intake.
+	write(t, plan, draft)
+	check(draft, 1, 0, true)
 }
 
 func TestPublishRunChoiceSurvivesConcurrentSubmissions(t *testing.T) {
@@ -121,6 +146,7 @@ func TestPublishPlanPreservesPauseAndCanStart(t *testing.T) {
 	api := localAPI{engine: engine}
 	plan := filepath.Join(project.Path, "PLAN.md")
 	key := projectTaskKey(project.ID, "APP-01")
+	markdown := "## Tasks\n" + taskMarkdown("APP-01", "none", ClaudeAgent)
 	must(t, engine.Settings(ctx, Settings{MaxConcurrent: 2}))
 
 	for i, step := range []struct {
@@ -131,7 +157,7 @@ func TestPublishPlanPreservesPauseAndCanStart(t *testing.T) {
 		{"Revised plan", false},
 		{"Plan ready to run", true},
 	} {
-		write(t, plan, "# "+step.title+"\n\n## Tasks\n"+taskMarkdown("APP-01", "none", ClaudeAgent))
+		write(t, plan, strings.Replace(markdown, "Implement APP-01", step.title, 1))
 		preview, err := store.Preview(ctx, project.ID)
 		must(t, err)
 		if i == 0 {

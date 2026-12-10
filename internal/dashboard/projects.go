@@ -198,8 +198,7 @@ func previewPlan(state State, project *Project, draft Draft) PlanPreview {
 			preview.Changes = append(preview.Changes, PlanChange{Kind: "Remove", ID: task.Spec.ID, Title: task.Spec.Title})
 		}
 	}
-	preview.NeedsReview = len(preview.Changes) != 0 || (draft.Revision != project.Revision &&
-		(len(draft.Tasks) != 0 || len(draft.Issues) != 0 || project.Revision != ""))
+	preview.NeedsReview = len(preview.Changes) != 0 || len(preview.Issues) != 0
 	return preview
 }
 
