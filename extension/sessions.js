@@ -24,7 +24,7 @@ function workspaceContains(directory) {
 const claudeExtension = 'anthropic.claude-code';
 const claudeSessionId = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 
-async function claudeTranscriptInFolder(filename, id, cwd) {
+async function claudeTranscriptHasConversation(filename, id, cwd) {
   const file = await fs.open(filename, 'r').catch(() => undefined);
   if (!file) return false;
   try {
@@ -32,9 +32,16 @@ async function claudeTranscriptInFolder(filename, id, cwd) {
     for await (const line of file.readLines()) {
       let entry;
       try { entry = JSON.parse(line); } catch { continue; }
-      if (entry?.isSidechain || !['user', 'assistant'].includes(entry?.type) ||
-          typeof entry.sessionId !== 'string' || entry.sessionId.toLowerCase() !== id ||
-          typeof entry.cwd !== 'string' || !path.isAbsolute(entry.cwd)) continue;
+      if (!entry || entry.isSidechain || entry.isMeta || entry.isVirtual) continue;
+      const voice = entry.type === 'system' && entry.subtype === 'voice_call_talk' && entry.origin?.kind === 'voice-call';
+      if (entry.type !== 'user' && entry.type !== 'assistant' && !voice) continue;
+      const content = voice ? entry.blocks ?? entry.content : entry.message?.content;
+      const hasContent = typeof content === 'string' ? content.trim().length > 0 :
+        Array.isArray(content) && content.some(block => typeof block?.type === 'string');
+      const matchesId = typeof entry.sessionId === 'string' && entry.sessionId.toLowerCase() === id;
+      if (!hasContent || ((cwd || entry.sessionId) && !matchesId)) continue;
+      if (!cwd) return true;
+      if (typeof entry.cwd !== 'string' || !path.isAbsolute(entry.cwd)) continue;
       if (entry.cwd === cwd || await fs.realpath(entry.cwd).catch(() => undefined) === cwd) return true;
     }
     return false;
@@ -151,9 +158,11 @@ class Sessions {
     const canUseTerminal = background || !live;
     const native = !options.terminal && vscode.extensions.getExtension(claudeExtension);
     const canOpenHistory = !live || session.launcher === 'claude-vscode';
-    const saved = canOpenHistory && (Boolean(recoveredId) || await this.hasClaudeHistory(session, historyEnv));
-    // A terminal can save the reserved chat and exit between Agent View polls.
-    const fresh = reserved && options.allowNewSession !== false && !saved && !await this.hasClaudeHistory(session, process.env);
+    const history = canOpenHistory && !recoveredId ? await this.claudeHistory(session, historyEnv) : {};
+    const recorded = Boolean(recoveredId) || history.exists;
+    const saved = Boolean(recoveredId) || history.resumable;
+    // Even a metadata-only transcript can occupy the reserved ID.
+    const fresh = reserved && options.allowNewSession !== false && !recorded && !await this.hasClaudeHistory(session, process.env);
     // Claude can rebuild its system prompt after compaction or when snapshots are disabled.
     const planningGuide = !live && options.planning && session.planningGuidePending && options.planningInstructions;
     let reason;
@@ -167,7 +176,7 @@ class Sessions {
       reason = 'Install or enable the official Claude Code extension in this workspace to open saved chats in its chat panel.';
     } else if (fresh) {
       reason = 'The Claude Code extension assigns its own ID to new chats. Open in Terminal to start the reserved Planning Chat with its pinned ID and planning instructions.';
-    } else if (planningGuide) {
+    } else if (planningGuide && saved) {
       reason = 'Open in Terminal to resume the pinned Planning Chat with its planning instructions. The Claude Code chat panel cannot pass those instructions on resume.';
     } else {
       // The extension can start a fresh conversation if the requested history is missing.
@@ -185,7 +194,7 @@ class Sessions {
           reason = 'VS Code could not open this session in Claude Code. Check that the extension is enabled in this workspace and try again.';
         }
       } else {
-        reason = 'Claude Code could not find this session’s saved history in the open folder. Check the original checkout and the extension’s Claude configuration.';
+        reason = 'Claude Code could not find resumable saved history for this session in the open folder. Check the original checkout and the extension’s Claude configuration.';
       }
     }
 
@@ -207,7 +216,7 @@ class Sessions {
       [fresh ? '--session-id' : '--resume', id, '--permission-mode', 'manual'];
     const instructions = fresh ? options.planningInstructions : planningGuide;
     if (instructions) args.push('--append-system-prompt', instructions);
-    return this.terminal({ ...session, id: terminalKey }, runtime.claude, args, undefined, saved ? historyEnv : undefined);
+    return this.terminal({ ...session, id: terminalKey }, runtime.claude, args, undefined, recorded ? historyEnv : undefined);
   }
 
   claudeHistoryEnvironment() {
@@ -221,13 +230,21 @@ class Sessions {
     };
   }
 
-  async hasClaudeHistory(session, env = this.claudeHistoryEnvironment()) {
-    if (!claudeSessionId.test(session.id) || !session.cwd) return false;
-    const filename = `${session.id.toLowerCase()}.jsonl`;
+  async hasClaudeHistory(session, env) {
+    return (await this.claudeHistory(session, env)).exists;
+  }
+
+  async claudeHistory(session, env = this.claudeHistoryEnvironment()) {
+    if (!claudeSessionId.test(session.id) || !session.cwd) return { exists: false, resumable: false };
+    const id = session.id.toLowerCase();
+    let exists = false;
     for await (const directory of this.claudeHistoryDirectories(session.cwd, env)) {
-      if (await fs.stat(path.join(directory, filename)).then(info => info.isFile() && info.size > 0, () => false)) return true;
+      const filename = path.join(directory, `${id}.jsonl`);
+      if (!await fs.stat(filename).then(info => info.isFile(), () => false)) continue;
+      exists = true;
+      if (await claudeTranscriptHasConversation(filename, id)) return { exists, resumable: true };
     }
-    return false;
+    return { exists, resumable: false };
   }
 
   async legacyClaudeSessionId(session, env) {
@@ -245,7 +262,7 @@ class Sessions {
         if (!id.startsWith(token) || id !== id.toLowerCase() || !claudeSessionId.test(id)) continue;
         if (candidate && candidate !== id) return;
         candidate = id;
-        confirmed ||= await claudeTranscriptInFolder(path.join(directory, entry.name), id, cwd);
+        confirmed ||= await claudeTranscriptHasConversation(path.join(directory, entry.name), id, cwd);
       }
     }
     return confirmed ? candidate : undefined;

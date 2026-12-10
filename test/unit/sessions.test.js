@@ -182,6 +182,10 @@ test('managed task cards open the exact thread only when this window shares its 
 const claudeId = 'f0f95163-c4e9-4d9d-96c6-9de763817689';
 const claudeRuntime = { claude: '/bin/claude' };
 
+function claudeMessage(sessionId, cwd) {
+  return JSON.stringify({ type: 'user', sessionId, cwd, message: { role: 'user', content: 'Original fixture message' } });
+}
+
 async function claudeWindow(t, { installed = true, history = true, choice, failLink = false, longDirectory = false, projectDirectory } = {}) {
   const config = await fs.mkdtemp(path.join(os.tmpdir(), 'dashboard-claude-'));
   t.after(() => fs.rm(config, { force: true, recursive: true }));
@@ -191,7 +195,7 @@ async function claudeWindow(t, { installed = true, history = true, choice, failL
     const bucket = cwd.replace(/[^a-zA-Z0-9]/g, '-');
     const directory = path.join(config, 'projects', projectDirectory || (longDirectory ? `${bucket.slice(0, 200)}-hash` : bucket));
     await fs.mkdir(directory, { recursive: true });
-    await fs.writeFile(path.join(directory, `${claudeId}.jsonl`), '{"type":"user"}\n');
+    await fs.writeFile(path.join(directory, `${claudeId}.jsonl`), claudeMessage(claudeId, cwd) + '\n');
   }
   const terminals = [], calls = [];
   const environment = [{ name: 'CLAUDE_CONFIG_DIR', value: config }];
@@ -250,8 +254,7 @@ test('a saved Claude worktree session can use history stored in its registered c
   assert.equal(await launcher.hasClaudeHistory({ ...chat, cwd: unrelated }), false);
   assert.equal(await launcher.open({ ...chat, cwd: worktree }, claudeRuntime), true);
   const bucket = chat.cwd.replace(/[^a-zA-Z0-9]/g, '-');
-  await fs.writeFile(path.join(config, 'projects', bucket, `${chat.id}.jsonl`),
-    JSON.stringify({ sessionId: chat.id, cwd: worktree, type: 'user' }) + '\n');
+  await fs.writeFile(path.join(config, 'projects', bucket, `${chat.id}.jsonl`), claudeMessage(chat.id, worktree) + '\n');
   const token = chat.id.slice(0, 8);
   const legacy = { ...chat, id: token, token, cwd: worktree, launcher: 'claude-background', agentViewMissing: true };
   assert.equal(await launcher.open(legacy, claudeRuntime), true);
@@ -287,7 +290,7 @@ test('a stopped job stored by its short token resumes its saved UUID', async t =
   const directory = path.join(config, 'projects', 'job_history');
   await fs.mkdir(directory, { recursive: true });
   const snapshot = JSON.stringify({ type: 'file-history-snapshot', contents: '.'.repeat(300 * 1024) });
-  const message = JSON.stringify({ sessionId: chat.id, cwd: chat.cwd, type: 'user' });
+  const message = claudeMessage(chat.id, chat.cwd);
   await fs.writeFile(path.join(directory, `${chat.id}.jsonl`), [snapshot, message, snapshot, ''].join('\n'));
   const token = chat.id.slice(0, 8);
   const job = { ...chat, id: token, token, launcher: 'claude-background', status: 'unknown', agentViewMissing: true, managed: true };
@@ -304,8 +307,7 @@ test('an absent short-token job requires a unique transcript in the owning workt
   const directory = path.join(config, 'projects', 'job_history');
   const token = chat.id.slice(0, 8);
   const job = { ...chat, id: token, token, launcher: 'claude-background', status: 'unknown', agentViewMissing: true };
-  const save = (id, cwd) => fs.writeFile(path.join(directory, `${id}.jsonl`),
-    JSON.stringify({ sessionId: id, cwd, type: 'user' }) + '\n');
+  const save = (id, cwd) => fs.writeFile(path.join(directory, `${id}.jsonl`), claudeMessage(id, cwd) + '\n');
   await fs.mkdir(directory, { recursive: true });
   assert.equal(await launcher.open(job, claudeRuntime), undefined);
   await save(chat.id, path.join(chat.cwd, 'another-worktree'));
@@ -338,7 +340,7 @@ test('a terminal choice after a Planning Chat is saved resumes its UUID with the
   const { launcher, chat, calls, config } = await claudeWindow(t, { history: false, choice: async () => {
     const directory = path.join(config, 'projects', chat.cwd.replace(/[^a-zA-Z0-9]/g, '-'));
     await fs.mkdir(directory, { recursive: true });
-    await fs.writeFile(path.join(directory, `${chat.id}.jsonl`), '{"type":"user"}\n');
+    await fs.writeFile(path.join(directory, `${chat.id}.jsonl`), claudeMessage(chat.id, chat.cwd) + '\n');
     return 'Open in Terminal';
   } });
   const pin = { ...chat, launcher: 'claude-new', status: 'unknown' };
@@ -415,4 +417,41 @@ test('missing extension, missing history and rejected native links offer exact t
     assert.match(calls.find(([type]) => type === 'warning')[1], explanation);
     assert.deepEqual(calls.find(([type]) => type === 'terminal'), ['terminal', chat.cwd, ['--resume', claudeId, '--permission-mode', 'manual']]);
   }
+});
+
+test('metadata-only Claude history offers exact terminal resume in the same storage', async t => {
+  for (const planning of [false, true]) {
+    const { launcher, chat, calls, terminals, config } = await claudeWindow(t, {
+      projectDirectory: 'named_history', choice: 'Open in Terminal'
+    });
+    const metadata = { type: 'system', subtype: 'local_command', content: 'Session renamed', sessionId: chat.id, cwd: chat.cwd };
+    const hidden = { ...JSON.parse(claudeMessage(chat.id, chat.cwd)), isMeta: true };
+    const child = { ...JSON.parse(claudeMessage(chat.id, chat.cwd)), isSidechain: true };
+    const other = claudeMessage('a0244479-438d-43fd-a929-deb36d2d9123', chat.cwd);
+    const transcript = path.join(config, 'projects', 'named_history', `${chat.id}.jsonl`);
+    const contents = [metadata, hidden, child, { type: 'user' }].map(entry => JSON.stringify(entry)).concat(other, '{', '').join('\n');
+    await fs.writeFile(transcript, contents);
+
+    const session = { ...chat, launcher: planning ? 'claude-new' : 'claude-interactive', planningGuidePending: planning };
+    const planningInstructions = 'Use the registered project plan.';
+    assert.equal(await launcher.open(session, claudeRuntime, { planning, planningInstructions }), true);
+    assert.deepEqual(calls.map(([kind]) => kind), ['warning', 'terminal', 'show']);
+    assert.match(calls[0][1], /saved history/);
+    assert.equal(calls[0][2], 'Open in Terminal');
+    const args = ['--resume', chat.id, '--permission-mode', 'manual'];
+    if (planning) args.push('--append-system-prompt', planningInstructions);
+    assert.deepEqual(calls[1], ['terminal', chat.cwd, args]);
+    assert.equal(terminals[0].creationOptions.env.CLAUDE_CODE_PROJECT_DIR_NAME, 'named_history');
+    assert.equal(await fs.readFile(transcript, 'utf8'), contents);
+  }
+});
+
+test('a Claude voice transcript can open as conversation history', async t => {
+  const { launcher, chat, calls, config } = await claudeWindow(t);
+  const bucket = chat.cwd.replace(/[^a-zA-Z0-9]/g, '-');
+  const record = { type: 'system', subtype: 'voice_call_talk', content: 'Original voice message',
+    origin: { kind: 'voice-call' }, sessionId: chat.id, cwd: chat.cwd };
+  await fs.writeFile(path.join(config, 'projects', bucket, `${chat.id}.jsonl`), JSON.stringify(record) + '\n');
+  assert.equal(await launcher.open(chat, claudeRuntime), true);
+  assert.deepEqual(calls, [['vscode.open', `vscode-insiders://anthropic.claude-code/open?session=${chat.id}&windowId=3`]]);
 });

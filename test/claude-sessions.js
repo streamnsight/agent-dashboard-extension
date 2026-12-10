@@ -66,7 +66,11 @@ async function verifyClaudeSessions(runner, first, worktree) {
 
     const imported = { sessionId: randomUUID(), name: 'Saved worktree chat', cwd: await fs.realpath(worktree), kind: 'interactive', status: 'busy' };
     const worktreePrompt = 'Claude fixture saved the worktree conversation';
-    await saveHistory(imported.sessionId, imported.cwd, worktreePrompt, project.path);
+    const worktreeHistory = await saveHistory(imported.sessionId, imported.cwd, worktreePrompt, project.path);
+    const conversation = await fs.readFile(worktreeHistory, 'utf8');
+    const metadata = JSON.stringify({ type: 'system', subtype: 'local_command', content: 'Session renamed',
+      sessionId: imported.sessionId, cwd: imported.cwd }) + '\n';
+    await fs.writeFile(worktreeHistory, metadata);
     await changeInventory(stateFile, rows => rows.push(imported));
     const importedKey = `external:claude:${imported.sessionId}`;
     const getBoard = () => runner.call('board');
@@ -80,6 +84,15 @@ async function verifyClaudeSessions(runner, first, worktree) {
       const card = lane(frame, project.name).locator('article.card').filter({ hasText: title });
       await card.getByRole('button', { name: board === 'global' ? 'Open Session' : title, exact: true }).click();
     };
+    await fs.rm(resumed, { force: true });
+    await openCard('global', imported.name);
+    const renamedWindow = await projectWindow(browser, imported.cwd, master);
+    await chooseTerminal(renamedWindow, native ? /saved history/ : /Install or enable/, resumed);
+    assert.deepEqual(await closedTerminalReceipt(resumed, imported.sessionId), { sessionId: imported.sessionId, cwd: imported.cwd });
+    assert.equal(await fs.readFile(worktreeHistory, 'utf8'), metadata);
+    await fs.writeFile(worktreeHistory, metadata + conversation);
+    console.log('Rename-only history offered explicit terminal resume with the original worktree and UUID');
+
     for (const board of ['global', 'project']) {
       await fs.rm(resumed, { force: true });
       await openCard(board, imported.name);
