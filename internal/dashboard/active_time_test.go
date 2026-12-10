@@ -135,7 +135,7 @@ func TestActiveTimeRecoversSavedHookStopAfterRestart(t *testing.T) {
 }
 
 func TestActiveTimeRefinesIdlePollWithSavedHookStop(t *testing.T) {
-	for _, scenario := range []string{"same runner", "restart before Stop", "later attempt"} {
+	for _, scenario := range []string{"same runner", "restart before Stop", "later attempt", "later attempt discovered by inventory"} {
 		t.Run(scenario, func(t *testing.T) {
 			ctx := context.Background()
 			store, root := testStore(t)
@@ -158,14 +158,31 @@ func TestActiveTimeRefinesIdlePollWithSavedHookStop(t *testing.T) {
 			if log == nil || log.Open != nil || !reflect.DeepEqual(log.Intervals, []activeInterval{{base + 1_000, base + 9_000}}) {
 				t.Fatalf("idle poll should close a provisional interval: %+v", log)
 			}
-			if scenario == "later attempt" {
+			laterAttempt := scenario == "later attempt" || scenario == "later attempt discovered by inventory"
+			if laterAttempt {
 				must(t, store.Change(ctx, func(state *State) error {
 					state.Runs[runID].Phase, state.Tasks[taskKey].Status = phaseDone, Done
 					return nil
 				}))
-				hook.Timestamp = base + 12_000
+				if scenario == "later attempt discovered by inventory" {
+					thread.Status.Type, thread.UpdatedAt = "active", (base+13_000)/1_000
+					known := *readState(t, store).Sessions[key]
+					session := engine.providers[CodexAgent].(*Codex).threadSession(thread, known)
+					session.activeTime.at = base + 13_000
+					must(t, engine.applySnapshot(ctx, providerSnapshot{agent: CodexAgent, sessions: []Session{session}}))
+				} else {
+					hook.Timestamp = base + 12_000
+				}
+				// In the inventory case this replays the previous attempt's prompt.
 				writeActiveTimeHook(t, store, hook)
 				engine.readHooks(ctx)
+				if scenario == "later attempt discovered by inventory" {
+					state := readState(t, store)
+					next := state.Runs[state.Tasks[taskKey].RunID].ActiveTime[workerTime]
+					if next.Open == nil || next.Open.Start != base+13_000 {
+						t.Fatalf("an earlier prompt changed the later attempt's provisional start: %+v", next)
+					}
+				}
 			}
 
 			hook.Event, hook.Timestamp = "Stop", base+5_000
@@ -187,7 +204,7 @@ func TestActiveTimeRefinesIdlePollWithSavedHookStop(t *testing.T) {
 			if log.Open != nil || !reflect.DeepEqual(log.Intervals, want) {
 				t.Fatalf("timing after saved Stop and replay = %+v, want %v", log, want)
 			}
-			if scenario == "later attempt" {
+			if laterAttempt {
 				next := before.Tasks[taskKey].RunID
 				if next == runID || after.Tasks[taskKey].RunID != next || after.Sessions[key].taskStatus() != SessionActive ||
 					!reflect.DeepEqual(before.Runs[next].ActiveTime, after.Runs[next].ActiveTime) {
@@ -279,6 +296,8 @@ func TestActiveTimeReconcilesDelayedCLIBoundaries(t *testing.T) {
 		pollSawWait  bool
 		pollThenIdle bool
 		repeatedGaps bool
+		firstPoll    bool
+		firstWait    bool
 	}{
 		{name: "missed approval wait"},
 		{name: "missed idle gap before next prompt", idleGap: true},
@@ -289,6 +308,11 @@ func TestActiveTimeReconcilesDelayedCLIBoundaries(t *testing.T) {
 		{name: "poll saw wait and resume before restart", pollSawWait: true, beforeHooks: true},
 		{name: "poll saw wait and resume then idle", pollSawWait: true, pollThenIdle: true},
 		{name: "multiple approval waits between polls", repeatedGaps: true},
+		{name: "inventory sees the first start", firstPoll: true},
+		{name: "restart before the first saved start", firstPoll: true, beforeHooks: true},
+		{name: "inventory first with a closed span", firstPoll: true, pollThenIdle: true},
+		{name: "inventory first with an observed wait and restart", firstPoll: true, pollSawWait: true, beforeHooks: true},
+		{name: "first observation is an unanswered wait", firstWait: true, beforeHooks: true},
 	} {
 		t.Run(scenario.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -305,8 +329,11 @@ func TestActiveTimeReconcilesDelayedCLIBoundaries(t *testing.T) {
 			}
 			poll := func(seconds int64, status string, flags ...string) {
 				t.Helper()
-				known := *readState(t, store).Sessions[key]
-				thread := codexThread{ID: chat, CWD: root, UpdatedAt: base + seconds}
+				var known Session
+				if previous := readState(t, store).Sessions[key]; previous != nil {
+					known = *previous
+				}
+				thread := codexThread{ID: chat, CWD: root, Preview: "Measure CLI work", Source: json.RawMessage(`"cli"`), UpdatedAt: base + seconds}
 				thread.Status.Type, thread.Status.Flags = status, flags
 				session := engine.providers[CodexAgent].(*Codex).threadSession(thread, known)
 				session.activeTime.at = at(seconds)
@@ -320,7 +347,14 @@ func TestActiveTimeReconcilesDelayedCLIBoundaries(t *testing.T) {
 				t.Cleanup(func() { _ = reopened.Close() })
 				store, engine = reopened, NewEngine(reopened, ProviderConfig{})
 			}
-			hook("UserPromptSubmit", 1)
+			switch {
+			case scenario.firstPoll:
+				poll(3, "active")
+			case scenario.firstWait:
+				poll(9, "active", "waitingOnApproval")
+			default:
+				hook("UserPromptSubmit", 1)
+			}
 			runID := readState(t, store).Tasks["external:"+key].RunID
 			if scenario.pollSawWait {
 				poll(9, "active", "waitingOnApproval")
@@ -331,6 +365,9 @@ func TestActiveTimeReconcilesDelayedCLIBoundaries(t *testing.T) {
 			}
 			if scenario.beforeHooks {
 				restart()
+			}
+			if scenario.firstPoll || scenario.firstWait {
+				hook("UserPromptSubmit", 1)
 			}
 			boundary, resume := "PermissionRequest", "PostToolUse"
 			if scenario.idleGap {
@@ -351,6 +388,7 @@ func TestActiveTimeReconcilesDelayedCLIBoundaries(t *testing.T) {
 			}
 			hook("Stop", 15)
 			restart()
+			hook("UserPromptSubmit", 1)
 			hook(boundary, 5)
 			hook(resume, resumeAt)
 			if scenario.repeatedGaps {
@@ -362,6 +400,12 @@ func TestActiveTimeReconcilesDelayedCLIBoundaries(t *testing.T) {
 			want := []activeInterval{{at(1), at(5)}, {at(12), at(15)}}
 			if scenario.repeatedGaps {
 				want = slices.Insert(want, 1, activeInterval{at(7), at(9)})
+			}
+			if scenario.firstWait {
+				want = want[1:]
+				if !log.Incomplete {
+					t.Fatalf("timing before the first observed wait should be unavailable: %+v", log)
+				}
 			}
 			if log.Open != nil || !reflect.DeepEqual(log.Intervals, want) {
 				t.Fatalf("timing after saved boundaries and replay = %+v, want %v", log, want)

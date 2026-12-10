@@ -38,7 +38,7 @@ type hookTimeBoundary struct {
 	Session       string `json:"session"`
 	Index         int    `json:"index"`
 	ActiveAt      int64  `json:"activeAt"`
-	StartAfter    int64  `json:"startAfter,omitempty"`
+	StartAfter    *int64 `json:"startAfter,omitempty"`
 	ResumeThrough int64  `json:"resumeThrough,omitempty"`
 	AwaitingHook  bool   `json:"awaitingHook,omitempty"`
 }
@@ -104,8 +104,13 @@ func (obs activeTimeObservation) hasSavedHookTime() bool {
 	return obs.isSavedHookEnd() || obs.isSavedHookStart()
 }
 
+func (session *Session) usesCLIActivityHooks() bool {
+	return session.Agent == CodexAgent && !session.Owned && session.Launcher == "codex-cli" && session.TurnID == ""
+}
+
 func (session *Session) rememberObservedWait(at int64, turnID string) {
-	if session.Agent != CodexAgent || !session.Managed || !session.Owned || session.taskStatus() != SessionWaiting {
+	managedCodex := session.Agent == CodexAgent && session.Managed && session.Owned
+	if (!managedCodex && !session.usesCLIActivityHooks()) || session.taskStatus() != SessionWaiting {
 		return
 	}
 	events := session.activityEvents()
@@ -141,7 +146,8 @@ func (log *activeTimeLog) close(end int64) {
 			Session: log.Session, Index: len(log.Intervals), ActiveAt: log.HookActiveAt, AwaitingHook: log.AwaitingHook,
 		}
 		if log.HookStartPending {
-			boundary.StartAfter = log.StartAfter
+			startAfter := log.StartAfter
+			boundary.StartAfter = &startAfter
 		}
 		log.HookEnds = append(log.HookEnds, boundary)
 	}
@@ -186,7 +192,7 @@ func (log *activeTimeLog) refineHookStart(key string, at int64, canOpen bool) {
 			continue
 		}
 		interval := log.Intervals[pending.Index]
-		if pending.StartAfter > 0 && at > pending.StartAfter && at <= interval.Start {
+		if pending.StartAfter != nil && at > *pending.StartAfter && at <= interval.Start {
 			interval.Start = at
 			if pending.AwaitingHook && log.Turn == "" && log.canResumeHook(key, pending.Index+1, interval.End, canOpen) {
 				// A restart closed the latest resumed span at the last active poll.
@@ -195,7 +201,7 @@ func (log *activeTimeLog) refineHookStart(key string, at int64, canOpen bool) {
 				log.Open, log.HookActiveAt, log.AwaitingHook = &interval, at, true
 			} else {
 				log.Intervals[pending.Index] = interval
-				log.HookEnds[i].StartAfter, log.HookEnds[i].ActiveAt = 0, at
+				log.HookEnds[i].StartAfter, log.HookEnds[i].ActiveAt = nil, at
 			}
 			return
 		}
@@ -369,7 +375,7 @@ func (run *Run) noteUnmeasuredWait(role, key string, session *Session) {
 	run.ActiveTimeMissing[role] = true
 }
 
-func (run *Run) observeActiveTime(role string, session *Session, eligible bool) {
+func (state *State) observeActiveTime(run *Run, role string, session *Session, eligible bool) {
 	log := run.ActiveTime[role]
 	if session == nil {
 		if log != nil && log.Open != nil {
@@ -453,8 +459,12 @@ func (run *Run) observeActiveTime(role string, session *Session, eligible bool) 
 				log.StartAfter = max(log.StartAfter, obs.at)
 			}
 		}
-		log.HookStartPending = log.StartAfter > 0 && obs.hookEvent == "" && session.Agent == CodexAgent &&
-			!session.Owned && session.Launcher == "codex-cli" && session.TurnID == ""
+		if obs.hookEvent == "" && session.usesCLIActivityHooks() && (log.StartAfter > 0 || !log.Incomplete) {
+			// The first CLI poll can precede its saved start. Respect timing
+			// already attributed to other attempts that used the same session.
+			log.StartAfter = max(log.StartAfter, state.latestTimingObservation(key))
+			log.HookStartPending = log.StartAfter < obs.at
+		}
 	}
 	if obs.at > log.Observed {
 		log.AwaitingHook = false
@@ -538,14 +548,14 @@ func (state *State) recordActiveTime() {
 		owned := task != nil && (task.RunID == run.ID || (!run.Imported && !currentSessions[key] && len(run.ActiveTime) > 0))
 		activeOrWaiting := run.Phase == phaseActive || (run.Phase == phaseWaiting && session != nil && session.taskStatus() == SessionWaiting)
 		repairing := owned && repairTimeEligible(run, session, activeOrWaiting)
-		run.observeActiveTime(workerTime, session, owned && activeOrWaiting && !repairing)
-		run.observeActiveTime(repairTime, session, repairing)
+		state.observeActiveTime(run, workerTime, session, owned && activeOrWaiting && !repairing)
+		state.observeActiveTime(run, repairTime, session, repairing)
 		reviewKey := reviewers[run.ID]
 		lookup := reviewKey
 		if log := run.ActiveTime[reviewerTime]; lookup == "" && log != nil {
 			lookup = log.Session
 		}
-		run.observeActiveTime(reviewerTime, state.Sessions[lookup], reviewKey != "")
+		state.observeActiveTime(run, reviewerTime, state.Sessions[lookup], reviewKey != "")
 	}
 	// Apply saved timestamps after recording the status transition. The
 	// measured interval can belong to a session that the card has since left.
