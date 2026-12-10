@@ -92,7 +92,12 @@ func (review *projectReview) checkCandidate(ctx context.Context, repo, commit st
 	return nil
 }
 
-func prepareVerifiedReviewIntegration(ctx context.Context, project Project, review *projectReview, base string) (func() error, error) {
+type verifiedReviewIntegration struct {
+	target, checkout string
+	apply            func(*integrationJournal) error
+}
+
+func prepareVerifiedReviewIntegration(ctx context.Context, project Project, review *projectReview, base string) (*verifiedReviewIntegration, error) {
 	if review.Report == nil || review.Report.Decision != "integrate" {
 		return nil, errors.New("Approval needs a passing review of the candidate.")
 	}
@@ -110,7 +115,7 @@ func prepareVerifiedReviewIntegration(ctx context.Context, project Project, revi
 	if err != nil {
 		return nil, err
 	}
-	return func() error {
-		return advanceIntegration(ctx, project, review.TargetBranch, head, candidate, checkout)
-	}, nil
+	return &verifiedReviewIntegration{target: head, checkout: checkout, apply: func(journal *integrationJournal) error {
+		return advanceReviewIntegration(ctx, project, review.TargetBranch, head, candidate, checkout, journal)
+	}}, nil
 }

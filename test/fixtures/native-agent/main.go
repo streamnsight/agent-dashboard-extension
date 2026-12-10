@@ -26,12 +26,15 @@ func main() {
 
 func run(args []string) error {
 	switch args[0] {
-	case "serve-input-fixture":
+	case "serve-input-fixture", "serve-review-fixture":
 		listener, err := net.Listen("unix", args[1])
 		if err != nil {
 			return err
 		}
 		defer listener.Close()
+		if args[0] == "serve-review-fixture" {
+			return http.Serve(listener, &codexinput.ReviewServer{})
+		}
 		return http.Serve(listener, &codexinput.Server{})
 	case "--version":
 		fmt.Println("2.1.337 (Claude Code)")

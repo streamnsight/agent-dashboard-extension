@@ -33,6 +33,16 @@ type approvalRepair struct {
 	ReviewDraft    string          `json:"reviewDraft,omitempty"`
 	ReviewUpdated  int64           `json:"reviewUpdated"`
 	SessionUpdated int64           `json:"sessionUpdated"`
+	WorkerTurn     string          `json:"workerTurn,omitempty"`
+	NativeTurn     string          `json:"nativeTurn,omitempty"`
+	SendingAt      int64           `json:"sendingAt,omitempty"`
+}
+
+func (r *approvalRepair) lane() string {
+	if r.Failure.Operation == projectReviewOperation && (r.State == repairQueued || r.State == repairSending) {
+		return InProgress
+	}
+	return Review
 }
 
 func (r *Run) currentRepair() *approvalRepair {
@@ -212,7 +222,7 @@ func (e *Engine) queueApprovalRepair(ctx context.Context, project Project, task 
 			registered == nil || registered.IntegrationBranch != project.IntegrationBranch {
 			return errors.New("the task, session or integration target changed during approval")
 		}
-		if automatic && registered.Paused {
+		if automatic && registered.Paused && failure.Operation != projectReviewOperation {
 			return errProjectPaused
 		}
 		if automatic && failure.ProjectReviewID == "" && (!waitingForFinishedReview(*state, current, stored, registered) ||
@@ -270,7 +280,7 @@ func (e *Engine) queueApprovalRepair(ctx context.Context, project Project, task 
 			proof.Status, proof.Reason = projectReviewRepair, failure.Message
 		}
 		stored.Phase, stored.Updated = phaseReview, max(nowMillis(), stored.Updated+1)
-		current.ReviewKind, current.Reason, current.RetryAt = "repair", failure.Message, 0
+		current.Status, current.ReviewKind, current.Reason, current.RetryAt = repair.lane(), "repair", failure.Message, 0
 		outcome = repair.outcome(*state, current, stored, countProjectWorkers(*state)[current.ProjectID])
 		return nil
 	})
@@ -294,15 +304,17 @@ func repairHold(state State, task *Task, run *Run, slots projectWorkerSlots) str
 		return budgetHold
 	case !health.Ready:
 		return firstNonempty(health.Reason, "Checking "+agentLabel(run.Agent)+" availability")
+	case session != nil && session.Input.pending():
+		return session.Input.Question
 	case session == nil || session.Status == SessionActive || session.Status == SessionWaiting || session.Input.pending():
 		return "Waiting for the original session to be available"
 	case limitHold != "":
 		return limitHold
-	case occupied >= state.Settings.MaxConcurrent && run.Phase != phaseRepairStarting,
+	case occupied >= state.Settings.MaxConcurrent && run.Phase != phaseRepairStarting && run.currentRepair().State != repairSending,
 		occupied > state.Settings.MaxConcurrent:
 		return "Waiting for an agent slot"
 	case task.RetryAt > nowMillis():
-		return run.currentRepair().Reason
+		return firstNonempty(run.currentRepair().Reason, "Waiting to retry the original session")
 	}
 	return ""
 }
@@ -322,8 +334,18 @@ func (r *approvalRepair) outcome(state State, task *Task, run *Run, slots projec
 		status = firstNonempty(r.Reason, "Waiting for the original session to confirm delivery")
 	case repairSent:
 		status = "Repairing in the original session"
+		if run.Phase == phasePaused {
+			status = pausedWorkerHold(state, task, run, slots)
+			if status == "" && remainingCapacity(state) == 0 {
+				status = "Waiting for an agent slot"
+			}
+			status = firstNonempty(status, "Waiting to resume repair in the original session")
+		}
 	case repairManual:
-		status = firstNonempty(repairHold(state, task, run, slots), r.Reason)
+		status = r.Reason
+		if r.Failure.Operation == projectReviewOperation {
+			status = "Changes requested · " + status
+		}
 	}
 	return &approvalRepairRequested{RepairID: r.ID, Reason: strings.Join(nonempty(status, r.Failure.Message), " · ")}
 }
@@ -382,66 +404,71 @@ func queuedApprovalRepair(state State, task *Task, slots projectWorkerSlots) boo
 	run := state.Runs[task.RunID]
 	repair := run.currentRepair()
 	return repair != nil && repair.State == repairQueued && run.Phase == phaseReview &&
-		task.Status == Review && task.ReviewKind == "repair" && repairHold(state, task, run, slots) == ""
+		task.ReviewKind == "repair" && repairHold(state, task, run, slots) == ""
 }
 
 var errRepairResultChanged = errors.New("The task worktree or integration target changed. Review the current result.")
 
-func (e *Engine) resumeApprovalRepair(ctx context.Context, claim Run) error {
+func (e *Engine) resumeApprovalRepair(ctx context.Context, claim Run) (string, error) {
 	state, err := e.store.Read(ctx)
 	if err != nil {
-		return err
+		return "", err
 	}
 	task := state.Tasks[claim.TaskKey]
 	run := state.Runs[claim.ID]
 	repair := run.currentRepair()
 	if task == nil || task.RunID != claim.ID || repair == nil || run.Phase != phaseRepairStarting {
-		return errRepairResultChanged
+		return "", errRepairResultChanged
 	}
 	if reason := repairHold(state, task, run, countProjectWorkers(state)[task.ProjectID]); reason != "" {
-		return &HoldError{Kind: "deferred", Reason: reason}
+		return "", &HoldError{Kind: "deferred", Reason: reason}
 	}
 	project := state.Projects[task.ProjectID]
 	session := state.Sessions[sessionKey(run.Agent, run.SessionID)]
 	if project == nil || !sameDirectory(run.Worktree, session.CWD) ||
 		integrationBranch(ctx, *project) != repair.Failure.TargetBranch {
-		return errRepairResultChanged
+		return "", errRepairResultChanged
 	}
 	target, err := integrationHead(ctx, *project)
 	if err != nil || (repair.Failure.ProjectReviewID != "" && (target != repair.Failure.TargetCommit || !currentTaskDefinition(state, task, run))) ||
 		(repair.Failure.Kind != "verification" && repair.Failure.Operation != projectReviewOperation && repair.SourceSnapshot == "" &&
 			containsCommit(ctx, project.Path, target, repair.Failure.SourceCommit)) {
-		return errRepairResultChanged
+		return "", errRepairResultChanged
 	}
 	commit, problem := reviewedCommit(ctx, *project, run)
 	if repair.Failure.Kind == "verification" {
 		if !currentTaskDefinition(state, task, run) || problem != nil || firstNonempty(commit, run.Base) != repair.Failure.SourceCommit {
-			return errRepairResultChanged
+			return "", errRepairResultChanged
 		}
 	} else if repair.SourceSnapshot != "" {
 		var incomplete *approvalFailure
 		if !errors.As(problem, &incomplete) || incomplete.SourceCommit != repair.Failure.SourceCommit ||
 			incomplete.snapshot != repair.SourceSnapshot {
-			return errRepairResultChanged
+			return "", errRepairResultChanged
 		}
 	} else if problem != nil || commit != repair.Failure.SourceCommit {
-		return errRepairResultChanged
+		return "", errRepairResultChanged
 	}
 	provider := e.providers[run.Agent]
 	if provider == nil {
-		return &HoldError{Kind: "subscription", Reason: "The original agent is unavailable"}
+		return "", &HoldError{Kind: "subscription", Reason: "The original agent is unavailable"}
 	}
 	details, err := provider.Details(ctx, *session)
 	if err != nil {
-		return err
+		return "", err
 	}
 	if details.Session.ID != session.ID || !sameDirectory(run.Worktree, details.Session.CWD) {
-		return errRepairResultChanged
+		return "", errRepairResultChanged
 	}
 	if details.Session.Status == SessionActive || details.Session.Status == SessionWaiting || len(details.Requests) != 0 {
-		return &HoldError{Kind: "session", Reason: "Finish the current turn in the original session"}
+		return "", &HoldError{Kind: "session", Reason: "Finish the current turn in the original session"}
 	}
-	return provider.Reply(ctx, *session, Reply{Text: repair.prompt(run), project: project, beforeTurn: func() error {
+	codex, native := provider.(*Codex)
+	if proof := run.currentProjectReview(); repair.Failure.ProjectReviewID != "" && native &&
+		proof != nil && proof.WorkerTurn != "" && details.Session.TurnID != proof.WorkerTurn {
+		return "", errRepairResultChanged
+	}
+	reply := Reply{Text: repair.prompt(run), project: project, beforeTurn: func() error {
 		return e.store.Change(ctx, func(state *State) error {
 			current, stored := state.Tasks[task.Key], state.Runs[run.ID]
 			pending := stored.currentRepair()
@@ -466,12 +493,17 @@ func (e *Engine) resumeApprovalRepair(ctx context.Context, claim Run) error {
 			// From here onward a lost response must be reconciled with the native
 			// transcript before anyone attempts to send this repair again.
 			pending.State, pending.Reason = repairSending, ""
+			pending.WorkerTurn, pending.SendingAt = details.Session.TurnID, nowMillis()
 			return nil
 		})
-	}})
+	}}
+	if native {
+		return codex.replyTurn(ctx, *session, reply)
+	}
+	return "", provider.Reply(ctx, *session, reply)
 }
 
-func (e *Engine) settleApprovalRepair(claim Run, problem error) {
+func (e *Engine) settleApprovalRepair(claim Run, nativeID string, problem error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 	defer cancel()
 	err := e.store.Change(ctx, func(state *State) error {
@@ -486,15 +518,15 @@ func (e *Engine) settleApprovalRepair(claim Run, problem error) {
 		var hold *HoldError
 		var rejected *rpcError
 		switch {
-		case problem == nil && repair.State == repairSending:
-			repair.State, repair.Reason = repairSent, ""
-			if session != nil && session.Status != SessionWaiting {
-				session.Status, session.Reason, session.Updated = SessionActive, "", max(nowMillis(), session.Updated)
+		case problem == nil && repair.State == repairSending && (nativeID != "" || repair.WorkerTurn == ""):
+			repair.State, repair.Reason, repair.NativeTurn = repairSent, "", nativeID
+			if session != nil && (nativeID == "" || session.TurnID != nativeID) && !session.Input.pending() {
+				session.Status, session.Reason, session.TurnID, session.Updated = SessionActive, "", nativeID, max(nowMillis(), session.Updated)
 			}
 		case errors.Is(problem, errRepairResultChanged):
 			repair.State, repair.Reason = repairFinished, problem.Error()
 			run.Updated = max(nowMillis(), run.Updated+1)
-			task.ReviewKind, task.Reason = "final", repair.Reason
+			task.Status, task.ReviewKind, task.Reason = Review, "final", repair.Reason
 			return nil
 		case errors.As(problem, &hold):
 			repair.State, repair.Reason = repairQueued, hold.Reason
@@ -504,10 +536,10 @@ func (e *Engine) settleApprovalRepair(claim Run, problem error) {
 			if hold.Kind == "subscription" || hold.Kind == "quota" {
 				state.Providers[run.Agent] = ProviderHealth{Reason: hold.Reason, HoldUntil: nowMillis() + 45000}
 			}
-		case repair.State == repairSending:
-			repair.Reason = "Checking delivery in the original session"
 		case errors.As(problem, &rejected):
 			repair.State, repair.Reason = repairManual, "Open the original session. "+rejected.Error()
+		case repair.State == repairSending:
+			repair.Reason = "Checking delivery in the original session"
 		default:
 			repair.Reason = "Checking the original session"
 			if problem != nil {
@@ -527,9 +559,16 @@ func (e *Engine) settleApprovalRepair(claim Run, problem error) {
 
 func (e *Engine) restoreApprovalRepairs(ctx context.Context) {
 	if err := e.store.Change(ctx, func(state *State) error {
-		for _, run := range state.Runs {
+		for _, task := range state.Tasks {
+			run := state.Runs[task.RunID]
+			if run == nil {
+				continue
+			}
 			if run.Phase == phaseRepairStarting {
 				run.Phase = phaseReview
+			}
+			if repair := run.currentRepair(); repair != nil && task.ReviewKind == "repair" {
+				task.Status = repair.lane()
 			}
 		}
 		return nil
@@ -546,7 +585,7 @@ func (e *Engine) recheckGitRepairs(ctx context.Context) {
 	for _, task := range state.Tasks {
 		run, project := state.Runs[task.RunID], state.Projects[task.ProjectID]
 		repair := run.currentRepair()
-		if task.Status != Review || task.ReviewKind != "repair" || repair == nil || run.Phase != phaseReview ||
+		if task.ReviewKind != "repair" || repair == nil || run.Phase != phaseReview ||
 			(repair.State != repairQueued && repair.State != repairManual) || repair.Failure.Kind != "" ||
 			project == nil || project.Paused {
 			continue
@@ -600,18 +639,10 @@ func (e *Engine) confirmApprovalRepairs(ctx context.Context) {
 		if provider == nil || session == nil {
 			continue
 		}
-		details, err := provider.Details(ctx, *session)
-		if err != nil || details.Session.ID != session.ID {
-			continue
-		}
-		delivered := false
-		for _, entry := range details.Activity {
-			if entry.Kind == "user" && strings.HasPrefix(entry.Text, repair.marker()+"\n") {
-				delivered = true
-				break
-			}
-		}
-		if !delivered && (details.Session.Status == SessionActive || details.Session.Status == SessionWaiting) {
+		probe, cancel := context.WithTimeout(ctx, 4*time.Second)
+		observed, native, next := observeApprovalRepair(probe, provider, *session, repair)
+		cancel()
+		if next == "" {
 			continue
 		}
 		if err := e.store.Change(ctx, func(state *State) error {
@@ -621,23 +652,67 @@ func (e *Engine) confirmApprovalRepairs(ctx context.Context) {
 			latest := state.Sessions[key]
 			if current == nil || current.RunID != run.ID || pending == nil || pending.ID != repair.ID ||
 				pending.State != repairSending || stored.SessionID != session.ID || latest == nil ||
-				latest.Updated > details.Session.Updated {
+				latest.Updated > observed.Updated {
 				return nil
 			}
-			if delivered {
-				pending.State, pending.Reason = repairSent, ""
-			} else {
-				pending.State = repairManual
+			pending.State, pending.NativeTurn, pending.Reason = next, native, ""
+			if next == repairManual {
 				pending.Reason = "Delivery is unconfirmed. Check the original session before sending the repair prompt."
 			}
 			stored.Updated = max(nowMillis(), stored.Updated+1)
-			state.Sessions[key] = &details.Session
-			updateRunFromSession(state, current, stored, details.Session)
+			state.Sessions[key] = &observed
+			updateRunFromSession(state, current, stored, observed)
 			return nil
 		}); err != nil {
 			slog.Warn("confirm approval repair delivery", "task", task.Key, "error", err)
 		}
 	}
+}
+
+func observeApprovalRepair(ctx context.Context, provider Provider, session Session, repair *approvalRepair) (Session, string, string) {
+	if codex, ok := provider.(*Codex); ok {
+		client, err := codex.connected(ctx)
+		if err != nil {
+			return session, "", ""
+		}
+		thread, err := codex.readCoordinationThread(ctx, client, session)
+		if err != nil {
+			if errors.Is(err, errManagedCodexThreadMissing) && !session.Input.pending() && session.Status != SessionWaiting &&
+				nowMillis()-repair.SendingAt >= 15000 {
+				return session, "", repairManual
+			}
+			return session, "", ""
+		}
+		observed := codex.planningObservation(thread, session)
+		for _, turn := range thread.Turns {
+			if turnHasPrompt(turn, repair.marker()) {
+				return *observed, turn.ID, repairSent
+			}
+		}
+		if !finishedSession(*observed) || nowMillis()-repair.SendingAt < 15000 {
+			return *observed, "", ""
+		}
+		if (thread.Status.Type == "idle" || thread.Status.Type == "notLoaded") &&
+			len(thread.Turns) > 0 && repair.WorkerTurn != "" && thread.Turns[len(thread.Turns)-1].ID == repair.WorkerTurn {
+			// The saved transcript still ends at the result being repaired.
+			// replyTurn resumes this same thread before sending the queued feedback.
+			return *observed, "", repairQueued
+		}
+		return *observed, "", repairManual
+	}
+	details, err := provider.Details(ctx, session)
+	if err != nil || details.Session.ID != session.ID {
+		return session, "", ""
+	}
+	for _, entry := range details.Activity {
+		if entry.Kind == "user" && strings.HasPrefix(entry.Text, repair.marker()+"\n") {
+			return details.Session, "", repairSent
+		}
+	}
+	if finishedSession(details.Session) {
+		return details.Session, "", repairManual
+	}
+	return details.Session, "", ""
 }
 
 func (e *Engine) prepareApprovalRepair(ctx context.Context, key, repairID string) (resultPreparation, error) {

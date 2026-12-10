@@ -777,29 +777,34 @@ func (c *Codex) Reply(ctx context.Context, session Session, reply Reply) error {
 		c.eventsMu.Unlock()
 		return nil
 	}
+	_, err := c.replyTurn(ctx, session, reply)
+	return err
+}
+
+func (c *Codex) replyTurn(ctx context.Context, session Session, reply Reply) (string, error) {
 	if !session.Owned {
-		return errors.New("reply in the original Codex session")
+		return "", errors.New("reply in the original Codex session")
 	}
 	if strings.TrimSpace(reply.Text) == "" {
-		return errors.New("enter a follow-up message")
+		return "", errors.New("enter a follow-up message")
 	}
 	if err := c.checkTurn(ctx, session.CWD); err != nil {
-		return err
+		return "", err
 	}
 	client, err := c.connected(ctx)
 	if err != nil {
-		return err
+		return "", err
 	}
 	approvals := c.projectApprovals(ctx, client, reply.project)
 	if err := c.resumeThread(ctx, client, session, approvals); err != nil {
-		return err
+		return "", err
 	}
-	_, err = c.startTurn(ctx, client, session, reply, approvals)
+	nativeID, err := c.startTurn(ctx, client, session, reply, approvals)
 	var rejected *rpcError
 	if reply.beforeTurn != nil && errors.As(err, &rejected) && quotaMessage(err.Error()) {
-		return &HoldError{Kind: "quota", Reason: "Codex subscription usage limit reached"}
+		return "", &HoldError{Kind: "quota", Reason: "Codex subscription usage limit reached"}
 	}
-	return err
+	return nativeID, err
 }
 
 func (c *Codex) resumeThread(ctx context.Context, client *rpcSocket, session Session, approvals codexApprovals) error {

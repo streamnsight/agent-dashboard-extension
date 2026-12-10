@@ -100,7 +100,7 @@ func (e *Engine) syncReviewPolicy(ctx context.Context, update reviewPolicyUpdate
 	})
 	if err == nil && (reviewChanged || update.ProjectAgentLimitDefault != nil) {
 		if reviewChanged {
-			e.reviewPolicyChanged.Store(true)
+			e.reviewWorkRequested.Store(true)
 		}
 		e.Signal()
 	}

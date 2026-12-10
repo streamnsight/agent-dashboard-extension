@@ -172,6 +172,10 @@ func prepareReviewIntegration(ctx context.Context, project Project, commit, requ
 }
 
 func advanceIntegration(ctx context.Context, project Project, branch, head, result, checkout string) error {
+	return advanceReviewIntegration(ctx, project, branch, head, result, checkout, nil)
+}
+
+func advanceReviewIntegration(ctx context.Context, project Project, branch, head, result, checkout string, journal *integrationJournal) (err error) {
 	changed := changedProjectResult("The integration branch or checkout changed during approval. A fresh review is required.")
 	ref := "refs/heads/" + branch
 	current, err := integrationHead(ctx, project)
@@ -179,15 +183,44 @@ func advanceIntegration(ctx context.Context, project Project, branch, head, resu
 		return changed
 	}
 	if current == result {
-		return nil
+		return confirmAppliedIntegration(ctx, project, branch, checkout, head, result)
 	}
 	if path, err := integrationCheckout(ctx, project.Path, ref); err != nil || path != checkout || current != head {
 		return changed
 	}
-	if checkout != "" {
-		return fastForwardIntegrationCheckout(ctx, checkout, ref, head, result, changed)
+	if journal != nil {
+		found, err := journal.load()
+		if err != nil {
+			return err
+		}
+		if !found {
+			if err := journal.save(""); err != nil {
+				return err
+			}
+		}
+		defer func() {
+			if journal.Phase == "" || journal.Phase == integrationPublished {
+				cleanup := journal.cleanup(context.WithoutCancel(ctx), project.Path)
+				if cleanup == nil && journal.Phase == "" {
+					cleanup = journal.discard()
+				}
+				err = errors.Join(err, cleanup)
+			}
+		}()
+		if found {
+			if journal.Phase != integrationPrepared || journal.Checkout == "" {
+				return errors.New("finish recovering the saved Git integration before continuing")
+			}
+			return journal.recoverIndex(ctx, true)
+		}
 	}
-	err = advanceIntegrationWithoutCheckout(ctx, project.Path, branch, ref, head, result, changed)
+	if checkout != "" {
+		return fastForwardIntegrationCheckout(ctx, checkout, ref, head, result, changed, journal)
+	}
+	err = advanceIntegrationWithoutCheckout(ctx, project.Path, branch, ref, head, result, changed, journal)
+	if journal != nil {
+		return err
+	}
 	if latest, headErr := integrationHead(ctx, project); headErr == nil && latest == result {
 		return nil
 	} else if headErr != nil || latest != head || err == nil {

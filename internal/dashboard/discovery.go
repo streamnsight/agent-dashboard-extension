@@ -165,6 +165,11 @@ func recordObservation(state *State, session Session, projectID string) error {
 	taskID := session.TaskID
 	session.TaskID = ""
 	for _, project := range state.Projects {
+		if session.Agent == CodexAgent && project.ownsReviewer(session.ID) {
+			session.Managed, session.Owned = true, true
+			state.Sessions[key] = &session
+			return nil
+		}
 		if project.PlanningAgent == session.Agent && project.PlanningSession == session.ID {
 			state.Sessions[key] = &session
 			return nil
@@ -360,6 +365,9 @@ func updateRunFromSession(state *State, task *Task, run *Run, session Session) {
 		}
 	}
 	if repair != nil && (observed == SessionDone || observed == SessionIdle || observed == SessionFailed) {
+		if repair.State == repairSent && repair.NativeTurn != "" && (session.TurnID == "" || session.TurnID == repair.WorkerTurn) {
+			return // A poll of the result being repaired cannot complete the repair turn.
+		}
 		if repair.State == repairSent || (repair.State == repairManual &&
 			(run.Phase == phaseActive || run.Phase == phaseWaiting || session.Updated > repair.SessionUpdated)) {
 			repair.State = repairFinished
@@ -368,7 +376,7 @@ func updateRunFromSession(state *State, task *Task, run *Run, session Session) {
 	}
 	if repair != nil && (repair.State == repairQueued || repair.State == repairSending || repair.State == repairManual) &&
 		observed != SessionActive && observed != SessionWaiting {
-		run.Phase, task.Status, task.ReviewKind, task.Reason = phaseReview, Review, "repair", repair.Failure.Message
+		run.Phase, task.Status, task.ReviewKind, task.Reason = phaseReview, repair.lane(), "repair", repair.Failure.Message
 		return
 	}
 	phase, status, kind, reason := run.Phase, task.Status, task.ReviewKind, task.Reason

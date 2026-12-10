@@ -227,7 +227,7 @@ cat
 			defer cancel()
 			review := &projectReview{TargetBranch: "pilot", TargetCommit: target, PreparedCommit: candidate,
 				Commit: candidate, Report: &projectReviewReport{Decision: "integrate", Commit: candidate}}
-			apply, err := prepareVerifiedReviewIntegration(ctx, project, review, target)
+			integration, err := prepareVerifiedReviewIntegration(ctx, project, review, target)
 			must(t, err)
 			switched := make(chan struct{})
 			var switchErr error
@@ -256,7 +256,7 @@ cat
 			if owner, err := integrationCheckout(ctx, repo, "refs/heads/pilot"); err != nil || owner != "" {
 				t.Fatalf("target should still appear unchecked out during the switch: %q, %v", owner, err)
 			}
-			if err := apply(); err == nil || !strings.Contains(err.Error(), "Finish the other Git operation") {
+			if err := integration.apply(nil); err == nil || !strings.Contains(err.Error(), "Finish the other Git operation") {
 				t.Fatalf("expected a hold for the in-flight switch: %v", err)
 			}
 			must(t, os.WriteFile(release, nil, 0o600))

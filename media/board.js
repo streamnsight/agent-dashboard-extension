@@ -374,6 +374,11 @@ root.addEventListener('lostpointercapture', event => {
 });
 window.addEventListener('resize', fitLanes);
 
+const reviewStageLabels = {
+  queued: 'Waiting for reviewer', checking: 'Checking result', conflict: 'Repairing merge conflict',
+  integration: 'Verified result', changes: 'Changes requested', decision: 'Needs a decision'
+};
+
 function card(task, project) {
   const result = node('article', 'card');
   const run = state.runs[task.runId];
@@ -381,9 +386,11 @@ function card(task, project) {
   const openDetails = () => send('details', { taskKey: task.key });
   const openSession = () => send('session', { taskKey: task.key });
   const question = task.status === 'in_progress' && state.sessions[`${run?.agent}:${run?.sessionId}`]?.input?.question;
+  const reviewStage = state.reviewStage?.[task.key];
   const meta = node('div', 'card-meta');
   meta.append(node('span', 'task-id', task.spec.id));
-  if (question) meta.append(node('span', 'needs-input', 'Needs input'));
+  if (reviewStageLabels[reviewStage]) meta.append(node('span', reviewStage === 'decision' ? 'needs-input' : '', reviewStageLabels[reviewStage]));
+  else if (question) meta.append(node('span', 'needs-input', 'Needs input'));
   if (task.source === 'imported') meta.append(node('span', '', 'Discovered'));
   const usage = usageSummary([task]);
   if (usage.tokens !== undefined) meta.append(node('span', '', `${usage.tokens.toLocaleString()} tokens`));
@@ -403,7 +410,12 @@ function card(task, project) {
   if (state.reviewInPlanning?.[task.key]) {
     footer.append(button('Open Planning Chat', () => send('planning', { projectId: task.projectId }), 'text-button'));
   }
-  if (opensProject && (run?.sessionId || task.reviewKind === 'trust')) {
+  if (state.reviewerSessions?.[task.key]) {
+    footer.append(button('Open Review Session', () => send('reviewSession', { taskKey: task.key }), 'text-button'));
+  }
+  if (run?.sessionId && reviewStage === 'changes') {
+    footer.append(button('Open Worker Session', () => send('session', { taskKey: task.key, terminal: run.agent === 'codex' }), 'text-button'));
+  } else if (opensProject && (run?.sessionId || task.reviewKind === 'trust')) {
     footer.append(button('Open Session', openSession, 'text-button'));
   }
   footer.append(button(task.status === 'review' ? 'Review' : 'Details', openDetails, 'text-button'));
@@ -664,7 +676,7 @@ function appendRepair(body, task, run, repair) {
   const failure = repair.failure;
   let label = 'Git approval repair';
   if (failure.kind === 'verification') label = 'Verification repair';
-  if (failure.operation === 'Project agent review') label = 'Requested changes';
+  if (failure.operation === 'Project agent review') label = 'Changes requested';
   section.append(node('summary', '', label));
   section.append(node('p', 'preserve', [failure.operation, failure.message, failure.output].filter(Boolean).join('\n')),
     node('p', 'preserve', `Task branch ${run.branch} at ${failure.sourceCommit}\nIntegration target ${failure.targetBranch} at ${failure.targetCommit}`));
@@ -688,7 +700,8 @@ function renderDetails(task, run, details) {
   const automaticReview = state?.automaticReview?.[task.key];
   const openPlanning = state?.reviewInPlanning?.[task.key];
   const reviewer = state?.reviewerSessions?.[task.key];
-  const raw = JSON.stringify([task, run, details, attempts, previous, boardReason, automaticReview, openPlanning, reviewer]);
+  const stage = reviewStageLabels[state?.reviewStage?.[task.key]];
+  const raw = JSON.stringify([task, run, details, attempts, previous, boardReason, automaticReview, openPlanning, reviewer, stage]);
   if (overlay === 'details' && raw === lastDetails) return;
   const draft = new Map(Array.from(drawer.querySelectorAll('[data-draft]'))
     .filter(input => !input.hasAttribute('data-handoff') || input.value !== input.defaultValue)
@@ -698,7 +711,7 @@ function renderDetails(task, run, details) {
   const scroll = drawer.querySelector('.drawer-body')?.scrollTop || 0;
   const historyOpen = drawer.querySelector('.previous-results')?.open || false;
   lastDetails = raw;
-  const body = showDrawer(task.spec.title, 'details', `${task.spec.id} · ${statusName(task.status)}`);
+  const body = showDrawer(task.spec.title, 'details', [task.spec.id, statusName(task.status), stage].filter(Boolean).join(' · '));
   const reason = details?.importedReview ? details.importedReview.blocker :
     boardReason || (task.reviewKind === 'final' && run?.completionIssue) || (task.status === 'todo' && task.spec.hold) || task.reason;
   if (reason) body.append(node('p', 'review-reason', reason));
@@ -768,6 +781,10 @@ function renderDetails(task, run, details) {
   if (task.status === 'review' && ['final', 'interrupted'].includes(task.reviewKind) && !live && !details?.requests?.length &&
       !reviewPending && !automaticReview) {
     appendApproval(body, task, run, details);
+  }
+  if (details?.reviewerRequests?.length) {
+    body.append(node('h3', '', 'Reviewer requests'));
+    for (const request of details.reviewerRequests) body.append(requestBlock(task, request, details.reviewerSession));
   }
   if (details?.requests?.length) {
     body.append(node('h3', '', 'Pending requests'));
@@ -855,7 +872,8 @@ function appendApproval(body, task, run, details) {
   body.append(form);
 }
 
-function requestBlock(task, request) {
+function requestBlock(task, request, reviewerSession) {
+  const reply = answer => send('reply', { taskKey: task.key, reviewerSession, reply: { requestId: request.id, ...answer } });
   const block = node('div', 'request');
   block.append(node('p', 'preserve', request.text));
   if (request.type === 'approval') {
@@ -863,7 +881,7 @@ function requestBlock(task, request) {
     const labels = { accept: 'Approve Once', decline: 'Decline', cancel: 'Cancel' };
     for (const decision of request.decisions || Object.keys(labels)) {
       if (Object.hasOwn(labels, decision)) {
-        actions.append(button(labels[decision], () => send('reply', { taskKey: task.key, reply: { requestId: request.id, decision } }), decision === 'accept' ? 'primary' : ''));
+        actions.append(button(labels[decision], () => reply({ decision }), decision === 'accept' ? 'primary' : ''));
       }
     }
     block.append(actions);
@@ -875,12 +893,12 @@ function requestBlock(task, request) {
     field.dataset.draft = `${task.key}/${request.id}`;
     label.append(field);
     const actions = node('div', 'actions');
-    const cancel = button('Cancel Question', () => send('reply', { taskKey: task.key, reply: { requestId: request.id, decision: 'cancel' } }));
+    const cancel = button('Cancel Question', () => reply({ decision: 'cancel' }));
     actions.append(node('button', 'primary', 'Send Reply'), cancel);
     form.append(label, actions);
     form.addEventListener('submit', event => {
       event.preventDefault();
-      if (field.value.trim()) send('reply', { taskKey: task.key, reply: { requestId: request.id, text: field.value.trim() } });
+      if (field.value.trim()) reply({ text: field.value.trim() });
     });
     block.append(form);
   } else if (request.type === 'question') {
@@ -921,7 +939,7 @@ function requestBlock(task, request) {
     form.addEventListener('submit', event => {
       event.preventDefault();
       const answers = Object.fromEntries([...fields].map(([id, field]) => [id, [field.value]]));
-      send('reply', { taskKey: task.key, reply: { requestId: request.id, answers } });
+      reply({ answers });
     });
     block.append(form);
   }
