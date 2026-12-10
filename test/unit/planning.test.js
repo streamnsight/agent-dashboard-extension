@@ -167,6 +167,43 @@ test('Global Board task details wait for the matching Project Board to load', as
   assert.equal(messages.some(message => message.key === otherTask.key), false);
 });
 
+test('Claude board and Planning Chat opens route the exact session to its worktree', async () => {
+  const { dashboard, project, calls } = planningWindow();
+  const cwd = path.dirname(project.path);
+  const session = { agent: 'claude', id: 'original', cwd, status: 'idle' };
+  Object.assign(project, { planningAgent: session.agent, planningSession: session.id });
+  const originalCall = dashboard.runner.call;
+  dashboard.runner.call = async (method, params) => {
+    if (method === 'planning') return session;
+    if (method === 'board') return { projects: { [project.id]: project }, sessions: { 'claude:original': session } };
+    return originalCall(method, params);
+  };
+  dashboard.projectWindowRoot = async () => project.path;
+  dashboard.openFolder = async directory => assert.equal(directory, cwd);
+  const requests = [];
+  dashboard.runner.queueWindowOpen = async (kind, root, request) => {
+    assert.equal(kind, 'claude-session');
+    assert.equal(root, cwd);
+    requests.push(request);
+  };
+  for (const projectId of ['', project.id]) {
+    await dashboard.openNativeSession({ projectId, panel: { viewColumn: 1 } }, {}, session, {});
+  }
+  await dashboard.planning(project);
+  assert.deepEqual(requests.map(request => [request.id, request.planningProjectId]), [
+    [session.id, undefined], [session.id, undefined], [session.id, project.id]
+  ]);
+  assert.equal(calls.some(([name]) => name === 'terminal'), false);
+  dashboard.runner.takeWindowOpen = async () => requests.shift();
+  dashboard.sessions.open = async (selected, runtime, options) => {
+    assert.deepEqual(selected, session);
+    calls.push(['claude', selected.id, options.terminal]);
+    return true;
+  };
+  while (requests.length) await dashboard.resumeWindowOpen('claude-session', cwd);
+  assert.equal(calls.filter(([name]) => name === 'claude').length, 3);
+});
+
 test('a selected window reload reopens the exact pin when the sidebar bridge is ready', async t => {
   for (const [name, workspaceFile] of [['bare folder', undefined], ['single-folder .code-workspace', 'Project.code-workspace']]) {
     await t.test(name, async () => {

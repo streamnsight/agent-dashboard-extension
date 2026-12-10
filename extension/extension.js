@@ -18,7 +18,7 @@ const reviewedPatchScheme = 'agent-dashboard-review';
 const reviewSetting = 'agentDashboard.requireReviewOfFinishedWork';
 const agentLimitSetting = 'agentDashboard.maximumConcurrentProjectAgents';
 const projectPreferenceSettings = [reviewSetting, agentLimitSetting];
-const windowOpenKinds = ['project-settings', 'planning', 'board'];
+const windowOpenKinds = ['project-settings', 'planning', 'board', 'claude-session'];
 const projectSettingsSearch = setting => ({ query: `@id:${setting}` });
 const agents = [{ label: 'Codex', id: 'codex' }, { label: 'Claude Code', id: 'claude' }];
 
@@ -568,6 +568,7 @@ class Dashboard {
       const project = await this.resolveRegisteredProject(root, request.projectId);
       return this.showProjectBoard(project, request.taskKey);
     }
+    if (kind === 'claude-session') return this.resumeClaudeSession(root, request);
     await this.showPlanning({ path: root }, request);
   }
 
@@ -684,11 +685,12 @@ class Dashboard {
         if (opened) return this.planningOpened(session, true, draftRequest);
         if (codexBundle) return this.reconnectPlanningSidebar(project, request, runtime);
       }
-      const opened = await this.sessions.open(session, runtime, {
-        planning: true, terminal, projectPath: project.path, planningInstructions: instructions,
-        onLaunchFailure: session.agent === 'codex' ? reason => this.guard(() => this.planningLaunchError(reason, retry)) : undefined
-      });
-      this.planningOpened(session, opened, draftRequest);
+      const options = { planning: true, terminal, planningInstructions: instructions };
+      const opened = session.agent === 'claude'
+        ? await this.openClaudeSession(session, runtime, { ...options, planningProjectId: project.id, draft: Boolean(draftRequest) })
+        : await this.sessions.open(session, runtime, { ...options,
+          onLaunchFailure: reason => this.guard(() => this.planningLaunchError(reason, retry)) });
+      if (opened !== undefined) this.planningOpened(session, opened, draftRequest);
     } catch (error) {
       return this.planningLaunchError(error.message, retry);
     }
@@ -904,18 +906,49 @@ class Dashboard {
     const run = connection.state?.runs[task.runId];
     const session = run?.sessionId && connection.state.sessions[`${run.agent}:${run.sessionId}`];
     const runtime = await this.runner.health();
-    if (await this.openNativeSession(connection, task, session, runtime, terminal)) return;
+    if (await this.openNativeSession(connection, task, session, runtime, terminal) !== false) return;
     if (run && task.reviewKind === 'trust' && runtime) return this.sessions.trust(run, runtime);
     return this.showDetails(connection, task.key);
   }
 
   async openNativeSession(connection, task, session, runtime, terminal = false) {
-    const run = connection.state?.runs[task.runId];
-    const projectPath = run?.imported ? connection.state?.projects[task.projectId]?.path : undefined;
-    return session && runtime && this.sessions.open(session, runtime, {
-      terminal, card: true, projectPath, boardColumn: connection.panel.viewColumn,
+    if (!session || !runtime) return false;
+    if (session.agent === 'claude') {
+      return this.openClaudeSession(session, runtime, { terminal, boardColumn: connection.panel.viewColumn });
+    }
+    return this.sessions.open(session, runtime, {
+      terminal, card: true,
       watchCodex: () => this.runner.call('watchCodex', { taskKey: task.key })
     });
+  }
+
+  async openClaudeSession(session, runtime, options) {
+    const cwd = session.cwd && path.isAbsolute(session.cwd) && await fs.realpath(session.cwd).catch(() => undefined);
+    if (!cwd || !await fs.stat(cwd).then(info => info.isDirectory(), () => false)) {
+      throw new Error(`Restore the original Claude Code working directory${session.cwd ? ` (${session.cwd})` : ''}, then reopen session ${session.id}.`);
+    }
+    if (await this.projectWindowRoot() === cwd) return this.sessions.open({ ...session, cwd }, runtime, options);
+    await this.runner.queueWindowOpen('claude-session', cwd, {
+      id: session.id, terminal: options.terminal,
+      planningProjectId: options.planningProjectId, draft: options.draft
+    });
+    await this.openFolder(cwd);
+  }
+
+  async resumeClaudeSession(root, request) {
+    const runtime = await this.runner.health();
+    if (!runtime) throw new Error('Start the runner, then reopen the Claude Code session.');
+    const { sessions, projects } = await this.runner.call('board');
+    const session = sessions[`claude:${request.id}`] || Object.values(sessions).find(candidate =>
+      candidate.agent === 'claude' && candidate.launcher === 'claude-background' && candidate.token === request.id);
+    if (!session?.cwd || await fs.realpath(session.cwd).catch(() => undefined) !== root) {
+      throw new Error(`Claude Code session ${request.id} is unavailable in this folder. Reopen it from the board.`);
+    }
+    if (request.planningProjectId && projects[request.planningProjectId]?.planningSession !== session.id) {
+      throw new Error('The Planning Chat pin changed. Reopen Planning Chat from the board.');
+    }
+    const opened = await this.sessions.open({ ...session, cwd: root }, runtime, { terminal: request.terminal });
+    if (opened && request.draft) this.planningOpened(session, true, true);
   }
 
   async openOriginatingChat(connection, task) {
@@ -924,7 +957,7 @@ class Dashboard {
     const projectPath = connection.state.projects[task.projectId]?.path;
     const session = connection.state.sessions[`codex:${id}`] || { id, agent: 'codex', cwd: projectPath, status: 'unknown' };
     const runtime = await this.runner.health();
-    if (runtime && await this.sessions.open(session, runtime, { planning: true, projectPath }).catch(() => false)) return;
+    if (runtime && await this.sessions.open(session, runtime, { planning: true }).catch(() => false)) return;
     void vscode.window.showInformationMessage(`Open originating Codex chat ${id} in its original client${session.cwd ? ` in ${session.cwd}` : ''}.`);
   }
 

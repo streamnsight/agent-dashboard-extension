@@ -49,6 +49,11 @@ async function run() {
     console.log('Both boards reopened the pinned Codex Planning Chat after a terminal launch failure');
     return;
   }
+  if (scope === 'claudeSessions') {
+    await vscode.commands.executeCommand('agentDashboard.startRunner');
+    await require('./claude-sessions').verifyClaudeSessions(runner, first, process.env.AGENT_DASHBOARD_TEST_WORKTREE);
+    return;
+  }
   if (scope === 'packageSmoke') {
     await verifyPackageSmoke(runner, first, extension.packageJSON.version,
       JSON.parse(process.env.AGENT_DASHBOARD_TEST_PACKAGE_UPGRADE), process.env.AGENT_DASHBOARD_TEST_UPGRADE_STATE);

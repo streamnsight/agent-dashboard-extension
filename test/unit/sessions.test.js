@@ -5,6 +5,8 @@
 
 const assert = require('node:assert/strict');
 const { readFileSync } = require('node:fs');
+const fs = require('node:fs/promises');
+const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
 const { compileFunction } = require('node:vm');
@@ -176,85 +178,93 @@ test('managed task cards open the exact thread only when this window shares its 
   ]);
 });
 
-test('the same Claude terminal stays open when inventory reports the full session ID', async () => {
-  const launches = [];
-  let reveals = 0;
+const claudeId = 'f0f95163-c4e9-4d9d-96c6-9de763817689';
+const claudeRuntime = { claude: '/bin/claude' };
+
+async function claudeWindow(t, { installed = true, history = true, choice, failLink = false, longDirectory = false } = {}) {
+  const config = await fs.mkdtemp(path.join(os.tmpdir(), 'dashboard-claude-'));
+  t.after(() => fs.rm(config, { force: true, recursive: true }));
+  const root = await fs.realpath(config);
+  const cwd = longDirectory ? path.join(root, 'checkout', 'worktree'.repeat(28)) : root;
+  if (history) {
+    const bucket = cwd.replace(/[^a-zA-Z0-9]/g, '-');
+    const directory = path.join(config, 'projects', longDirectory ? `${bucket.slice(0, 200)}-hash` : bucket);
+    await fs.mkdir(directory, { recursive: true });
+    await fs.writeFile(path.join(directory, `${claudeId}.jsonl`), '{"type":"user"}\n');
+  }
+  const terminals = [], calls = [];
   const vscode = {
     window: {
+      terminals,
+      tabGroups: { activeTabGroup: { viewColumn: 1 } },
       onDidCloseTerminal: () => ({ dispose() {} }),
+      async showWarningMessage(...args) { calls.push(['warning', ...args]); return choice; },
       createTerminal(options) {
-        launches.push(options.shellArgs);
-        return { show: () => reveals++ };
+        calls.push(['terminal', options.cwd, options.shellArgs]);
+        const terminal = { creationOptions: options, show: () => calls.push(['show']) };
+        terminals.push(terminal);
+        return terminal;
       }
     },
-    workspace: {},
+    workspace: { getConfiguration: () => ({ get: () => [{ name: 'CLAUDE_CONFIG_DIR', value: config }] }) },
+    extensions: { getExtension: id => id === 'anthropic.claude-code' && installed },
+    commands: { async executeCommand(...args) { calls.push(args); if (failLink && args[0] === 'vscode.open') throw new Error('handler failed'); } },
+    Uri: { parse: uri => uri },
+    env: { uriScheme: 'vscode-insiders', asExternalUri: async uri => `${uri}&windowId=3` },
     ViewColumn: { Beside: -2 }
   };
-  const launcher = createLauncher(vscode);
-  const job = { id: '0b94fdbb', token: '0b94fdbb', agent: 'claude', launcher: 'claude-background', status: 'active' };
-  await launcher.open(job, { claude: 'claude' });
-  await launcher.open({ ...job, id: 'native-session-uuid' }, { claude: 'claude' });
-  assert.deepEqual(launches, [['attach', '0b94fdbb']]);
-  assert.equal(reveals, 2);
+  return { launcher: createLauncher(vscode), chat: { id: claudeId, agent: 'claude', cwd, status: 'idle' }, calls, terminals };
+}
+
+test('Claude saved sessions and stopped managed jobs open by full ID in the native chat', async t => {
+  const { launcher, chat, calls } = await claudeWindow(t);
+  for (const session of [chat, { ...chat, launcher: 'claude-background', status: 'done', managed: true, token: 'f0f95163' }]) {
+    assert.equal(await launcher.open(session, claudeRuntime), true);
+  }
+  assert.deepEqual(calls, Array(2).fill(['vscode.open', `vscode-insiders://anthropic.claude-code/open?session=${claudeId}&windowId=3`]));
 });
 
-test('Claude live foreground chats open only in their owning editor context', async () => {
-  const id = 'f0f95163-c4e9-4d9d-96c6-9de763817689';
-  const requests = [];
-  const vscode = {
-    window: { onDidCloseTerminal: () => ({ dispose() {} }) },
-    workspace: { workspaceFolders: [{ uri: { scheme: 'file', fsPath: '/workspace/project' } }] },
-    extensions: { getExtension: () => ({ packageJSON: { version: '2.1.337' } }) },
-    Uri: { parse: uri => uri },
-    env: {
-      uriScheme: 'vscode',
-      asExternalUri: async uri => uri,
-      openExternal: async uri => { requests.push(uri); return true; }
-    }
-  };
-  const launcher = createLauncher(vscode);
-  const chat = { id, agent: 'claude', status: 'active', cwd: '/workspace/project' };
-  assert.equal(await launcher.open({ ...chat, launcher: 'claude-interactive' }, {}), false);
-  assert.equal(await launcher.open({ ...chat, launcher: 'claude-vscode', cwd: '/workspace/other' }, {}), false);
-  assert.equal(await launcher.open({ ...chat, launcher: 'claude-vscode' }, {}), true);
-  assert.deepEqual(requests, [`vscode://anthropic.claude-code/open?session=${id}`]);
+test('a saved Claude session in a long worktree path opens with the original ID', async t => {
+  const { launcher, chat, calls } = await claudeWindow(t, { longDirectory: true });
+  assert.equal(await launcher.open(chat, claudeRuntime), true);
+  assert.deepEqual(calls, [['vscode.open', `vscode-insiders://anthropic.claude-code/open?session=${claudeId}&windowId=3`]]);
 });
 
-test('a saved Claude worktree chat opens beside the board when the native extension supports it', async t => {
-  const id = 'f0f95163-c4e9-4d9d-96c6-9de763817689';
-  const chat = { id, agent: 'claude', launcher: 'claude-interactive', status: 'idle', cwd: '/runner/project-worktree' };
-  for (const { version, projectPath, native } of [
-    { version: '2.1.300', projectPath: '/workspace/project', native: true },
-    { version: '2.1.299', projectPath: '/workspace/project', native: false },
-    { version: '2.1.337', projectPath: '/workspace/other', native: false }
-  ]) {
-    await t.test(`${version} in ${projectPath}`, async () => {
-      const calls = [];
-      const vscode = {
-        window: {
-          tabGroups: { activeTabGroup: { viewColumn: 1 } },
-          onDidCloseTerminal: () => ({ dispose() {} }),
-          createTerminal(options) {
-            calls.push(options.shellArgs);
-            return { show() {} };
-          }
-        },
-        workspace: { workspaceFolders: [{ uri: { scheme: 'file', fsPath: '/workspace/project' } }] },
-        extensions: { getExtension: () => ({ packageJSON: { version } }) },
-        commands: { executeCommand: async command => { calls.push(command); } },
-        ViewColumn: { One: 1, Beside: -2 },
-        Uri: { parse: uri => uri },
-        env: {
-          uriScheme: 'vscode',
-          asExternalUri: async uri => uri,
-          openExternal: async uri => { calls.push(uri); return true; }
-        }
-      };
-      const launcher = createLauncher(vscode);
-      assert.equal(await launcher.open(chat, { claude: 'claude' }, { projectPath, boardColumn: 1 }), true);
-      assert.deepEqual(calls, native
-        ? ['workbench.action.focusSecondEditorGroup', `vscode://anthropic.claude-code/open?session=${id}`]
-        : [['--resume', id, '--permission-mode', 'manual']]);
-    });
+test('a live Agent View job only attaches after the terminal choice, with the original token after UUID discovery', async t => {
+  const { launcher, chat, calls } = await claudeWindow(t, { choice: 'Open in Terminal' });
+  const job = { ...chat, id: 'f0f95163', launcher: 'claude-background', token: 'f0f95163', status: 'waiting', managed: true };
+  assert.equal(await launcher.open(job, claudeRuntime), true);
+  assert.equal(await launcher.open({ ...job, id: claudeId, status: 'done', pid: 123 }, claudeRuntime), true);
+  assert.match(calls[0][1], /live Agent View job/);
+  assert.deepEqual(calls.slice(1), [['terminal', chat.cwd, ['attach', job.token]], ['show'], ['show']]);
+});
+
+test('a live foreground terminal keeps its request, and a live Claude editor chat uses its exact saved ID', async t => {
+  const { launcher, chat, calls } = await claudeWindow(t, { choice: 'Open in Terminal' });
+  assert.equal(await launcher.open({ ...chat, launcher: 'claude-interactive', pid: 123 }, claudeRuntime, { terminal: true }), undefined);
+  assert.match(calls[0][1], /original Claude Code terminal/);
+  assert.equal(calls[0].length, 2);
+  assert.equal(await launcher.open({ ...chat, launcher: 'claude-vscode', status: 'waiting' }, claudeRuntime), true);
+  assert.deepEqual(calls[1], ['vscode.open', `vscode-insiders://anthropic.claude-code/open?session=${claudeId}&windowId=3`]);
+});
+
+test('a new Claude Planning Chat requires consent and starts with the pinned ID and instructions', async t => {
+  const { launcher, chat, calls } = await claudeWindow(t);
+  const planned = { ...chat, launcher: 'claude-new' };
+  const options = { planning: true, planningInstructions: 'Use the project plan.' };
+  assert.equal(await launcher.open(planned, claudeRuntime, options), undefined);
+  assert.match(calls[0][1], /assigns its own ID/);
+  assert.deepEqual(calls[0].slice(2), ['Open in Terminal']);
+  assert.equal(calls.length, 1);
+  assert.equal(await launcher.open(planned, claudeRuntime, { ...options, terminal: true }), true);
+  assert.deepEqual(calls[1], ['terminal', chat.cwd, ['--session-id', claudeId, '--permission-mode', 'manual', '--append-system-prompt', options.planningInstructions]]);
+});
+
+test('missing extension, missing history and rejected native links offer exact terminal resume', async t => {
+  for (const [settings, explanation] of [[{ installed: false }, /Install or enable/], [{ history: false }, /saved history/], [{ failLink: true }, /could not open/]]) {
+    const { launcher, chat, calls } = await claudeWindow(t, { ...settings, choice: 'Open in Terminal' });
+    assert.equal(await launcher.open(chat, claudeRuntime), true);
+    assert.match(calls.find(([type]) => type === 'warning')[1], explanation);
+    assert.deepEqual(calls.find(([type]) => type === 'terminal'), ['terminal', chat.cwd, ['--resume', claudeId, '--permission-mode', 'manual']]);
   }
 });

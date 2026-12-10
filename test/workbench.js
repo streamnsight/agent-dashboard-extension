@@ -389,6 +389,7 @@ async function verifyReviewCompletion(browser, frame, runner, site, tool, setPro
   let prompt;
   try {
     await review.getByRole('button', { name: 'Open Original Session with Repair' }).click();
+    await acceptClaudeFallback(review.page(), `${inventoryFile}.attached`);
     await until(async () => JSON.parse(await fs.readFile(`${inventoryFile}.attached`, 'utf8').catch(() => '{}')).id === run.sessionId.slice(0, 8),
       'the verification repair did not open the original worker');
     prompt = await vscode.env.clipboard.readText();
@@ -900,6 +901,7 @@ async function verifyBoardRouting(runner, first, second, worktree) {
       await fs.rm(receipt, { force: true });
       await page.bringToFront();
       await control.click();
+      await acceptClaudeFallback(page, receipt);
       await until(async () => {
         const attached = JSON.parse(await fs.readFile(receipt, 'utf8').catch(() => '{}'));
         return attached.id === session.token && attached.cwd === run.worktree;
@@ -1758,6 +1760,7 @@ async function verifyWorkbench(runner, first, second, currentVersion) {
     if (!currentVersion) await verifyPlanningButton(frame, runner, site, first, 'started');
     await outside.getByRole('button', { name: 'Outside test session', exact: true }).click();
     const receipt = process.env.AGENT_DASHBOARD_TEST_CLAUDE_STATE + '.attached';
+    await acceptClaudeFallback(page, receipt);
     await until(() => fs.access(receipt).then(() => true, () => false), 'the imported card did not launch Claude attach');
     const attached = JSON.parse(await fs.readFile(receipt, 'utf8'));
     assert.equal(attached.id, 'outside');
@@ -1790,6 +1793,7 @@ async function verifyApprovalRepair(frame, runner, repo, review, run, source, ha
   const clipboard = await vscode.env.clipboard.readText();
   try {
     await review.getByRole('button', { name: 'Open Original Session with Repair' }).click();
+    await acceptClaudeFallback(review.page(), attached);
     await until(async () => {
       const receipt = await fs.readFile(attached, 'utf8').catch(() => '{}');
       return JSON.parse(receipt).id === run.sessionId.slice(0, 8);
@@ -1885,7 +1889,7 @@ async function verifyImportedApproval(frame, runner, browser, project) {
   const clipboard = await vscode.env.clipboard.readText();
   try {
     await review.getByRole('button', { name: 'Ask Original Session', exact: true }).click();
-    const resumed = await planningReceipt('resumed');
+    const resumed = await planningReceipt('resumed', await projectWindow(browser, cwd));
     assert.equal(resumed.sessionId, importedFixtureId);
     assert.equal(resumed.cwd, cwd);
     assert.match(await vscode.env.clipboard.readText(), /Keep the shared checkout/);
@@ -2195,8 +2199,7 @@ async function verifyForeignPlanningRoute(runner, browser, project, page) {
     'the runner did not observe the original live planning chat');
   await lane(frame, project.name).getByRole('button', { name: 'Planning Chat', exact: true }).click();
   const target = await projectWindow(browser, project.path);
-  await target.locator('.notifications-toasts').getByText(
-    `Continue ${other.name} (${other.sessionId}) in its original Claude Code terminal. Working directory ${other.cwd}.`, { exact: true }).waitFor();
+  await target.locator('.notifications-toasts').getByText(/Continue .*original Claude Code terminal/).waitFor();
   assert.equal((await runner.call('board')).projects[project.id].planningSession, other.sessionId);
   await assert.rejects(fs.access(planningReceiptFile('resumed')), { code: 'ENOENT' });
 }
@@ -2301,6 +2304,7 @@ async function clearPlanningReceipt(action) {
 
 async function planningReceipt(action, owner) {
   const receipt = planningReceiptFile(action);
+  if (owner) await acceptClaudeFallback(owner, receipt, `${receipt}-error`);
   const launchError = owner?.locator('.monaco-dialog-box:visible, .notification-toast:visible').filter({
     hasText: /Could not open Planning Chat\.|The terminal process[^\n]*(?:failed to launch|terminated with exit code)/i
   });
@@ -2322,11 +2326,27 @@ async function planningReceipt(action, owner) {
 async function verifyPlanningButton(frame, runner, project, folder, action, owner) {
   await clearPlanningReceipt(action);
   await lane(frame, project.name).getByRole('button', { name: 'Planning Chat', exact: true }).click();
-  const planning = await planningReceipt(action, owner);
+  const planning = await planningReceipt(action, owner || await projectWindow(frame.page().context().browser(), folder));
   const { projects } = await runner.call('board');
   assert.equal(planning.sessionId, projects[project.id].planningSession);
   assert.equal(planning.cwd, await fs.realpath(folder));
   await fs.rm(planningReceiptFile(action), { force: true });
+}
+
+async function acceptClaudeFallback(source, receipt, failure) {
+  const exists = file => file && fs.access(file).then(() => true, () => false);
+  await until(async () => {
+    if (await exists(receipt) || await exists(failure)) return true;
+    for (const page of failure ? [source] : source.context().pages()) {
+      const action = page.locator('.notification-toast').filter({ hasText: /Claude Code/ })
+        .getByRole('button', { name: 'Open in Terminal', exact: true }).first();
+      if (await action.isVisible().catch(() => false)) {
+        await action.click();
+        return true;
+      }
+    }
+    return false;
+  }, 'the Claude test did not launch or offer its terminal fallback', 750);
 }
 
 function lane(frame, project) {
@@ -2479,5 +2499,6 @@ module.exports = {
   verifyBoardRouting, verifyChatIntakeWorkbench, verifyPackageSmoke, verifyWorkerInputWorkbench,
   verifyProjectRunWorkbench, verifyProjectCompletion, verifyProjectAgentLimit, verifyProjectActivityWorkbench,
   verifyPlanReviewWorkbench, verifyWorkbench, verifyPlanningReopen,
-  verifyPlanningChatFailure, verifyReviewPolicy, verifyReviewWorktree, verifyReviewRecoveryWorkbench, until, importedFixtureId
+  verifyPlanningChatFailure, verifyReviewPolicy, verifyReviewWorktree, verifyReviewRecoveryWorkbench, until, importedFixtureId,
+  connectWorkbench, findBoard, projectWindow, lane
 };

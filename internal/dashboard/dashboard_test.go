@@ -445,6 +445,7 @@ func TestClosedClaudePlanningChatFreesDispatchSlot(t *testing.T) {
 	planning, err := engine.Planning(ctx, project.ID, ClaudeAgent, "", "", false)
 	must(t, err)
 	planning.Status, planning.Launcher = SessionActive, "claude-interactive"
+	planning.PID = 1234
 	claude.add(planning)
 	must(t, engine.Settings(ctx, Settings{MaxConcurrent: 1}))
 	runCycle(t, engine)
@@ -461,7 +462,8 @@ func TestClosedClaudePlanningChatFreesDispatchSlot(t *testing.T) {
 	delete(claude.sessions, planning.ID)
 	runCycle(t, engine)
 	state := readState(t, store)
-	if claude.starts != 1 || state.Sessions[sessionKey(ClaudeAgent, planning.ID)].Status != SessionUnknown ||
+	closed := state.Sessions[sessionKey(ClaudeAgent, planning.ID)]
+	if claude.starts != 1 || closed.Status != SessionUnknown || closed.PID != 0 ||
 		state.Projects[project.ID].PlanningSession != planning.ID {
 		t.Fatal("a successful inventory without the closed chat should release its slot and preserve its pin")
 	}

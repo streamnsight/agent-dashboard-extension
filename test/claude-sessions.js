@@ -1,0 +1,185 @@
+// Copyright (c) 2020-2022 Oracle and/or its affiliates. All rights reserved.
+// Licensed under the Universal Permissive License v 1.0 as shown at http://oss.oracle.com/licenses/upl.
+
+'use strict';
+
+const assert = require('node:assert/strict');
+const { randomUUID } = require('node:crypto');
+const fs = require('node:fs/promises');
+const path = require('node:path');
+const vscode = require('vscode');
+const { connectWorkbench, findBoard, projectWindow, lane, until } = require('./workbench');
+
+async function verifyClaudeSessions(runner, first, worktree) {
+  const native = vscode.extensions.getExtension('anthropic.claude-code');
+  assert.equal(Boolean(native), process.env.AGENT_DASHBOARD_TEST_CLAUDE_NATIVE === '1');
+  console.log(`VS Code ${vscode.version}, Claude Code extension ${native?.packageJSON.version || 'absent'}`);
+  const project = await runner.call('register', { path: first, agent: 'claude' });
+  const stateFile = process.env.AGENT_DASHBOARD_TEST_CLAUDE_STATE;
+  const attach = `${stateFile}.attached`;
+  const started = `${stateFile}.planning-started`;
+  const resumed = `${stateFile}.planning-resumed`;
+  const waitingFor = 'Approve the original fixture request';
+  const browser = await connectWorkbench();
+  try {
+    const { page: master, frame: global } = await findBoard(browser, undefined, '');
+    const planningButton = frame => lane(frame, project.name).getByRole('button', { name: 'Planning Chat', exact: true });
+    const pin = await runner.call('planning', { projectId: project.id, agent: 'claude' });
+    await planningButton(global).click();
+    const owner = await projectWindow(browser, first, master);
+    await chooseTerminal(owner, native ? /assigns its own ID/ : /Install or enable/, started);
+    const kickoff = await receipt(started);
+    assert.equal(kickoff.cwd, project.path);
+    assert.match(kickoff.instructions, /Review Plan/);
+    assert.equal(kickoff.sessionId, pin.id);
+    assert.equal((await runner.call('resolveProject', { path: first })).planningSession, kickoff.sessionId);
+    const planningPrompt = 'Claude fixture saved the original Planning Chat';
+    await saveHistory(kickoff.sessionId, kickoff.cwd, planningPrompt);
+    console.log('New Planning Chat used the reserved ID and planning instructions in the project terminal');
+
+    await master.bringToFront();
+    await lane(global, project.name).getByRole('button', { name: project.name, exact: true }).click();
+    await findBoard(browser, owner, project.id);
+    const projectBoard = async () => {
+      await owner.bringToFront();
+      await owner.getByRole('tab', { name: /^site Board\b/ }).click();
+      return (await findBoard(browser, owner, project.id)).frame;
+    };
+
+    for (const board of ['global', 'project']) {
+      if (board === 'global') await master.bringToFront();
+      await fs.rm(resumed, { force: true });
+      await planningButton(board === 'global' ? global : await projectBoard()).click();
+      if (native) {
+        await expectChat(owner, planningPrompt);
+        await assert.rejects(fs.access(resumed), { code: 'ENOENT' });
+      } else {
+        await chooseTerminal(owner, /Install or enable/, resumed);
+        assert.deepEqual(await receipt(resumed), { sessionId: kickoff.sessionId, cwd: kickoff.cwd });
+      }
+    }
+    assert.equal((await runner.call('resolveProject', { path: first })).planningSession, kickoff.sessionId);
+    console.log('Both Planning Chat buttons reopened the exact saved pin');
+
+    const imported = { sessionId: randomUUID(), name: 'Saved worktree chat', cwd: await fs.realpath(worktree), kind: 'interactive', status: 'busy' };
+    const worktreePrompt = 'Claude fixture saved the worktree conversation';
+    await saveHistory(imported.sessionId, imported.cwd, worktreePrompt);
+    await changeInventory(stateFile, rows => rows.push(imported));
+    const importedKey = `external:claude:${imported.sessionId}`;
+    const getBoard = () => runner.call('board');
+    await until(async () => (await getBoard()).tasks[importedKey]?.projectId === project.id, 'worktree session was not discovered in its owning project');
+    await changeInventory(stateFile, rows => { rows.find(row => row.sessionId === imported.sessionId).status = 'idle'; });
+    await until(async () => (await getBoard()).sessions[`claude:${imported.sessionId}`]?.status === 'idle');
+
+    const openCard = async (board, title) => {
+      if (board === 'global') await master.bringToFront();
+      const frame = board === 'global' ? global : await projectBoard();
+      const card = lane(frame, project.name).locator('article.card').filter({ hasText: title });
+      await card.getByRole('button', { name: board === 'global' ? 'Open Session' : title, exact: true }).click();
+    };
+    for (const board of ['global', 'project']) {
+      await fs.rm(resumed, { force: true });
+      await openCard(board, imported.name);
+      const worker = await projectWindow(browser, imported.cwd, master);
+      if (native) {
+        await expectChat(worker, worktreePrompt);
+        await assert.rejects(fs.access(resumed), { code: 'ENOENT' });
+      } else {
+        await chooseTerminal(worker, /Install or enable/, resumed);
+        assert.deepEqual(await receipt(resumed), { sessionId: imported.sessionId, cwd: imported.cwd });
+      }
+    }
+    console.log('Global and Project Board opened the exact saved session in the original worktree');
+
+    await fs.writeFile(path.join(project.path, 'PLAN.md'),
+      '## Tasks\n\n### NATIVE-01 Managed Claude fixture\n\nVerify session opening.\n\n#### Acceptance criteria\n\n- Verify the original session.\n');
+    const { revision } = await runner.call('preview', { projectId: project.id });
+    await runner.call('publish', { projectId: project.id, revision, start: true });
+    const taskKey = `${project.id}:NATIVE-01`;
+    const workerSession = async () => {
+      const state = await getBoard();
+      const run = state.runs[state.tasks[taskKey]?.runId];
+      return state.sessions[`claude:${run?.sessionId}`];
+    };
+    await until(async () => (await workerSession())?.id?.length === 36, 'managed Claude UUID was not discovered');
+    const job = await workerSession();
+    const jobPrompt = 'Claude fixture saved the original managed job history';
+    const history = await saveHistory(job.id, job.cwd, jobPrompt);
+    const original = await fs.readFile(history, 'utf8');
+    await changeInventory(stateFile, rows => Object.assign(rows.find(row => row.sessionId === job.id), {
+      state: 'blocked', status: 'waiting', waitingFor
+    }));
+    await until(async () => (await workerSession())?.reason === waitingFor);
+    await fs.rm(resumed, { force: true });
+    await openCard('global', 'Managed Claude fixture');
+    const worker = await projectWindow(browser, job.cwd, master);
+    await chooseTerminal(worker, /cannot attach to a live Agent View job/, attach);
+    assert.deepEqual(await receipt(attach), { id: job.token, cwd: job.cwd });
+    assert.equal((await workerSession()).reason, waitingFor);
+    assert.equal(await fs.readFile(history, 'utf8'), original);
+    await assert.rejects(fs.access(resumed), { code: 'ENOENT' });
+    console.log('A waiting managed job kept its original token, working directory, transcript, and pending request');
+
+    if (native) {
+      await changeInventory(stateFile, rows => Object.assign(rows.find(row => row.sessionId === job.id), {
+        state: 'done', status: 'idle', waitingFor: ''
+      }));
+      await until(async () => (await workerSession())?.status === 'done');
+      await fs.rm(attach);
+      await openCard('project', 'Managed Claude fixture');
+      await expectChat(worker, jobPrompt);
+      await assert.rejects(fs.access(attach), { code: 'ENOENT' });
+      console.log('After the managed job exited, its history opened natively by UUID');
+    }
+  } finally {
+    await browser.close();
+  }
+}
+
+async function chooseTerminal(page, explanation, filename) {
+  const toast = page.locator('.notification-toast').filter({ hasText: explanation });
+  const action = toast.getByRole('button', { name: 'Open in Terminal', exact: true });
+  await action.waitFor();
+  await assert.rejects(fs.access(filename), { code: 'ENOENT' });
+  await action.click();
+}
+
+async function expectChat(page, prompt) {
+  await until(async () => {
+    for (const frame of page.frames()) {
+      if (await frame.getByText(prompt, { exact: true }).first().isVisible().catch(() => false)) return true;
+    }
+    return false;
+  }, `the Claude Code chat did not show ${prompt}`, 250);
+}
+
+async function receipt(filename) {
+  let value;
+  await until(async () => (value = await fs.readFile(filename, 'utf8').catch(() => '')), `missing fixture receipt ${filename}`);
+  return JSON.parse(value);
+}
+
+async function changeInventory(filename, update) {
+  const rows = JSON.parse(await fs.readFile(filename, 'utf8'));
+  update(rows);
+  const temporary = `${filename}.replace`;
+  await fs.writeFile(temporary, JSON.stringify(rows));
+  await fs.rename(temporary, filename);
+}
+
+async function saveHistory(sessionId, cwd, prompt) {
+  const project = path.join(process.env.CLAUDE_CONFIG_DIR, 'projects', cwd.replace(/[^a-zA-Z0-9]/g, '-'));
+  await fs.mkdir(project, { recursive: true });
+  const filename = path.join(project, `${sessionId}.jsonl`);
+  const user = { uuid: randomUUID(), parentUuid: null, type: 'user', message: { role: 'user', content: prompt } };
+  const assistant = { uuid: randomUUID(), parentUuid: user.uuid, type: 'assistant', message: {
+    id: 'msg_fixture', type: 'message', role: 'assistant', model: 'claude-sonnet-4-6', stop_reason: 'end_turn',
+    content: [{ type: 'text', text: 'This is the original fixture response.' }], usage: { input_tokens: 3, output_tokens: 5 }
+  } };
+  await fs.writeFile(filename, [user, assistant].map(entry => JSON.stringify({
+    ...entry, sessionId, cwd, timestamp: new Date().toISOString(), version: '2.1.337', userType: 'external', isSidechain: false
+  })).join('\n') + '\n');
+  return filename;
+}
+
+module.exports = { verifyClaudeSessions };

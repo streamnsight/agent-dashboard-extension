@@ -100,6 +100,10 @@ func (e *Engine) applySnapshot(ctx context.Context, snapshot providerSnapshot) e
 					continue
 				}
 				session.QuotaLimited = false
+				if snapshot.agent == ClaudeAgent {
+					// Agent View includes every live process. A saved session can outlast its PID.
+					session.PID = 0
+				}
 				if session.FromHook && !fresh(session.Updated) && (session.Status == SessionActive || session.Status == SessionWaiting) {
 					session.Status = SessionUnknown
 				}

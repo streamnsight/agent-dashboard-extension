@@ -6,6 +6,7 @@
 const vscode = require('vscode');
 const { constants } = require('node:fs');
 const fs = require('node:fs/promises');
+const os = require('node:os');
 const path = require('node:path');
 
 function workspaceContains(directory) {
@@ -16,12 +17,8 @@ function workspaceContains(directory) {
   });
 }
 
-function supportsClaudeWorktreeLinks(version) {
-  const parts = /^(\d+)\.(\d+)\.(\d+)$/.exec(version || '');
-  if (!parts) return false;
-  const [, major, minor, patch] = parts.map(Number);
-  return major > 2 || (major === 2 && (minor > 1 || (minor === 1 && patch >= 300)));
-}
+const claudeExtension = 'anthropic.claude-code';
+const claudeSessionId = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 
 class Sessions {
   constructor(context) {
@@ -46,21 +43,17 @@ class Sessions {
 
   async open(session, runtime, options = {}) {
     if (!session?.id) return false;
+    if (session.agent === 'claude') return this.openClaude(session, runtime, options);
     const live = ['active', 'waiting'].includes(session.status);
-    let cwd = session.cwd;
     if (options.planning) {
       const key = `${session.agent}:${session.id}`;
-      const terminal = this.terminals.get(key) || vscode.window.terminals?.find(candidate => {
-        const launch = candidate.creationOptions;
-        return !candidate.exitStatus && session.agent === 'claude' && launch?.shellPath === runtime.claude &&
-          launch.shellArgs?.[0] === '--session-id' && launch.shellArgs[1] === session.id;
-      });
+      const terminal = this.terminals.get(key);
       if (terminal && !terminal.exitStatus) {
         terminal.show();
         return true;
       }
-      if (cwd && session.launcher?.endsWith('-vscode')) {
-        cwd = await fs.realpath(cwd).catch(() => cwd);
+      if (session.cwd && session.launcher?.endsWith('-vscode')) {
+        const cwd = await fs.realpath(session.cwd).catch(() => session.cwd);
         if (live && !workspaceContains(cwd)) return false;
       }
     }
@@ -101,37 +94,89 @@ class Sessions {
       }
       return false;
     }
-    if (session.agent === 'claude') {
-      if (session.launcher === 'claude-new') {
-        const args = ['--session-id', session.id, '--permission-mode', 'manual'];
-        if (options.planningInstructions) args.push('--append-system-prompt', options.planningInstructions);
-        return this.terminal(session, runtime.claude, args);
-      }
-      if (session.launcher === 'claude-background' && (session.managed || ['active', 'waiting'].includes(session.status))) {
-        const jobId = session.token || session.id;
-        return this.terminal({ ...session, id: jobId }, runtime.claude, ['attach', jobId]);
-      }
-      if (live && session.launcher !== 'claude-vscode') return false;
-      const native = !options.terminal && vscode.extensions.getExtension('anthropic.claude-code');
-      const saved = ['done', 'idle'].includes(session.status);
-      const hasNativeId = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(session.id);
-      if (native && hasNativeId) {
-        const inRelatedCheckout = saved && workspaceContains(options.projectPath) &&
-          supportsClaudeWorktreeLinks(native.packageJSON.version);
-        if (workspaceContains(cwd) || inRelatedCheckout) {
-          if (saved && options.boardColumn && options.boardColumn === vscode.window.tabGroups.activeTabGroup.viewColumn) {
+    return false;
+  }
+
+  async openClaude(session, runtime, options) {
+    const fresh = session.launcher === 'claude-new';
+    const background = session.launcher === 'claude-background';
+    const live = session.pid > 0 || ['active', 'waiting'].includes(session.status) ||
+      (session.status === 'unknown' && (background || session.fromHook));
+    const terminalId = background ? session.token || session.id : session.id;
+    const existing = this.terminals.get(`claude:${terminalId}`) || vscode.window.terminals?.find(candidate => {
+      const launch = candidate.creationOptions;
+      return !candidate.exitStatus && launch?.shellPath === runtime.claude && launch.shellArgs?.[1] === terminalId &&
+        (background ? launch.shellArgs[0] === 'attach' : ['--resume', '--session-id'].includes(launch.shellArgs[0]));
+    });
+    if (existing && !existing.exitStatus) {
+      existing.show();
+      return true;
+    }
+
+    const canUseTerminal = background || !live;
+    const native = !options.terminal && vscode.extensions.getExtension(claudeExtension);
+    let reason;
+    if (background && live) {
+      reason = 'The Claude Code chat panel cannot attach to a live Agent View job. Open in Terminal to attach to the original job and see any pending requests.';
+    } else if (live && session.launcher !== 'claude-vscode') {
+      reason = 'Continue this session in its original Claude Code terminal to keep its pending requests.';
+    } else if (options.terminal && live) {
+      reason = 'This Claude Code session is still running.';
+    } else if (!native) {
+      reason = 'Install or enable the official Claude Code extension in this workspace to open saved chats in its chat panel.';
+    } else if (fresh) {
+      reason = 'The Claude Code extension assigns its own ID to new chats. Open in Terminal to start the reserved Planning Chat with its pinned ID and planning instructions.';
+    } else {
+      // The extension can start a fresh conversation if the requested history is missing.
+      if (claudeSessionId.test(session.id) && await this.hasClaudeHistory(session)) {
+        try {
+          if (options.boardColumn && options.boardColumn === vscode.window.tabGroups.activeTabGroup.viewColumn) {
             const beside = options.boardColumn === vscode.ViewColumn.One ?
               'workbench.action.focusSecondEditorGroup' : 'workbench.action.focusFirstEditorGroup';
             await vscode.commands.executeCommand(beside);
           }
-          const uri = vscode.Uri.parse(`${vscode.env.uriScheme}://anthropic.claude-code/open?session=${encodeURIComponent(session.id)}`);
-          if (await vscode.env.openExternal(await vscode.env.asExternalUri(uri))) return true;
+          const uri = vscode.Uri.parse(`${vscode.env.uriScheme}://${claudeExtension}/open?session=${encodeURIComponent(session.id)}`);
+          await vscode.commands.executeCommand('vscode.open', await vscode.env.asExternalUri(uri));
+          return true;
+        } catch {
+          reason = 'VS Code could not open this session in Claude Code. Check that the extension is enabled in this workspace and try again.';
         }
+      } else {
+        reason = 'Claude Code could not find this session’s saved history in the open folder. Check the original checkout and the extension’s Claude configuration.';
       }
-      if (live) return false;
-      return this.terminal(session, runtime.claude, ['--resume', session.id, '--permission-mode', 'manual']);
     }
-    return false;
+
+    if (!canUseTerminal) {
+      if (session.launcher === 'claude-vscode') reason = `${reason || 'This Claude Code session is still running.'} Continue in its original VS Code window.`;
+      void vscode.window.showWarningMessage(`${reason} Session ${session.id}.`);
+      return;
+    }
+    if (!options.terminal) {
+      const action = await vscode.window.showWarningMessage(reason, 'Open in Terminal');
+      if (action !== 'Open in Terminal') return;
+    }
+
+    const args = background ? ['attach', terminalId] :
+      [fresh ? '--session-id' : '--resume', session.id, '--permission-mode', 'manual'];
+    if (fresh && options.planningInstructions) args.push('--append-system-prompt', options.planningInstructions);
+    return this.terminal({ ...session, id: terminalId }, runtime.claude, args);
+  }
+
+  async hasClaudeHistory(session) {
+    const settings = vscode.workspace.getConfiguration('claudeCode').get('environmentVariables');
+    const override = Array.isArray(settings) ? settings.find(variable => variable?.name === 'CLAUDE_CONFIG_DIR')?.value : settings?.CLAUDE_CONFIG_DIR;
+    const config = [override, process.env.CLAUDE_CONFIG_DIR].find(value => typeof value === 'string' && path.isAbsolute(value)) ||
+      path.join(os.homedir(), '.claude');
+    const projects = path.join(config, 'projects');
+    const bucket = session.cwd.replace(/[^a-zA-Z0-9]/g, '-');
+    const filename = `${session.id.toLowerCase()}.jsonl`;
+    const hasTranscript = directory => fs.stat(path.join(projects, directory, filename)).then(info => info.isFile() && info.size > 0, () => false);
+    if (await hasTranscript(bucket)) return true;
+    // Claude shortens long project directory names and appends a hash.
+    if (bucket.length <= 200) return false;
+    const prefix = `${bucket.slice(0, 200)}-`;
+    const matches = (await fs.readdir(projects).catch(() => [])).filter(name => name.startsWith(prefix));
+    return (await Promise.all(matches.map(hasTranscript))).some(Boolean);
   }
 
   async sharedCodex(runtime) {

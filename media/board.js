@@ -747,7 +747,9 @@ function renderDetails(task, run, details) {
   if (openPlanning) actions.append(button('Open Planning Chat', () => send('planning', { projectId: task.projectId })));
   if (reviewer) actions.append(button('Open Review Session', () => send('reviewSession', { taskKey: task.key })));
   if ((run?.sessionId && (!managedCodex || details?.codexSidebar)) || task.reviewKind === 'trust') actions.append(button(task.reviewKind === 'trust' ? 'Open Claude Code to Trust Worktree' : 'Open Session', () => send('session', { taskKey: task.key }), 'primary'));
-  if ((managedCodex && run.sessionId) || (session?.launcher === 'codex-vscode' && !live)) {
+  const claudeTerminal = session?.agent === 'claude' &&
+    (session.launcher === 'claude-background' || (!live && !session.pid && !session.fromHook));
+  if ((managedCodex && run.sessionId) || (session?.launcher === 'codex-vscode' && !live) || claudeTerminal) {
     actions.append(button('Open in Terminal', () => send('session', { taskKey: task.key, terminal: true })));
   }
   if (run?.worktree) actions.append(
