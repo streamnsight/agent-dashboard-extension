@@ -333,6 +333,125 @@ func TestActiveTimeUsesNativeStartAfterActiveStatus(t *testing.T) {
 	}
 }
 
+func TestActiveTimeUsesSavedEndAfterIdle(t *testing.T) {
+	for _, scenario := range []string{"completion", "completion replay", "restart", "next turn", "next session", "timestamps delivered separately", "saved thread"} {
+		t.Run(scenario, func(t *testing.T) {
+			ctx := context.Background()
+			store, createProvider, client := activeTimeCodexFixture(t)
+			codex := createProvider()
+			notify := func(method, raw string) {
+				t.Helper()
+				codex.event(client, rpcMessage{Method: method, Params: json.RawMessage(raw)})
+			}
+			start := time.Now().Unix() - 20
+			started := fmt.Sprintf(`{"threadId":"thread","turn":{"id":"work","status":"inProgress","startedAt":%d}}`, start)
+			first := started
+			if scenario == "timestamps delivered separately" {
+				first = `{"threadId":"thread","turn":{"id":"work","status":"inProgress"}}`
+			}
+			notify("turn/started", first)
+			notify("thread/status/changed", `{"threadId":"thread","status":{"type":"idle"}}`)
+			if log := readState(t, store).Runs["attempt"].ActiveTime[workerTime]; log.Open != nil || len(log.Intervals) != 1 {
+				t.Fatalf("idle should stop the timer before completion arrives: %+v", log)
+			}
+			if scenario == "restart" {
+				must(t, store.Close())
+				reopened, err := OpenStore(store.dataDir)
+				must(t, err)
+				t.Cleanup(func() { _ = reopened.Close() })
+				store = reopened
+				codex = createProvider()
+				codex.store = store
+			}
+			if scenario == "next turn" {
+				time.Sleep(2 * time.Millisecond)
+				notify("turn/started", `{"threadId":"thread","turn":{"id":"next","status":"inProgress"}}`)
+			}
+			if scenario == "next session" {
+				time.Sleep(2 * time.Millisecond)
+				must(t, store.Change(ctx, func(state *State) error {
+					run := state.Runs["attempt"]
+					run.SessionID = "new-thread"
+					session := &Session{ID: run.SessionID, Agent: CodexAgent, TurnID: "next", Status: SessionActive, Managed: true, Owned: true}
+					session.activeTime = activeTimeObservation{at: nowMillis(), runID: run.ID}
+					state.Sessions[sessionKey(CodexAgent, session.ID)] = session
+					updateRunFromSession(state, state.Tasks["task"], run, *session)
+					return nil
+				}))
+			}
+			if scenario == "completion replay" {
+				notify("turn/completed", `{"threadId":"thread","turn":{"id":"work","status":"completed"}}`)
+			}
+			before := readState(t, store).Runs["attempt"].ActiveTime[workerTime].Open
+			completion := fmt.Sprintf(`{"threadId":"thread","turn":{"id":"work","status":"completed","completedAt":%d}}`, start+5)
+			if scenario == "saved thread" {
+				known := *readState(t, store).Sessions["codex:thread"]
+				thread := codexThread{ID: known.ID, Turns: []codexTurn{{ID: "work", Status: "completed", CompletedAt: start + 5}}}
+				thread.Status.Type = "idle"
+				engine := NewEngine(store, ProviderConfig{})
+				must(t, engine.applySnapshot(ctx, providerSnapshot{agent: CodexAgent, sessions: []Session{codex.threadSession(thread, known)}}))
+			} else {
+				notify("turn/completed", completion)
+			}
+			if scenario == "timestamps delivered separately" {
+				notify("turn/started", started)
+			}
+			notify("turn/completed", completion)
+			state := readState(t, store)
+			log := state.Runs["attempt"].ActiveTime[workerTime]
+			want := []activeInterval{{start * 1_000, (start + 5) * 1_000}}
+			if !reflect.DeepEqual(log.Intervals, want) || !reflect.DeepEqual(log.Open, before) {
+				t.Fatalf("activity after saved completion and replay = %+v, want %v and prior open interval %v", log, want, before)
+			}
+			if session := state.Sessions["codex:thread"]; scenario == "next turn" && (before == nil || session.TurnID != "next" || session.taskStatus() != SessionActive) {
+				t.Fatalf("late completion changed the newer turn: %+v", session)
+			}
+			if scenario == "next session" && (before == nil || log.Session != "codex:new-thread" || log.Turn != "next") {
+				t.Fatalf("late completion changed the newer session: %+v", log)
+			}
+		})
+	}
+}
+
+func TestActiveTimeUsesSavedStartAfterLaunchReceipt(t *testing.T) {
+	for _, afterWait := range []bool{false, true} {
+		t.Run(fmt.Sprintf("start arrives while waiting=%t", afterWait), func(t *testing.T) {
+			store, createProvider, client := activeTimeCodexFixture(t)
+			codex := createProvider()
+			event := func(method, id, raw string) {
+				t.Helper()
+				codex.event(client, rpcMessage{Method: method, ID: json.RawMessage(id), Params: json.RawMessage(raw)})
+			}
+			start := time.Now().Unix() - 5
+			must(t, store.Change(context.Background(), func(state *State) error {
+				session := state.Sessions["codex:thread"]
+				session.TurnID, session.Status, session.Updated = "work", SessionActive, nowMillis()
+				session.activeTime = activeTimeObservation{at: session.Updated, runID: "attempt"}
+				updateRunFromSession(state, state.Tasks["task"], state.Runs["attempt"], *session)
+				return nil
+			}))
+			started := fmt.Sprintf(`{"threadId":"thread","turn":{"id":"work","status":"inProgress","startedAt":%d}}`, start)
+			if !afterWait {
+				event("turn/started", "", started)
+			}
+			event("item/tool/requestUserInput", `"question"`, `{"threadId":"thread","turnId":"work","itemId":"decision","questions":[{"id":"input","question":"Proceed?"}]}`)
+			event("turn/started", "", started)
+			waiting := readState(t, store)
+			log := waiting.Runs["attempt"].ActiveTime[workerTime]
+			if waiting.Sessions["codex:thread"].taskStatus() != SessionWaiting || log.Open != nil || len(log.Intervals) != 1 || log.Intervals[0].Start != start*1_000 {
+				t.Fatalf("saved start should update the first interval and preserve the input wait: %+v", log)
+			}
+			time.Sleep(2 * time.Millisecond)
+			event("serverRequest/resolved", "", `{"threadId":"thread","requestId":"question"}`)
+			event("turn/completed", "", fmt.Sprintf(`{"threadId":"thread","turn":{"id":"work","status":"completed","startedAt":%d}}`, start))
+			finished := readState(t, store).Runs["attempt"].ActiveTime[workerTime]
+			if len(finished.Intervals) != 2 || finished.Intervals[0] != log.Intervals[0] || finished.Intervals[1].Start <= log.Intervals[0].End {
+				t.Fatalf("completion should preserve both intervals and the gap between them: %+v", finished)
+			}
+		})
+	}
+}
+
 func TestActiveTimeIgnoresRequestFromInterruptedTurn(t *testing.T) {
 	store, createProvider, client := activeTimeCodexFixture(t)
 	codex := createProvider()

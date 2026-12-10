@@ -15,14 +15,25 @@ type activeInterval struct {
 }
 
 type activeTimeLog struct {
-	Intervals    []activeInterval `json:"intervals,omitempty"`
-	Open         *activeInterval  `json:"open,omitempty"`
-	Incomplete   bool             `json:"incomplete,omitempty"`
-	Session      string           `json:"session,omitempty"`
-	Turn         string           `json:"turn,omitempty"`
-	Observed     int64            `json:"observed,omitempty"`
-	StartAfter   int64            `json:"startAfter,omitempty"`
-	AwaitingHook bool             `json:"awaitingHook,omitempty"`
+	Intervals    []activeInterval                 `json:"intervals,omitempty"`
+	Open         *activeInterval                  `json:"open,omitempty"`
+	Incomplete   bool                             `json:"incomplete,omitempty"`
+	Session      string                           `json:"session,omitempty"`
+	Turn         string                           `json:"turn,omitempty"`
+	Observed     int64                            `json:"observed,omitempty"`
+	StartAfter   int64                            `json:"startAfter,omitempty"`
+	AwaitingHook bool                             `json:"awaitingHook,omitempty"`
+	Native       map[string]*nativeTimeBoundaries `json:"native,omitempty"`
+}
+
+// The indexes are one-based. The first interval can still be open at the
+// next index while a stop recorded at receipt is already in Intervals.
+type nativeTimeBoundaries struct {
+	Session       string `json:"session"`
+	StartInterval int    `json:"startInterval,omitempty"`
+	StartAfter    int64  `json:"startAfter,omitempty"`
+	EndInterval   int    `json:"endInterval,omitempty"`
+	EndAt         int64  `json:"endAt,omitempty"`
 }
 
 // An observation belongs to a single store update. Updated on a Session can
@@ -33,6 +44,12 @@ type activeTimeObservation struct {
 	status         string
 	runID          string
 	hookEvent      string
+	nativeTurn     string
+	timestampsOnly bool
+}
+
+func (obs activeTimeObservation) hasSavedNativeTime() bool {
+	return obs.nativeTurn != "" && (obs.start > 0 || obs.end > 0)
 }
 
 func (log *activeTimeLog) close(end int64) {
@@ -56,6 +73,66 @@ func (log *activeTimeLog) useSavedStart(obs activeTimeObservation) {
 	}
 }
 
+func (log *activeTimeLog) nativeBoundaries(key, turn string) *nativeTimeBoundaries {
+	if log.Native == nil {
+		log.Native = make(map[string]*nativeTimeBoundaries)
+	}
+	if bounds := log.Native[turn]; bounds != nil && bounds.Session == key {
+		return bounds
+	}
+	bounds := &nativeTimeBoundaries{Session: key}
+	log.Native[turn] = bounds
+	return bounds
+}
+
+func (log *activeTimeLog) bindTurn(key string, session *Session, native bool) {
+	if native && (log.Session != key || log.Turn != session.TurnID) {
+		bounds := log.nativeBoundaries(key, session.TurnID)
+		if bounds.StartInterval == 0 && bounds.EndInterval == 0 {
+			bounds.StartInterval, bounds.StartAfter = len(log.Intervals)+1, log.StartAfter
+		}
+	}
+	if log.Session != key || session.TurnID != "" {
+		log.Session, log.Turn = key, session.TurnID
+	}
+}
+
+func (log *activeTimeLog) refineNativeTime(key string, obs activeTimeObservation) {
+	bounds := log.Native[obs.nativeTurn]
+	if bounds == nil || bounds.Session != key {
+		return
+	}
+	if bounds.StartInterval > 0 && obs.start > bounds.StartAfter && obs.start <= obs.at {
+		var interval *activeInterval
+		if bounds.StartInterval <= len(log.Intervals) {
+			interval = &log.Intervals[bounds.StartInterval-1]
+		} else if log.Session == key && log.Turn == obs.nativeTurn {
+			interval = log.Open
+		}
+		if interval != nil && obs.start <= interval.End {
+			interval.Start = obs.start
+			if bounds.EndAt > 0 {
+				interval.End = max(interval.Start, bounds.EndAt)
+			}
+			bounds.StartInterval, bounds.StartAfter, bounds.EndAt = 0, 0, 0
+		}
+	}
+	if bounds.EndInterval > 0 && obs.end > 0 && obs.end <= obs.at {
+		interval := &log.Intervals[bounds.EndInterval-1]
+		// Idle already established an upper bound. A delayed completion can
+		// shorten it while preserving earlier waits and all other turns.
+		interval.End = max(interval.Start, min(interval.End, obs.end))
+		if bounds.StartInterval == bounds.EndInterval && obs.end < interval.Start {
+			// Keep the saved stop in case a later start replaces the estimate.
+			bounds.EndAt = obs.end
+		}
+		bounds.EndInterval = 0
+	}
+	if bounds.StartInterval == 0 && bounds.EndInterval == 0 {
+		delete(log.Native, obs.nativeTurn)
+	}
+}
+
 func (run *Run) timeLog(role string) *activeTimeLog {
 	if run.ActiveTime == nil {
 		run.ActiveTime = make(map[string]*activeTimeLog)
@@ -76,18 +153,19 @@ func (run *Run) observeActiveTime(role string, session *Session, eligible bool) 
 	}
 	obs := session.activeTime
 	key, status := sessionKey(session.Agent, session.ID), firstNonempty(obs.status, session.taskStatus())
+	native := session.Agent == CodexAgent && session.Managed && session.Owned && session.TurnID != ""
 	if status == SessionActive && session.turnFinished(session.TurnID) {
 		// A thread-status notification can precede the next turn's identity.
 		status = SessionUnknown
 	}
-	active := eligible && status == SessionActive
+	active := !obs.timestampsOnly && eligible && status == SessionActive
 	if log == nil {
 		if !active || obs.at == 0 {
 			return
 		}
 		log = run.timeLog(role)
 	}
-	if obs.at != 0 && obs.at < log.Observed {
+	if obs.timestampsOnly || (obs.at != 0 && obs.at < log.Observed) {
 		return
 	}
 	if log.Open != nil {
@@ -98,10 +176,16 @@ func (run *Run) observeActiveTime(role string, session *Session, eligible bool) 
 		case log.Session != key || obs.missingBefore >= log.Observed || status == SessionUnknown || staleTurn || newHookTurn || hookContinuityLost:
 			log.loseConfirmation()
 		case status != SessionActive && obs.at != 0:
-			log.useSavedStart(obs)
+			log.bindTurn(key, session, native)
 			end := obs.at
-			if obs.end > 0 && obs.end <= end {
-				end = obs.end
+			if native && (status == SessionIdle || status == SessionDone || status == SessionFailed || obs.end > 0) {
+				log.nativeBoundaries(key, session.TurnID).EndInterval = len(log.Intervals) + 1
+			}
+			if !obs.hasSavedNativeTime() {
+				log.useSavedStart(obs)
+				if obs.end > 0 && obs.end <= end {
+					end = obs.end
+				}
 			}
 			log.close(end)
 			log.Observed = obs.at
@@ -122,9 +206,11 @@ func (run *Run) observeActiveTime(role string, session *Session, eligible bool) 
 	if obs.at > log.Observed {
 		log.AwaitingHook = false
 	}
-	log.useSavedStart(obs)
+	if !obs.hasSavedNativeTime() {
+		log.useSavedStart(obs)
+	}
 	log.Open.End = obs.at
-	log.Session, log.Turn = key, session.TurnID
+	log.bindTurn(key, session, native)
 	log.Observed = obs.at
 }
 
@@ -187,6 +273,17 @@ func (state *State) recordActiveTime() {
 			lookup = log.Session
 		}
 		run.observeActiveTime(reviewerTime, state.Sessions[lookup], reviewKey != "")
+	}
+	// Apply saved timestamps after recording the status transition. The
+	// measured interval can belong to a session that the card has since left.
+	for key, session := range state.Sessions {
+		if session.activeTime.hasSavedNativeTime() {
+			for _, run := range state.Runs {
+				for _, log := range run.ActiveTime {
+					log.refineNativeTime(key, session.activeTime)
+				}
+			}
+		}
 	}
 }
 

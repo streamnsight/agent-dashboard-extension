@@ -103,8 +103,19 @@ func (c *Codex) event(client *rpcSocket, message rpcMessage) {
 	if request {
 		eventTurn = event.TurnID
 	}
+	if started || completed {
+		observed.nativeTurn = eventTurn
+		observed.start = event.Turn.StartedAt * 1000
+		if completed {
+			observed.end = event.Turn.CompletedAt * 1000
+		}
+	}
 	if (started || completed || (request && (eventTurn != "" || event.ItemID != ""))) &&
 		c.replayedActivityEvent(event.ThreadID, eventTurn, event.ItemID, started, completed || request) {
+		if observed.hasSavedNativeTime() {
+			observed.timestampsOnly = true
+			c.persistWorkerObservation(event.ThreadID, observed, nil)
+		}
 		return
 	}
 	c.eventsMu.Lock()
@@ -133,7 +144,6 @@ func (c *Codex) event(client *rpcSocket, message rpcMessage) {
 			entry.status, entry.reason = SessionActive, ""
 			updateStatus = true
 			turnID = event.Turn.ID
-			observed.start = event.Turn.StartedAt * 1000
 			updateInput = func(input *codexInput) *codexInput { return inputAfterTurnStart(input, event.Turn.ID) }
 		case "turn/completed":
 			if entry.client == client && entry.turnID != "" && event.Turn.ID != "" && event.Turn.ID != entry.turnID {
@@ -145,8 +155,6 @@ func (c *Codex) event(client *rpcSocket, message rpcMessage) {
 			entry.status, entry.reason = SessionDone, ""
 			updateStatus = true
 			turnID, interrupted = event.Turn.ID, event.Turn.Status == "interrupted"
-			observed.start = event.Turn.StartedAt * 1000
-			observed.end = event.Turn.CompletedAt * 1000
 			if event.Turn.Status == "failed" || event.Turn.Status == "interrupted" {
 				entry.status, entry.reason = SessionFailed, "Codex turn "+event.Turn.Status
 				if event.Turn.Error != nil {
@@ -232,8 +240,7 @@ func (c *Codex) event(client *rpcSocket, message rpcMessage) {
 	}
 	c.eventsMu.Unlock()
 	if updateStatus || updateInput != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
-		err := c.recordWorkerObservation(ctx, event.ThreadID, observed, func(session *Session) {
+		c.persistWorkerObservation(event.ThreadID, observed, func(session *Session) {
 			if status != "" {
 				session.Status, session.Reason = status, reason
 			}
@@ -250,10 +257,6 @@ func (c *Codex) event(client *rpcSocket, message rpcMessage) {
 				session.Input = updateInput(session.Input)
 			}
 		})
-		if err != nil {
-			slog.Warn("record Codex worker state", "error", err)
-		}
-		cancel()
 	}
 	if refreshCost && c.store != nil {
 		// The cost RPC needs the reader to keep processing App Server responses.
@@ -261,6 +264,14 @@ func (c *Codex) event(client *rpcSocket, message rpcMessage) {
 	}
 	if c.signal != nil && !strings.HasSuffix(message.Method, "/delta") && !strings.HasSuffix(message.Method, "Delta") {
 		c.signal()
+	}
+}
+
+func (c *Codex) persistWorkerObservation(threadID string, timing activeTimeObservation, update func(*Session)) {
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	if err := c.recordWorkerObservation(ctx, threadID, timing, update); err != nil {
+		slog.Warn("record Codex worker state", "error", err)
 	}
 }
 
@@ -284,7 +295,7 @@ func (c *Codex) replayedActivityEvent(threadID, turnID, itemID string, started, 
 	}
 	live := session.Status == SessionActive || session.Status == SessionWaiting
 	return session.turnFinished(turnID) || session.activityEvents().ResolvedItems[itemID] ||
-		(started && turnID != "" && session.TurnID == turnID && live) ||
+		(started && turnID != "" && session.TurnID == turnID && session.Status != SessionUnknown) ||
 		(requireCurrentTurn && turnID != "" && session.TurnID != "" && session.TurnID != turnID && live && !session.turnFinished(session.TurnID))
 }
 
@@ -297,9 +308,13 @@ func (c *Codex) recordWorkerObservation(ctx context.Context, threadID string, ti
 		if session == nil || !session.Owned || !session.Managed {
 			return nil
 		}
+		if timing.timestampsOnly {
+			session.activeTime = timing
+			return nil
+		}
 		observation := *session
 		update(&observation)
-		if observation.TurnID != session.TurnID || observation.taskStatus() != session.taskStatus() || timing.end > 0 {
+		if observation.TurnID != session.TurnID || observation.taskStatus() != session.taskStatus() || timing.hasSavedNativeTime() {
 			observation.activeTime = timing
 		}
 		observation.Updated = max(timing.at, session.Updated+1)

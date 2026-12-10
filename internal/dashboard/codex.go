@@ -409,6 +409,7 @@ func (c *Codex) threadSession(thread codexThread, known Session) Session {
 			if thread.Status.Type != "active" && result.taskStatus() != SessionWaiting {
 				result.activeTime.status, result.activeTime.end = SessionDone, last.CompletedAt*1000
 				if result.Managed && result.Owned && last.ID != "" {
+					result.activeTime.nativeTurn = last.ID
 					result.activeTime.start = last.StartedAt * 1000
 				}
 			}
