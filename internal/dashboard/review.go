@@ -305,7 +305,13 @@ func (e *Engine) replyForRun(ctx context.Context, state State, task *Task, run *
 	if provider == nil {
 		return errors.New("the runner cannot reply in the original session")
 	}
-	if err := provider.Reply(ctx, session, reply); err != nil {
+	nativeTurn := ""
+	if codex, native := provider.(*Codex); native && reply.RequestID == "" {
+		nativeTurn, err = codex.replyTurn(ctx, session, reply)
+	} else {
+		err = provider.Reply(ctx, session, reply)
+	}
+	if err != nil {
 		return err
 	}
 	if reply.RequestID != "" {
@@ -323,6 +329,10 @@ func (e *Engine) replyForRun(ctx context.Context, state State, task *Task, run *
 			task.Status, task.ReviewKind, task.Reason = InProgress, "", ""
 			if current := state.Sessions[sessionKey(session.Agent, session.ID)]; current != nil {
 				current.Status = SessionActive
+				if nativeTurn != "" && !current.turnFinished(nativeTurn) {
+					current.TurnID, current.TurnInterrupted = nativeTurn, false
+					current.activeTime.at = nowMillis()
+				}
 			}
 		}
 		return nil

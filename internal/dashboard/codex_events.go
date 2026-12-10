@@ -8,12 +8,46 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"maps"
 	"slices"
 	"strings"
 	"time"
 )
 
 var codexApprovalDecisions = []string{"accept", "decline", "cancel"}
+
+type codexActivityEvents struct {
+	FinishedTurns map[string]bool `json:"finishedTurns,omitempty"`
+	ResolvedItems map[string]bool `json:"resolvedItems,omitempty"`
+}
+
+func (s Session) activityEvents() codexActivityEvents {
+	if s.ActivityEvents == nil {
+		return codexActivityEvents{}
+	}
+	return *s.ActivityEvents
+}
+
+func (s Session) turnFinished(id string) bool { return s.activityEvents().FinishedTurns[id] }
+
+func (s *Session) rememberActivityEvent(turn, item string) {
+	events := s.activityEvents()
+	if turn != "" {
+		events.FinishedTurns = maps.Clone(events.FinishedTurns)
+		if events.FinishedTurns == nil {
+			events.FinishedTurns = make(map[string]bool)
+		}
+		events.FinishedTurns[turn] = true
+	}
+	if item != "" {
+		events.ResolvedItems = maps.Clone(events.ResolvedItems)
+		if events.ResolvedItems == nil {
+			events.ResolvedItems = make(map[string]bool)
+		}
+		events.ResolvedItems[item] = true
+	}
+	s.ActivityEvents = &events
+}
 
 func (c *Codex) completionPending(threadID string) bool {
 	c.eventsMu.Lock()
@@ -61,11 +95,19 @@ func (c *Codex) event(client *rpcSocket, message rpcMessage) {
 		c.recordTokenUsage(event.ThreadID, event.TurnID, event.TokenUsage.Total)
 		return
 	}
+	observed := activeTimeObservation{at: nowMillis()}
+	started := len(message.ID) == 0 && message.Method == "turn/started"
+	completed := len(message.ID) == 0 && message.Method == "turn/completed"
+	if (started || completed || (len(message.ID) != 0 && event.ItemID != "")) &&
+		c.replayedActivityEvent(event.ThreadID, event.Turn.ID, event.ItemID, started, completed) {
+		return
+	}
 	c.eventsMu.Lock()
 	entry := c.threadEvents(event.ThreadID)
 	updateStatus := false
 	refreshCost := false
 	var turnID string
+	var resolvedItem string
 	var interrupted bool
 	var updateInput func(*codexInput) *codexInput
 	if len(message.ID) != 0 {
@@ -86,6 +128,7 @@ func (c *Codex) event(client *rpcSocket, message rpcMessage) {
 			entry.status, entry.reason = SessionActive, ""
 			updateStatus = true
 			turnID = event.Turn.ID
+			observed.start = event.Turn.StartedAt * 1000
 			updateInput = func(input *codexInput) *codexInput { return inputAfterTurnStart(input, event.Turn.ID) }
 		case "turn/completed":
 			if entry.client == client && entry.turnID != "" && event.Turn.ID != "" && event.Turn.ID != entry.turnID {
@@ -97,6 +140,7 @@ func (c *Codex) event(client *rpcSocket, message rpcMessage) {
 			entry.status, entry.reason = SessionDone, ""
 			updateStatus = true
 			turnID, interrupted = event.Turn.ID, event.Turn.Status == "interrupted"
+			observed.end = event.Turn.CompletedAt * 1000
 			if event.Turn.Status == "failed" || event.Turn.Status == "interrupted" {
 				entry.status, entry.reason = SessionFailed, "Codex turn "+event.Turn.Status
 				if event.Turn.Error != nil {
@@ -126,14 +170,18 @@ func (c *Codex) event(client *rpcSocket, message rpcMessage) {
 						entry.status, entry.reason = SessionWaiting, "Waiting for Codex input"
 					}
 				}
-			} else if event.Status.Type == "idle" && entry.status == SessionActive {
+			} else if event.Status.Type == "idle" {
 				// Another client can own the turn and receive its completion.
-				entry.status, entry.reason = "", ""
+				if entry.status == SessionActive {
+					entry.status, entry.reason = "", ""
+				}
+				observed.status, updateStatus = SessionIdle, true
 			}
 		case "serverRequest/resolved":
 			id := string(event.Request)
 			if request, exists := entry.requests[id]; exists && (request.client == client || request.client.closed()) {
 				delete(entry.requests, id)
+				resolvedItem = request.itemID
 				if len(entry.requests) == 0 && entry.status != SessionDone && entry.status != SessionFailed {
 					entry.status, entry.reason = SessionActive, ""
 				}
@@ -169,6 +217,9 @@ func (c *Codex) event(client *rpcSocket, message rpcMessage) {
 	if updateStatus {
 		entry.client = client
 		status, reason = entry.status, entry.reason
+		if observed.status == SessionIdle && status == "" {
+			status = SessionIdle
+		}
 		if requestStatus, requestReason := entry.requestStatus(true); requestStatus != "" {
 			status, reason = requestStatus, requestReason
 		}
@@ -176,12 +227,18 @@ func (c *Codex) event(client *rpcSocket, message rpcMessage) {
 	c.eventsMu.Unlock()
 	if updateStatus || updateInput != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
-		err := c.recordWorkerState(ctx, event.ThreadID, func(session *Session) {
+		err := c.recordWorkerObservation(ctx, event.ThreadID, observed, func(session *Session) {
 			if status != "" {
 				session.Status, session.Reason = status, reason
 			}
 			if turnID != "" {
 				session.TurnID, session.TurnInterrupted = turnID, interrupted
+				if completed {
+					session.rememberActivityEvent(turnID, "")
+				}
+			}
+			if resolvedItem != "" {
+				session.rememberActivityEvent("", resolvedItem)
 			}
 			if updateInput != nil {
 				session.Input = updateInput(session.Input)
@@ -202,10 +259,33 @@ func (c *Codex) event(client *rpcSocket, message rpcMessage) {
 }
 
 func (c *Codex) recordWorkerState(ctx context.Context, threadID string, update func(*Session)) error {
+	return c.recordWorkerObservation(ctx, threadID, activeTimeObservation{at: nowMillis()}, update)
+}
+
+func (c *Codex) replayedActivityEvent(threadID, turnID, itemID string, started, completed bool) bool {
+	if c.store == nil {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	state, err := c.store.Read(ctx)
+	if err != nil {
+		return false
+	}
+	session := state.Sessions[sessionKey(CodexAgent, threadID)]
+	if session == nil {
+		return false
+	}
+	live := session.Status == SessionActive || session.Status == SessionWaiting
+	return session.turnFinished(turnID) || session.activityEvents().ResolvedItems[itemID] ||
+		(started && turnID != "" && session.TurnID == turnID && live) ||
+		(completed && turnID != "" && session.TurnID != "" && session.TurnID != turnID && live && !session.turnFinished(session.TurnID))
+}
+
+func (c *Codex) recordWorkerObservation(ctx context.Context, threadID string, timing activeTimeObservation, update func(*Session)) error {
 	if c.store == nil {
 		return nil
 	}
-	updated := nowMillis()
 	return c.store.Change(ctx, func(state *State) error {
 		session := state.Sessions[sessionKey(CodexAgent, threadID)]
 		if session == nil || !session.Owned || !session.Managed {
@@ -213,7 +293,10 @@ func (c *Codex) recordWorkerState(ctx context.Context, threadID string, update f
 		}
 		observation := *session
 		update(&observation)
-		observation.Updated = max(updated, session.Updated+1)
+		if observation.TurnID != session.TurnID || observation.taskStatus() != session.taskStatus() || timing.end > 0 {
+			observation.activeTime = timing
+		}
+		observation.Updated = max(timing.at, session.Updated+1)
 		return recordObservation(state, observation, "")
 	})
 }

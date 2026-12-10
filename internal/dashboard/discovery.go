@@ -50,8 +50,20 @@ func (e *Engine) applySnapshot(ctx context.Context, snapshot providerSnapshot) e
 			if !current {
 				continue
 			}
+			if session.FromHook {
+				session.activeTime = activeTimeObservation{at: session.Updated}
+			} else if session.activeTime.at == 0 {
+				session.activeTime.at = nowMillis()
+			}
 			if err := recordObservation(state, session, projectIDs[session.CWD]); err != nil {
 				return err
+			}
+		}
+		if snapshot.started != 0 {
+			for key, session := range state.Sessions {
+				if session.Agent == snapshot.agent && !seen[key] && !(session.FromHook && fresh(session.Updated)) {
+					session.activeTime.missingBefore = snapshot.started
+				}
 			}
 		}
 		if snapshot.err == nil {
@@ -144,6 +156,14 @@ func mergeObservation(session Session, previous *Session) (Session, bool) {
 	}
 	if session.Updated < previous.Updated && (previous.Owned || (session.FromHook && previous.FromHook)) {
 		return *previous, false
+	}
+	if previous.ActivityEvents != nil {
+		// Preserve events recorded after the inventory took its copy of the session.
+		finished := session.turnFinished(session.TurnID)
+		session.ActivityEvents = previous.ActivityEvents
+		if finished && !session.turnFinished(session.TurnID) {
+			session.rememberActivityEvent(session.TurnID, "")
+		}
 	}
 	return session, true
 }

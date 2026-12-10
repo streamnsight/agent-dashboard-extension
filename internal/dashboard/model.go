@@ -112,7 +112,8 @@ type Run struct {
 	// This run was linked or resumed with an explicit task association.
 	ExplicitAssociation bool `json:"explicitAssociation,omitempty"`
 
-	Usage *RunUsage `json:"usage,omitempty"`
+	Usage      *RunUsage                 `json:"usage,omitempty"`
+	ActiveTime map[string]*activeTimeLog `json:"activeTime,omitempty"`
 }
 
 type Session struct {
@@ -135,6 +136,9 @@ type Session struct {
 	Input           *codexInput `json:"input,omitempty"`
 	TurnID          string      `json:"turnId,omitempty"`
 	TurnInterrupted bool        `json:"turnInterrupted,omitempty"`
+
+	ActivityEvents *codexActivityEvents `json:"activityEvents,omitempty"`
+	activeTime     activeTimeObservation
 }
 
 const (

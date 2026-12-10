@@ -371,6 +371,8 @@ func (e *Engine) sendFinishedReview(ctx context.Context, ticket *finishedReviewT
 			}
 			reviewSession := *previous
 			reviewSession.Status, reviewSession.TurnID = SessionActive, nativeID
+			reviewSession.Updated = nowMillis()
+			reviewSession.activeTime.at = reviewSession.Updated
 			return bind(reviewSession)
 		}
 	}

@@ -522,6 +522,9 @@ func (e *Engine) settleApprovalRepair(claim Run, nativeID string, problem error)
 			repair.State, repair.Reason, repair.NativeTurn = repairSent, "", nativeID
 			if session != nil && (nativeID == "" || session.TurnID != nativeID) && !session.Input.pending() {
 				session.Status, session.Reason, session.TurnID, session.Updated = SessionActive, "", nativeID, max(nowMillis(), session.Updated)
+				if nativeID != "" {
+					session.activeTime.at = nowMillis()
+				}
 			}
 		case errors.Is(problem, errRepairResultChanged):
 			repair.State, repair.Reason = repairFinished, problem.Error()

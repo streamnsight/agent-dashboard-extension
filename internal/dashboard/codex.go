@@ -337,16 +337,19 @@ type codexThread struct {
 }
 
 type codexTurn struct {
-	ID     string            `json:"id"`
-	Status string            `json:"status"`
-	Items  []json.RawMessage `json:"items"`
-	Error  *struct {
+	ID          string            `json:"id"`
+	Status      string            `json:"status"`
+	StartedAt   int64             `json:"startedAt"`
+	CompletedAt int64             `json:"completedAt"`
+	Items       []json.RawMessage `json:"items"`
+	Error       *struct {
 		Message string `json:"message"`
 	} `json:"error"`
 }
 
 func (c *Codex) threadSession(thread codexThread, known Session) Session {
 	result := known
+	result.activeTime = activeTimeObservation{at: nowMillis()}
 	result.Agent, result.ID, result.CWD = CodexAgent, thread.ID, firstNonempty(thread.CWD, known.CWD)
 	result.Title = bounded(firstNonempty(thread.Name, thread.Preview, known.Title), 220)
 	result.Updated = max(known.Updated, thread.UpdatedAt*1000, thread.CreatedAt*1000)
@@ -398,6 +401,15 @@ func (c *Codex) threadSession(thread codexThread, known Session) Session {
 	c.eventsMu.Unlock()
 	if len(thread.Turns) > 0 {
 		last := thread.Turns[len(thread.Turns)-1]
+		if last.Status == "completed" || last.Status == "failed" || last.Status == "interrupted" {
+			if result.Managed && result.Owned && thread.Status.Type != "active" && result.taskStatus() != SessionWaiting &&
+				!known.turnFinished(last.ID) && last.ID != "" {
+				result.rememberActivityEvent(last.ID, "")
+			}
+			if thread.Status.Type != "active" && result.taskStatus() != SessionWaiting {
+				result.activeTime.status, result.activeTime.end = SessionDone, last.CompletedAt*1000
+			}
+		}
 		if result.Status == SessionIdle || result.Status == SessionUnknown {
 			switch last.Status {
 			case "completed":
@@ -422,6 +434,12 @@ func (c *Codex) threadSession(thread codexThread, known Session) Session {
 				}
 			}
 		}
+	}
+	if thread.Status.Type == "idle" && result.taskStatus() == SessionActive && result.activeTime.status == "" {
+		result.activeTime.status = SessionIdle
+	}
+	if thread.Status.Type == "notLoaded" && result.activeTime.status == "" {
+		result.activeTime.status = SessionUnknown
 	}
 	return result
 }
@@ -462,7 +480,8 @@ func (c *Codex) Inventory(ctx context.Context, tracked []Session) ([]Session, er
 		}
 	}
 	for index, session := range result {
-		if session.Owned && session.Managed && (session.TurnInterrupted || session.Status == SessionUnknown) {
+		if session.Owned && session.Managed && (session.TurnInterrupted || session.Status == SessionUnknown ||
+			(session.Status == SessionActive && session.turnFinished(session.TurnID))) {
 			if details, err := c.readThread(ctx, client, session, true); err == nil {
 				session, result[index] = details.Session, details.Session
 			}
@@ -534,6 +553,8 @@ func (c *Codex) Start(ctx context.Context, launch Launch, bind func(Session) err
 		return err
 	}
 	session.Status, session.TurnID = SessionActive, turnID
+	session.Updated = nowMillis()
+	session.activeTime.at = session.Updated
 	return bind(session)
 }
 
