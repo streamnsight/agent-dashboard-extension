@@ -115,6 +115,7 @@ async function main() {
       git(first, ['add', 'PLAN.md']);
       git(first, ['-c', 'commit.gpgsign=false', 'commit', '-m', 'Initialize project']);
       git(first, ['worktree', 'add', '-b', 'test/worktree', worktree]);
+      if (claudePackage) await fs.writeFile(master, JSON.stringify({ folders: [{ path: first }, { path: worktree }] }));
     } else if (workerInput || planningChat) {
       await fs.mkdir(first);
       git(first, ['init', '-b', 'main']);

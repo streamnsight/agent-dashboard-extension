@@ -224,9 +224,52 @@ async function verifyClaudeSessions(runner, first, worktree) {
     await assert.rejects(fs.access(started), { code: 'ENOENT' });
     assert.equal((await runner.call('resolveProject', { path: first })).planningSession, latePin.id);
     console.log('The visible terminal action resumed the newly saved Planning Chat UUID with its original guide');
+    if (native) await verifyLiveEditor(runner, project, browser, master, stateFile);
   } finally {
     await browser.close();
   }
+}
+
+async function verifyLiveEditor(runner, project, browser, page, stateFile) {
+  assert.equal(vscode.workspace.workspaceFolders.length, 2);
+  const sessionId = randomUUID();
+  const cwd = project.path;
+  const name = 'Waiting Claude editor chat';
+  const waitingFor = 'Approve the request in the original Claude editor';
+  const prompt = 'The original Claude editor conversation';
+  const filename = await saveHistory(sessionId, cwd, prompt);
+  const original = await fs.readFile(filename, 'utf8');
+  const pid = 314159;
+  const directory = path.join(process.env.CLAUDE_CONFIG_DIR, 'sessions');
+  await fs.mkdir(directory, { recursive: true });
+  await fs.writeFile(path.join(directory, `${pid}.json`), JSON.stringify({ sessionId, pid, entrypoint: 'claude-vscode' }));
+  await changeInventory(stateFile, rows => rows.push({
+    sessionId, cwd, name, kind: 'interactive', status: 'waiting', waitingFor, pid
+  }));
+  const session = async () => (await runner.call('board')).sessions[`claude:${sessionId}`];
+  await until(async () => (await session())?.launcher === 'claude-vscode', 'the live Claude editor was not discovered');
+  await runner.call('planning', { projectId: project.id, sessionId, agent: 'claude', replace: true });
+
+  await page.bringToFront();
+  const uri = vscode.Uri.parse(`${vscode.env.uriScheme}://anthropic.claude-code/open?session=${sessionId}`);
+  await vscode.commands.executeCommand('vscode.open', await vscode.env.asExternalUri(uri));
+  await expectChat(page, prompt);
+  const tab = vscode.window.tabGroups.activeTabGroup.activeTab;
+  assert.ok(tab?.input instanceof vscode.TabInputWebview && tab.input.viewType.endsWith('claudeVSCodePanel'));
+  const windowCount = page.context().pages().length;
+  for (const action of ['Open Session', 'Planning Chat']) {
+    await vscode.commands.executeCommand('agentDashboard.openGlobalBoard');
+    const { frame } = await findBoard(browser, page, '');
+    const projectLane = lane(frame, project.name);
+    const target = action === 'Open Session' ? projectLane.locator('article.card').filter({ hasText: name }) : projectLane;
+    assert.notEqual(vscode.window.tabGroups.activeTabGroup.activeTab, tab);
+    await target.getByRole('button', { name: action, exact: true }).click();
+    await until(() => vscode.window.tabGroups.activeTabGroup.activeTab === tab, `${action} did not reveal the original Claude editor tab`);
+    assert.equal(page.context().pages().length, windowCount);
+    assert.equal((await session())?.reason, waitingFor);
+    assert.equal(await fs.readFile(filename, 'utf8'), original);
+  }
+  console.log('Open Session and Planning Chat revealed the original waiting Claude panel in the multi-root workspace');
 }
 
 async function chooseTerminal(page, explanation, filename) {

@@ -13,12 +13,15 @@ const { promisify } = require('node:util');
 
 const run = promisify(execFile);
 
-function workspaceContains(directory) {
-  return directory && vscode.workspace.workspaceFolders?.some(folder => {
-    if (folder.uri.scheme !== 'file') return false;
-    const relative = path.relative(folder.uri.fsPath, directory);
-    return relative === '' || (!relative.startsWith(`..${path.sep}`) && relative !== '..' && !path.isAbsolute(relative));
-  });
+async function workspaceContains(directory) {
+  if (!directory) return false;
+  for (const { uri } of vscode.workspace.workspaceFolders || []) {
+    if (uri.scheme !== 'file') continue;
+    const root = await fs.realpath(uri.fsPath).catch(() => uri.fsPath);
+    const relative = path.relative(root, directory);
+    if (relative === '' || (!relative.startsWith(`..${path.sep}`) && relative !== '..' && !path.isAbsolute(relative))) return true;
+  }
+  return false;
 }
 
 const claudeExtension = 'anthropic.claude-code';
@@ -88,7 +91,7 @@ class Sessions {
       }
       if (session.cwd && session.launcher?.endsWith('-vscode')) {
         const cwd = await fs.realpath(session.cwd).catch(() => session.cwd);
-        if (live && !workspaceContains(cwd)) return false;
+        if (live && !await workspaceContains(cwd)) return false;
       }
     }
     if (session.agent === 'codex') {
@@ -136,6 +139,11 @@ class Sessions {
     const background = session.launcher === 'claude-background';
     const live = session.pid > 0 || (!session.agentViewMissing &&
       (['active', 'waiting'].includes(session.status) || (session.status === 'unknown' && (background || session.fromHook))));
+    if (session.launcher === 'claude-vscode' && ((live && options.fromWindowOpen) || !await workspaceContains(session.cwd))) {
+      if (!live) return false;
+      void vscode.window.showWarningMessage(`Continue Claude Code session ${session.id} in its original VS Code window to keep its pending requests.`);
+      return;
+    }
     const historyEnv = this.claudeHistoryEnvironment();
     const legacy = background && !claudeSessionId.test(session.id);
     const recoveredId = legacy && !live && await this.legacyClaudeSessionId(session, historyEnv);

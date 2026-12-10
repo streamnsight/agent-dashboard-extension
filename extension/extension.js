@@ -512,6 +512,12 @@ class Dashboard {
       return this.showPlanning(project, request);
     }
     try {
+      const { agent = project.planningAgent, sessionId, replace } = request.selection;
+      const id = sessionId || (!replace && project.planningSession);
+      if (agent === 'claude' && id) {
+        const { sessions } = await this.runner.call('board');
+        if (sessions[`claude:${id}`]?.launcher === 'claude-vscode') return this.showPlanning(project, request);
+      }
       await this.openProjectFolder(project, 'planning', request);
     } catch (error) {
       return this.planningLaunchError(error.message, () => this.routePlanning(project, request));
@@ -569,7 +575,7 @@ class Dashboard {
       return this.showProjectBoard(project, request.taskKey);
     }
     if (kind === 'claude-session') return this.resumeClaudeSession(root, request);
-    await this.showPlanning({ path: root }, request);
+    await this.showPlanning({ path: root }, { ...request, fromWindowOpen: true });
   }
 
   watchProjectPreferences() {
@@ -687,7 +693,8 @@ class Dashboard {
       }
       const options = { planning: true, terminal, planningInstructions: instructions };
       const opened = session.agent === 'claude'
-        ? await this.openClaudeSession(session, runtime, { ...options, planningProjectId: project.id, draft: Boolean(draftRequest) })
+        ? await this.openClaudeSession(session, runtime, { ...options, planningProjectId: project.id, draft: Boolean(draftRequest),
+          fromWindowOpen: request.fromWindowOpen })
         : await this.sessions.open(session, runtime, { ...options,
           onLaunchFailure: reason => this.guard(() => this.planningLaunchError(reason, retry)) });
       if (opened !== undefined) this.planningOpened(session, opened, draftRequest);
@@ -931,9 +938,12 @@ class Dashboard {
       id: session.id, terminal: options.terminal,
       planningProjectId: options.planningProjectId, draft: options.draft
     };
-    if (await this.projectWindowRoot() === cwd) {
-      const refreshSession = async () => (await this.resolveClaudeSession(cwd, request)).session;
-      return this.sessions.open(await refreshSession(), runtime, { ...options, refreshSession });
+    const refreshSession = async () => (await this.resolveClaudeSession(cwd, request)).session;
+    const current = await refreshSession();
+    // Claude can reveal an existing editor only in the VS Code window that owns it.
+    if (current.launcher === 'claude-vscode' || await this.projectWindowRoot() === cwd) {
+      const opened = await this.sessions.open(current, runtime, { ...options, refreshSession });
+      if (opened !== false) return opened;
     }
     await this.runner.queueWindowOpen('claude-session', cwd, request);
     await this.openFolder(cwd);
@@ -957,7 +967,8 @@ class Dashboard {
     const runtime = await this.runner.health();
     if (!runtime) throw new Error('Start the runner, then reopen the Claude Code session.');
     const { session, project } = await this.resolveClaudeSession(root, request);
-    const options = { terminal: request.terminal, refreshSession: async () => (await this.resolveClaudeSession(root, request)).session };
+    const options = { terminal: request.terminal, fromWindowOpen: true,
+      refreshSession: async () => (await this.resolveClaudeSession(root, request)).session };
     if (project) {
       options.planning = true;
       options.planningInstructions = await this.planningInstructions(project.path);

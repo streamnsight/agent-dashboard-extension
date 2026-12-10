@@ -216,14 +216,14 @@ async function claudeWindow(t, { installed = true, history = true, choice, failL
         return terminal;
       }
     },
-    workspace: { getConfiguration: () => ({ get: () => environment }) },
+    workspace: { workspaceFolders: [{ uri: { scheme: 'file', fsPath: root } }], getConfiguration: () => ({ get: () => environment }) },
     extensions: { getExtension: id => id === 'anthropic.claude-code' && installed },
     commands: { async executeCommand(...args) { calls.push(args); if (failLink && args[0] === 'vscode.open') throw new Error('handler failed'); } },
     Uri: { parse: uri => uri },
     env: { uriScheme: 'vscode-insiders', asExternalUri: async uri => `${uri}&windowId=3` },
     ViewColumn: { Beside: -2 }
   };
-  return { launcher: createLauncher(vscode), chat: { id: claudeId, agent: 'claude', cwd, status: 'idle' }, calls, terminals, config };
+  return { launcher: createLauncher(vscode), chat: { id: claudeId, agent: 'claude', cwd, status: 'idle' }, calls, terminals, config, vscode };
 }
 
 test('Claude saved sessions and stopped managed jobs open by full ID in the native chat', async t => {
@@ -378,6 +378,21 @@ test('a live foreground terminal keeps its request, and a live Claude editor cha
   assert.equal(calls[0].length, 2);
   assert.equal(await launcher.open({ ...chat, launcher: 'claude-vscode', status: 'waiting' }, claudeRuntime), true);
   assert.deepEqual(calls[1], ['vscode.open', `vscode-insiders://anthropic.claude-code/open?session=${claudeId}&windowId=3`]);
+});
+
+test('a live Claude editor session outside the current workspace or received in a folder handoff keeps its original window', async t => {
+  const { launcher, chat, calls, vscode } = await claudeWindow(t);
+  const waiting = { ...chat, launcher: 'claude-vscode', pid: 123, status: 'waiting' };
+  assert.equal(await launcher.open(waiting, claudeRuntime, { fromWindowOpen: true }), undefined);
+  vscode.workspace.workspaceFolders[0].uri.fsPath = path.join(chat.cwd, 'another-folder');
+  assert.equal(await launcher.open(waiting, claudeRuntime), undefined);
+  assert.equal(await launcher.open({ ...waiting, pid: 0, status: 'idle' }, claudeRuntime), false);
+  assert.equal(calls.length, 2);
+  for (const [kind, message, ...actions] of calls) {
+    assert.equal(kind, 'warning');
+    assert.match(message, /original VS Code window/);
+    assert.deepEqual(actions, []);
+  }
 });
 
 test('a new Claude Planning Chat requires consent and starts with the pinned ID and instructions', async t => {

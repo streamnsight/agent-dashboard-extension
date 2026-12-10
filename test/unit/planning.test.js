@@ -76,7 +76,7 @@ function planningWindow({ sidebar = true, action, chat, available = true, worksp
     openManagedPlanningSidebar: async id => { calls.push(['sidebar', id]); return false; },
     open: async (selected, runtime, options) => { calls.push(['terminal', selected.id, options.terminal]); return true; }
   };
-  return { dashboard, project, calls, saved };
+  return { dashboard, project, calls, saved, vscode };
 }
 
 test('a separate Codex server offers reload and an explicit terminal choice', async () => {
@@ -208,8 +208,8 @@ test('Claude board and Planning Chat opens route the exact session to its worktr
   };
   while (requests.length) await dashboard.resumeWindowOpen('claude-session', cwd);
   assert.deepEqual(calls.filter(([name]) => name === 'claude').map(([, , options]) => options), [
-    { terminal: false }, { terminal: false },
-    { terminal: false, planning: true, planningInstructions: `Use ${project.path} for planning.` }
+    { terminal: false, fromWindowOpen: true }, { terminal: false, fromWindowOpen: true },
+    { terminal: false, fromWindowOpen: true, planning: true, planningInstructions: `Use ${project.path} for planning.` }
   ]);
 });
 
@@ -237,6 +237,38 @@ test('opening a Claude job from its worktree checks current Agent View status', 
   } };
   await dashboard.openSession(connection, { runId: 'job' });
   assert.equal(current.agentViewMissing, true);
+});
+
+test('Claude cards and Planning Chat keep a waiting editor session in the current multi-root workspace', async () => {
+  const { dashboard, project, vscode } = planningWindow({ workspaceFile: 'Dashboard.code-workspace' });
+  vscode.workspace.workspaceFolders.push({ uri: { scheme: 'file', fsPath: path.dirname(project.path) } });
+  const id = '58a3673e-4a1c-48ad-b194-94ed705092a4';
+  const key = `claude:${id}`;
+  const saved = { id, agent: 'claude', launcher: 'claude-interactive', cwd: project.path, status: 'idle' };
+  const waiting = { ...saved, launcher: 'claude-vscode', status: 'waiting', pid: 1234, reason: 'Approve the original request' };
+  Object.assign(project, { planningAgent: 'claude', planningSession: id });
+  const originalCall = dashboard.runner.call;
+  dashboard.runner.call = async (method, args) => {
+    if (method === 'board') return { projects: { [project.id]: project }, sessions: { [key]: waiting } };
+    if (method === 'planning') return waiting;
+    return originalCall(method, args);
+  };
+  dashboard.runner.queueWindowOpen = async () => assert.fail('queued a new window for a live editor');
+  dashboard.openFolder = async () => assert.fail('opened a folder window for a live editor');
+  const opened = [];
+  dashboard.sessions.open = async (session, runtime, options) => {
+    assert.deepEqual(session, waiting);
+    assert.deepEqual(await options.refreshSession(), waiting);
+    opened.push(options.planning ? 'planning' : 'card');
+    return true;
+  };
+  const task = { projectId: project.id, runId: 'editor' };
+  const state = { runs: { editor: { agent: 'claude', sessionId: id } }, sessions: { [key]: saved } };
+  for (const projectId of ['', project.id]) {
+    await dashboard.openSession({ projectId, panel: { viewColumn: 1 }, state }, task);
+  }
+  await dashboard.planning(project);
+  assert.deepEqual(opened, ['card', 'card', 'planning']);
 });
 
 test('a selected window reload reopens the exact pin when the sidebar bridge is ready', async t => {
