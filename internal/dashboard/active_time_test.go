@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -531,6 +532,144 @@ func TestActiveTimeRefinesEarlierTurnsInSavedTranscript(t *testing.T) {
 			if log == nil || !reflect.DeepEqual(log.Intervals, want) || log.Open == nil || *log.Open != wantOpen ||
 				session.TurnID != next.ID || session.taskStatus() != SessionActive || log.Incomplete {
 				t.Fatalf("saved history should refine each measured turn and retain live work: timing=%+v, session=%+v, want %v and open %v", log, session, want, wantOpen)
+			}
+		})
+	}
+}
+
+func TestActiveTimeRecoversSavedTranscriptDuringPollingAndDetails(t *testing.T) {
+	for _, scenario := range []string{"polling", "lagging transcript", "details"} {
+		t.Run(scenario, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			store, createProvider, _ := activeTimeCodexFixture(t)
+			codex := createProvider()
+			engine := NewEngine(store, ProviderConfig{})
+			engine.providers[CodexAgent] = codex
+			base := time.Now().Unix() - 60
+			at := func(offset int64) int64 { return (base + offset) * 1_000 }
+			apply := func(sessions ...Session) {
+				t.Helper()
+				must(t, engine.applySnapshot(ctx, providerSnapshot{agent: CodexAgent, sessions: sessions}))
+			}
+			observe := func(receipt int64, status string, turns ...codexTurn) {
+				t.Helper()
+				known := *readState(t, store).Sessions["codex:thread"]
+				thread := codexThread{ID: known.ID, UpdatedAt: base + receipt, Turns: turns}
+				thread.Status.Type = status
+				session := codex.threadSession(thread, known)
+				session.activeTime.at = at(receipt)
+				apply(session)
+			}
+			check := func(end int64) {
+				t.Helper()
+				state := readState(t, store)
+				session := state.Sessions["codex:thread"]
+				log := state.Runs["attempt"].ActiveTime[workerTime]
+				want := []activeInterval{{at(1), at(end)}}
+				if session.taskStatus() != SessionActive || session.TurnID != "second" ||
+					log == nil || log.Open == nil || log.Open.Start != at(11) || !reflect.DeepEqual(log.Intervals, want) {
+					t.Fatalf("timing = %+v and session = %+v, want %v and active second turn", log, session, want)
+				}
+			}
+			first := codexTurn{ID: "first", Status: "inProgress", StartedAt: base + 1}
+			second := codexTurn{ID: "second", Status: "inProgress", StartedAt: base + 11}
+			observe(2, "active", first)
+			observe(10, "idle")
+			observe(12, "active", second)
+			check(10)
+
+			listed := codexThread{ID: "thread", UpdatedAt: base + 12}
+			listed.Status.Type = "active"
+			saved := listed
+			first.Status = "completed"
+			saved.Turns = []codexTurn{first, second}
+			encode := func(value any) string {
+				t.Helper()
+				raw, err := json.Marshal(value)
+				must(t, err)
+				return string(raw)
+			}
+			listReply := encode(map[string]any{"data": []codexThread{listed}})
+			headerReply := encode(map[string]any{"thread": listed})
+			laggingReply := encode(map[string]any{"thread": saved})
+			saved.Turns[0].CompletedAt = base + 5
+			if scenario == "details" {
+				// This full read has the old completion and a stale thread status.
+				saved.Status.Type = "idle"
+				saved.Turns = saved.Turns[:1]
+			}
+			historyReply := encode(map[string]any{"thread": saved})
+			socketDir, err := socketTestTemp("ade-time-read-")
+			must(t, err)
+			t.Cleanup(func() { _ = os.RemoveAll(socketDir) })
+			t.Setenv("CODEX_HOME", socketDir)
+			codex.socket, codex.version = filepath.Join(socketDir, "codex.sock"), "fixture"
+			var fullReads atomic.Int32
+			serveCodexFixture(t, codex.socket, func(message rpcMessage) string {
+				switch message.Method {
+				case "thread/list":
+					return listReply
+				case "thread/read":
+					var params struct {
+						IncludeTurns bool `json:"includeTurns"`
+					}
+					_ = json.Unmarshal(message.Params, &params)
+					if !params.IncludeTurns {
+						return headerReply
+					}
+					if fullReads.Add(1) == 1 && scenario == "lagging transcript" {
+						return laggingReply
+					}
+					return historyReply
+				}
+				return "{}"
+			})
+			client, err := codex.connected(ctx)
+			must(t, err)
+			defer client.conn.Close()
+			codex.recordSubscription(client, "thread")
+			poll := func() {
+				t.Helper()
+				known := *readState(t, store).Sessions["codex:thread"]
+				sessions, err := codex.Inventory(ctx, []Session{known})
+				must(t, err)
+				apply(sessions...)
+			}
+			expireRetry := func() {
+				codex.connectMu.Lock()
+				defer codex.connectMu.Unlock()
+				codex.timingReadAfter["thread"] = time.Now()
+			}
+			wantReads := int32(1)
+			switch scenario {
+			case "details":
+				before := readState(t, store).Runs["attempt"].ActiveTime[workerTime].Open
+				_, err := engine.Details(ctx, "task", false)
+				must(t, err)
+				check(5)
+				if after := readState(t, store).Runs["attempt"].ActiveTime[workerTime].Open; !reflect.DeepEqual(after, before) {
+					t.Fatalf("opening details changed the live interval from %v to %v", before, after)
+				}
+			case "polling":
+				poll()
+				check(5)
+				expireRetry()
+				poll()
+			case "lagging transcript":
+				poll()
+				poll()
+				check(10)
+				if reads := fullReads.Load(); reads != 1 {
+					t.Fatalf("two immediate polls made %d full reads, want one", reads)
+				}
+				expireRetry()
+				poll()
+				check(5)
+				wantReads = 2
+			}
+			if reads := fullReads.Load(); reads != wantReads {
+				t.Fatalf("%s made %d full reads, want %d", scenario, reads, wantReads)
 			}
 		})
 	}

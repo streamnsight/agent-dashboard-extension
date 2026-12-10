@@ -63,6 +63,8 @@ type Codex struct {
 	eventsMu   sync.Mutex
 	events     map[string]*codexEvents
 	replyMu    sync.Mutex
+
+	timingReadAfter map[string]time.Time // Guarded by connectMu.
 }
 
 const (
@@ -129,6 +131,7 @@ func (c *Codex) connected(ctx context.Context) (*rpcSocket, error) {
 	}
 	c.client = client
 	c.subscribed = make(map[string]bool)
+	c.timingReadAfter = nil
 	return client, nil
 }
 
@@ -351,6 +354,25 @@ type codexTurn struct {
 	} `json:"error"`
 }
 
+func (obs *activeTimeObservation) addSavedTurnTimes(turns []codexTurn) {
+	for _, turn := range turns {
+		if turn.ID == "" || (turn.StartedAt <= 0 && turn.CompletedAt <= 0) {
+			continue
+		}
+		if obs.savedTurns == nil {
+			obs.savedTurns = &map[string]activeInterval{}
+		}
+		saved := (*obs.savedTurns)[turn.ID]
+		if turn.StartedAt > 0 {
+			saved.Start = turn.StartedAt * 1000
+		}
+		if turn.CompletedAt > 0 {
+			saved.End = turn.CompletedAt * 1000
+		}
+		(*obs.savedTurns)[turn.ID] = saved
+	}
+}
+
 func (c *Codex) threadSession(thread codexThread, known Session) Session {
 	result := known
 	result.activeTime = activeTimeObservation{at: nowMillis()}
@@ -409,25 +431,7 @@ func (c *Codex) threadSession(thread codexThread, known Session) Session {
 		last := thread.Turns[len(thread.Turns)-1]
 		finished := last.Status == "completed" || last.Status == "failed" || last.Status == "interrupted"
 		if result.Managed && result.Owned {
-			if last.ID != "" && (finished || (thread.Status.Type == "active" && last.Status == "inProgress")) {
-				result.activeTime.nativeTurn = last.ID
-				result.activeTime.start = last.StartedAt * 1000
-				result.activeTime.end = last.CompletedAt * 1000
-			}
-			// Earlier turns can supply saved boundaries without changing the live turn.
-			var earlierTurns map[string]activeInterval
-			for _, turn := range thread.Turns[:len(thread.Turns)-1] {
-				if turn.ID == "" || (turn.StartedAt <= 0 && turn.CompletedAt <= 0) {
-					continue
-				}
-				if earlierTurns == nil {
-					earlierTurns = make(map[string]activeInterval)
-				}
-				earlierTurns[turn.ID] = activeInterval{Start: turn.StartedAt * 1000, End: turn.CompletedAt * 1000}
-			}
-			if earlierTurns != nil {
-				result.activeTime.earlierTurns = &earlierTurns
-			}
+			result.activeTime.addSavedTurnTimes(thread.Turns)
 		}
 		if finished && result.Managed && result.Owned && thread.Status.Type != "active" && result.taskStatus() != SessionWaiting &&
 			!known.turnFinished(last.ID) && last.ID != "" {
@@ -468,7 +472,10 @@ func (c *Codex) threadSession(thread codexThread, known Session) Session {
 		if finished && result.activeTime.status == "" && result.taskStatus() != SessionWaiting {
 			switch {
 			case thread.Status.Type != "active":
-				result.activeTime.status, result.activeTime.end = SessionDone, last.CompletedAt*1000
+				result.activeTime.status = SessionDone
+				if !result.Managed || !result.Owned || last.ID == "" {
+					result.activeTime.end = last.CompletedAt * 1000
+				}
 			case result.Managed && result.Owned && last.ID != "" && last.ID == result.TurnID:
 				// The thread is active, but its identified turn has ended.
 				// Timing can start again when the next turn is identified.
@@ -523,9 +530,14 @@ func (c *Codex) Inventory(ctx context.Context, tracked []Session) ([]Session, er
 			result = append(result, details.Session)
 		}
 	}
+	var timingReads map[string]bool
+	if len(tracked) > 0 {
+		timingReads = c.pendingActiveTimeReads(ctx)
+	}
 	for index, session := range result {
 		if session.Owned && session.Managed && (session.TurnInterrupted || session.Status == SessionUnknown ||
 			(session.Status == SessionActive && session.turnFinished(session.TurnID))) {
+			delete(timingReads, session.ID)
 			if details, err := c.readThread(ctx, client, session, true); err == nil {
 				session, result[index] = details.Session, details.Session
 			}
@@ -537,13 +549,70 @@ func (c *Codex) Inventory(ctx context.Context, tracked []Session) ([]Session, er
 			c.connectMu.Unlock()
 			if err := c.restoreSubscription(ctx, client, session.ID); err == nil &&
 				(session.Input.pending() || (session.Managed && (reconnecting || session.Status == SessionIdle))) {
+				delete(timingReads, session.ID)
 				if details, err := c.readThread(ctx, client, session, true); err == nil {
 					result[index] = details.Session
 				}
 			}
 		}
 	}
+	c.readInventoryTiming(ctx, client, result, timingReads)
 	return result, nil
+}
+
+func (c *Codex) pendingActiveTimeReads(ctx context.Context) map[string]bool {
+	if c.store == nil {
+		return nil
+	}
+	state, err := c.store.Read(ctx)
+	if err != nil {
+		return nil
+	}
+	pending := make(map[string]bool)
+	for _, run := range state.Runs {
+		for _, log := range run.ActiveTime {
+			for _, bounds := range log.Native {
+				if session := state.Sessions[bounds.Session]; session != nil && session.Agent == CodexAgent && session.Managed && session.Owned {
+					pending[session.ID] = true
+				}
+			}
+		}
+	}
+	return pending
+}
+
+func (c *Codex) readInventoryTiming(ctx context.Context, client *rpcSocket, sessions []Session, pending map[string]bool) {
+	if len(pending) == 0 {
+		return
+	}
+	probe, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	for i := range sessions {
+		if probe.Err() != nil {
+			return
+		}
+		session := &sessions[i]
+		if !pending[session.ID] || !session.Managed || !session.Owned {
+			continue
+		}
+		c.connectMu.Lock()
+		now := time.Now()
+		due := c.client == client && !now.Before(c.timingReadAfter[session.ID])
+		if due {
+			if c.timingReadAfter == nil {
+				c.timingReadAfter = make(map[string]time.Time)
+			}
+			// A saved transcript can lag the live status or omit timestamps.
+			c.timingReadAfter[session.ID] = now.Add(30 * time.Second)
+		}
+		c.connectMu.Unlock()
+		if due {
+			if thread, err := readCodexThread(probe, client, session.ID, true); err == nil {
+				// The live inventory already supplied this observation's status.
+				session.activeTime.addSavedTurnTimes(thread.Turns)
+			}
+		}
+	}
 }
 
 func (c *Codex) Start(ctx context.Context, launch Launch, bind func(Session) error) error {
@@ -746,6 +815,9 @@ func (c *Codex) Details(ctx context.Context, session Session) (SessionDetails, e
 	result, err := c.readThread(ctx, client, session, true)
 	if err != nil {
 		result = SessionDetails{Session: session}
+	} else if timing := result.Session.activeTime; timing.hasSavedNativeTime() {
+		timing.timestampsOnly = true
+		c.persistWorkerObservation(session.ID, timing, nil)
 	}
 	return c.withPendingRequests(result), nil
 }

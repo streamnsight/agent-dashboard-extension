@@ -50,11 +50,11 @@ type activeTimeObservation struct {
 	nativeTurn     string
 	waitTurn       string
 	timestampsOnly bool
-	earlierTurns   *map[string]activeInterval // Keep Session comparable.
+	savedTurns     *map[string]activeInterval // Keep Session comparable.
 }
 
 func (obs activeTimeObservation) hasSavedNativeTime() bool {
-	return obs.earlierTurns != nil || (obs.nativeTurn != "" && (obs.start > 0 || obs.end > 0))
+	return obs.savedTurns != nil || (obs.nativeTurn != "" && (obs.start > 0 || obs.end > 0))
 }
 
 func (session *Session) rememberObservedWait(at int64, turnID string) {
@@ -132,12 +132,12 @@ func (log *activeTimeLog) bindTurn(key string, session *Session, native bool) {
 
 func (log *activeTimeLog) refineNativeTime(key string, obs activeTimeObservation) {
 	log.refineNativeTurn(key, obs.nativeTurn, obs.at, activeInterval{Start: obs.start, End: obs.end})
-	if obs.earlierTurns == nil {
+	if obs.savedTurns == nil {
 		return
 	}
 	// Look up the turns with pending corrections, even for long transcripts.
 	for turn := range log.Native {
-		if saved, ok := (*obs.earlierTurns)[turn]; ok {
+		if saved, ok := (*obs.savedTurns)[turn]; ok {
 			log.refineNativeTurn(key, turn, obs.at, saved)
 		}
 	}
