@@ -165,6 +165,9 @@ func recordObservation(state *State, session Session, projectID string) error {
 	taskID := session.TaskID
 	session.TaskID = ""
 	for _, project := range state.Projects {
+		if setup := project.PendingCodexPlanning; setup != nil && session.Agent == CodexAgent && session.ID == setup.Session.ID {
+			return nil
+		}
 		if session.Agent == CodexAgent && project.ownsReviewer(session.ID) {
 			session.Managed, session.Owned = true, true
 			state.Sessions[key] = &session

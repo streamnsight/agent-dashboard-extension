@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -136,17 +137,26 @@ func TestClaudePlanningReusesPinBeforeAndAfterSavingHistory(t *testing.T) {
 
 	history := filepath.Join(profile, "projects", claudeDirectorySeparator.ReplaceAllString(project.Path, "-"), first.ID+".jsonl")
 	must(t, os.MkdirAll(filepath.Dir(history), 0o700))
-	const brief = `{"type":"user","message":{"content":"Build an export for the project"}}` + "\n"
-	write(t, history, brief)
 	restarted, _, claude := simulatedEngine(store)
-	resumed, err := restarted.Planning(ctx, project.ID, "", "", "Planning guide", false)
+	write(t, history, "")
+	retried, err = restarted.Planning(ctx, project.ID, "", "", "Planning guide", false)
 	must(t, err)
-	if resumed.ID != first.ID || resumed.CWD != first.CWD || resumed.Launcher != "claude-interactive" || resumed.Status != SessionIdle || claude.starts != 0 {
-		t.Fatalf("a saved conversation should resume even when absent from Agent View: %+v", resumed)
+	if retried != first {
+		t.Fatalf("an empty transcript should keep the allocated startup ID: %+v", retried)
 	}
-	contents, err := os.ReadFile(history)
-	must(t, err)
-	if string(contents) != brief {
-		t.Fatal("reopening the chat changed its transcript")
+	const brief = `{"type":"user","message":{"content":"Build an export for the project"}}` + "\n"
+	largeEntry := `{"type":"user","message":{"content":"` + strings.Repeat("a", claudeTranscriptTail+1) + `"}}` + "\n"
+	for _, transcript := range []string{brief, brief + largeEntry} {
+		write(t, history, transcript)
+		resumed, err := restarted.Planning(ctx, project.ID, "", "", "Planning guide", false)
+		must(t, err)
+		if resumed.ID != first.ID || resumed.CWD != first.CWD || resumed.Launcher != "claude-interactive" || resumed.Status != SessionIdle || claude.starts != 0 {
+			t.Fatalf("a saved conversation of %d bytes should resume even when absent from Agent View: %+v", len(transcript), resumed)
+		}
+		contents, err := os.ReadFile(history)
+		must(t, err)
+		if string(contents) != transcript {
+			t.Fatal("reopening the chat changed its transcript")
+		}
 	}
 }

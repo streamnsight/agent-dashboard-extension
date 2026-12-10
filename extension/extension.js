@@ -201,7 +201,7 @@ class Dashboard {
       }
       const preview = connection.preview;
       const saved = state.plans?.[preview?.projectId];
-      if (preview?.plan && saved && (saved.revision !== preview.plan.revision ||
+      if (preview?.plan && saved?.revision && (saved.revision !== preview.plan.revision ||
           saved.publishedRevision !== preview.plan.publishedRevision || saved.changeCount !== preview.plan.changes.length)) {
         await this.updatePreview(connection, preview).catch(() => {});
       }
@@ -444,6 +444,7 @@ class Dashboard {
 
   async choosePlanning(project, { confirm, title = `Choose a planning chat for ${project.name}`, agent, preferredSession, unavailableSession } = {}) {
     if (!confirm && project.planningSession) return {};
+    if (!confirm && !agent && project.pendingCodexPlanning) return { agent: 'codex' };
     const sessions = await this.runner.call('planningChoices', { projectId: project.id, path: project.path }) || [];
     if (!confirm && !sessions.length) return { agent };
     const isPinned = session => session.agent === project.planningAgent && session.id === project.planningSession;

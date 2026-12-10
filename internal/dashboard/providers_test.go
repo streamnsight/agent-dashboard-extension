@@ -163,6 +163,12 @@ func TestCodexWebSocketKeepsRequestOnOwningConnection(t *testing.T) {
 }
 
 func TestCodexPlanningSeedsPinnedThreadWithoutATurn(t *testing.T) {
+	t.Run("new chat", func(t *testing.T) { checkCodexPlanningSetup(t, false) })
+	t.Run("retry after rejected guide", func(t *testing.T) { checkCodexPlanningSetup(t, true) })
+}
+
+func checkCodexPlanningSetup(t *testing.T, rejectFirst bool) {
+	t.Helper()
 	ctx := context.Background()
 	store, root := testStore(t)
 	project, err := store.Register(ctx, root, CodexAgent)
@@ -175,6 +181,7 @@ func TestCodexPlanningSeedsPinnedThreadWithoutATurn(t *testing.T) {
 	must(t, err)
 	defer listener.Close()
 	requests := make(chan rpcMessage, 8)
+	var injections atomic.Int32
 	upgrader := websocket.Upgrader{}
 	server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		client, err := upgrader.Upgrade(w, req, nil)
@@ -190,45 +197,86 @@ func TestCodexPlanningSeedsPinnedThreadWithoutATurn(t *testing.T) {
 			if len(message.ID) == 0 {
 				continue
 			}
-			result := json.RawMessage(`{}`)
+			reply := rpcMessage{ID: message.ID, Result: json.RawMessage(`{}`)}
 			if message.Method != "initialize" && message.Method != "config/read" {
 				requests <- message
 			}
-			if message.Method == "thread/start" {
-				result = json.RawMessage(`{"thread":{"id":"project-planning"}}`)
+			switch message.Method {
+			case "thread/start", "thread/resume":
+				reply.Result = json.RawMessage(`{"thread":{"id":"project-planning"}}`)
+			case "thread/inject_items":
+				if injections.Add(1) == 1 && rejectFirst {
+					reply.Result = nil
+					reply.Error = &rpcError{Code: -32000, Message: "fixture rejected the guide before saving it"}
+				}
 			}
-			if client.WriteJSON(map[string]any{"id": message.ID, "result": result}) != nil {
+			if client.WriteJSON(reply) != nil {
 				return
 			}
 		}
 	})}
 	go func() { _ = server.Serve(listener) }()
 	defer server.Close()
-	provider := &Codex{socket: socket, version: "fixture", events: map[string]*codexEvents{}}
-	defer func() {
-		if provider.client != nil {
-			_ = provider.client.conn.Close()
-		}
-	}()
-	api := localAPI{engine: &Engine{store: store, providers: map[string]Provider{CodexAgent: provider}}}
+	newAPI := func(store *Store) localAPI {
+		provider := &Codex{socket: socket, version: "fixture", events: map[string]*codexEvents{}}
+		t.Cleanup(func() {
+			if provider.client != nil {
+				_ = provider.client.conn.Close()
+			}
+		})
+		return localAPI{engine: &Engine{store: store, providers: map[string]Provider{CodexAgent: provider}}}
+	}
+	api := newAPI(store)
+	const threadID = "project-planning"
 	request := apiRequest{Action: "planning", ProjectID: project.ID, Instructions: "Draft tasks in PLAN.md.\nWait for the user's brief."}
 	opened, err := api.invoke(ctx, request)
-	must(t, err)
-	session := opened.(Session)
-	if session.ID != "project-planning" || session.CWD != root || !session.Owned || session.Managed {
-		t.Fatalf("unexpected planning session: %+v", session)
-	}
 	if len(requests) != 3 {
-		t.Fatalf("want start, instructions, and name with no model turn, got %d requests", len(requests))
+		t.Fatalf("want start, name, and instructions with no model turn, got %d requests", len(requests))
 	}
-	start, inject, name := <-requests, <-requests, <-requests
-	want := map[string]any{"threadId": session.ID, "items": []map[string]any{{
+	start, name, inject := <-requests, <-requests, <-requests
+	want := map[string]any{"threadId": threadID, "items": []map[string]any{{
 		"type": "message", "role": "developer", "content": []map[string]string{{"type": "input_text", "text": request.Instructions}},
 	}}}
-	wantJSON, err := json.Marshal(want)
-	must(t, err)
+	wantJSON, marshalErr := json.Marshal(want)
+	must(t, marshalErr)
 	if start.Method != "thread/start" || inject.Method != "thread/inject_items" || string(inject.Params) != string(wantJSON) || name.Method != "thread/name/set" {
 		t.Fatalf("wrong planning context or request order: %s, %s %s, %s", start.Method, inject.Method, inject.Params, name.Method)
+	}
+	if rejectFirst {
+		if err == nil || !strings.Contains(err.Error(), "fixture rejected the guide before saving it") {
+			t.Fatalf("expected the initial guide injection to fail: %v", err)
+		}
+		projectState := readState(t, store).Projects[project.ID]
+		if pending := projectState.PendingCodexPlanning; projectState.PlanningSession != "" || pending == nil || pending.Session.ID != threadID {
+			t.Fatalf("expected setup to reserve the thread without pinning it: %+v", projectState)
+		}
+		if _, err := api.engine.Planning(ctx, project.ID, CodexAgent, threadID, "", false); err == nil {
+			t.Fatal("selecting the pending chat by ID should not bypass its guide")
+		}
+		restarted, err := OpenStore(store.dataDir)
+		must(t, err)
+		t.Cleanup(func() { _ = restarted.Close() })
+		api = newAPI(restarted)
+		request.Instructions = ""
+		opened, err = api.invoke(ctx, request)
+		must(t, err)
+		if len(requests) != 2 {
+			t.Fatalf("want only a resume and guide injection on retry, got %d requests", len(requests))
+		}
+		resume, retry := <-requests, <-requests
+		if resume.Method != "thread/resume" || eventThread(resume.Params) != threadID || retry.Method != "thread/inject_items" || string(retry.Params) != string(wantJSON) {
+			t.Fatalf("retry did not load the same guide in the reserved thread: %s %s, %s %s", resume.Method, resume.Params, retry.Method, retry.Params)
+		}
+	} else {
+		must(t, err)
+	}
+	session := opened.(Session)
+	if session.ID != threadID || session.CWD != root || !session.Owned || session.Managed {
+		t.Fatalf("unexpected planning session: %+v", session)
+	}
+	projectState := readState(t, api.engine.store).Projects[project.ID]
+	if projectState.PendingCodexPlanning != nil || projectState.PlanningSession != session.ID {
+		t.Fatalf("guide delivery did not finish the pin: %+v", projectState)
 	}
 	reopened, err := api.invoke(ctx, request)
 	must(t, err)

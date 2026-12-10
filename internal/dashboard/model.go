@@ -41,6 +41,7 @@ type Project struct {
 	Revision              string                  `json:"revision,omitempty"`
 	PlanningAgent         string                  `json:"planningAgent,omitempty"`
 	PlanningSession       string                  `json:"planningSession,omitempty"`
+	PendingCodexPlanning  *codexPlanningSetup     `json:"pendingCodexPlanning,omitempty"`
 	CodexApprovalReviewer string                  `json:"codexApprovalReviewer"`
 	Coordination          *projectCoordination    `json:"coordination,omitempty"`
 	ReviewTurn            *finishedReviewTurn     `json:"reviewTurn,omitempty"`
@@ -48,6 +49,11 @@ type Project struct {
 	AgentLimit            projectPreference[int]  `json:"agentLimit"`
 
 	WaitingReviews map[string]*finishedReviewTurn `json:"waitingReviews,omitempty"`
+}
+
+type codexPlanningSetup struct {
+	Session      Session `json:"session"`
+	Instructions string  `json:"instructions,omitempty"`
 }
 
 type Task struct {

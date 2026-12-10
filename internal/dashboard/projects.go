@@ -155,17 +155,19 @@ func (s *Store) Preview(ctx context.Context, projectID string) (PlanPreview, err
 
 func readDraft(state State, project *Project) (Draft, error) {
 	markdown, err := os.ReadFile(filepath.Join(project.Path, "PLAN.md"))
-	emptyFile := errors.Is(err, os.ErrNotExist) || err == nil && len(bytes.TrimSpace(markdown)) == 0
-	if emptyFile && project.Revision == "" && !slices.ContainsFunc(visibleTasks(state, project.ID), func(task *Task) bool {
-		return task.Source == "plan" && task.Published
-	}) {
-		// A project awaiting its first draft has no plan to repair or publish.
-		return Draft{Revision: revisionOf(markdown), Tasks: []TaskSpec{}, Issues: []PlanIssue{}}, nil
-	}
 	if err != nil {
 		return Draft{}, err
 	}
+	if len(bytes.TrimSpace(markdown)) == 0 && awaitingFirstPlan(state, project) {
+		return Draft{Revision: revisionOf(markdown), Tasks: []TaskSpec{}, Issues: []PlanIssue{}}, nil
+	}
 	return ParsePlan(markdown), nil
+}
+
+func awaitingFirstPlan(state State, project *Project) bool {
+	return project.Revision == "" && !slices.ContainsFunc(visibleTasks(state, project.ID), func(task *Task) bool {
+		return task.Source == "plan" && task.Published
+	})
 }
 
 func previewPlan(state State, project *Project, draft Draft) PlanPreview {

@@ -36,9 +36,22 @@ func TestPlanReviewFollowsSavedDraft(t *testing.T) {
 		}
 		return revisionOf([]byte(markdown))
 	}
+	checkMissing := func() {
+		t.Helper()
+		if _, err := store.Preview(ctx, project.ID); !os.IsNotExist(err) {
+			t.Fatalf("a missing file should not replace a reviewed preview: %v", err)
+		}
+		for _, scope := range []string{"", project.ID} {
+			board, err := engine.Board(ctx, scope)
+			must(t, err)
+			if summary := board.Plans[project.ID]; summary != (planSummary{Empty: true}) {
+				t.Fatalf("a missing plan should offer Planning Chat without a saved revision: %+v", summary)
+			}
+		}
+	}
 	check(DraftTemplate, 0, 0, true, false)
 	must(t, os.Remove(plan))
-	check("", 0, 0, true, false)
+	checkMissing()
 	if _, err := os.Stat(plan); !os.IsNotExist(err) {
 		t.Fatalf("checking a missing draft changed the plan: %v", err)
 	}
@@ -50,6 +63,12 @@ func TestPlanReviewFollowsSavedDraft(t *testing.T) {
 	if len(readState(t, store).Tasks) != 0 {
 		t.Fatal("an unpublished plan queued work")
 	}
+	must(t, os.Rename(plan, plan+".saved"))
+	if _, err := store.Publish(ctx, project.ID, revision, false); !os.IsNotExist(err) {
+		t.Fatalf("publishing a missing first draft returned %v", err)
+	}
+	checkMissing()
+	must(t, os.Rename(plan+".saved", plan))
 	invalid := strings.ReplaceAll(draft, "Depends on: none", "Depends on: APP-99")
 	write(t, plan, invalid)
 	invalidRevision := check(invalid, 1, 1, false, true)

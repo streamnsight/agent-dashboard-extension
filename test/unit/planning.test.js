@@ -265,6 +265,13 @@ test('the board sends the bundled guide and owner question once when a new Codex
   ]);
 });
 
+test('opening Planning Chat continues a pending Codex setup', async () => {
+  const { dashboard, project, calls } = planningWindow();
+  const opening = { ...project, planningSession: '', pendingCodexPlanning: { session: { id: 'reserved' } } };
+  assert.deepEqual(await dashboard.choosePlanning(opening), { agent: 'codex' });
+  assert.deepEqual(calls, []);
+});
+
 test('a missing pin presents an explicit replacement choice before changing the pin', async () => {
   const { dashboard, project, calls } = planningWindow({ sidebar: false, available: false, action: 'Choose Chat', chat: 'existing' });
   await dashboard.planning(project);

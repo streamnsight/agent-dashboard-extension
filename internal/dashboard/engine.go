@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -608,6 +609,8 @@ func (e *Engine) Board(ctx context.Context, projectID string) (Board, error) {
 				board.Plans[id] = planSummary{Revision: draft.Revision, PublishedRevision: project.Revision,
 					ChangeCount: len(preview.Changes), IssueCount: len(draft.Issues), NeedsReview: preview.NeedsReview,
 					Empty: project.Revision == "" && !preview.NeedsReview && len(draft.Tasks) == 0}
+			} else if errors.Is(err, os.ErrNotExist) && awaitingFirstPlan(state, project) {
+				board.Plans[id] = planSummary{Empty: true}
 			}
 		}
 		if project.Paused && !project.HoldNewStarts && project.coordinationTurn() != nil {
