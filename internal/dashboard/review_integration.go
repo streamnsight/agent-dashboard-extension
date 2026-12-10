@@ -5,6 +5,7 @@ package dashboard
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"slices"
 )
@@ -51,17 +52,20 @@ func recordAcceptedResult(task *Task, run *Run, review *projectReview, commit, d
 	task.Integration, task.Deliverable = commit, deliverable
 }
 
-func (e *Engine) clearUnappliedReviewIntegration(ctx context.Context, run *Run, project *Project, review *projectReview) {
-	if err := e.store.Change(ctx, func(state *State) error {
-		if stored := state.Runs[run.ID]; stored != nil {
-			if intent := stored.ReviewIntegration; intent.matches(review) && !intent.applied(ctx, *project) && ctx.Err() == nil {
-				stored.ReviewIntegration = nil
-			}
-		}
-		return nil
-	}); err != nil && ctx.Err() == nil {
-		slog.Warn("clear unapplied review integration", "task", run.TaskKey, "error", err)
+func (e *Engine) reconcileReviewIntegration(ctx context.Context, project Project, intent *reviewIntegration, target string) (bool, error) {
+	applied := intent.applied(ctx, project)
+	journal := e.integrationJournal(intent)
+	found, err := journal.load()
+	if err == nil && found {
+		err = journal.recover(ctx, project.Path, applied)
 	}
+	if err != nil {
+		return applied, fmt.Errorf("Finish recovering the Git integration for %s: %w", intent.Branch, err)
+	}
+	if !applied || (found && journal.Phase == integrationPublished) {
+		return applied, nil
+	}
+	return true, confirmAppliedIntegration(ctx, project, intent.Branch, intent.Checkout, target, intent.Commit)
 }
 
 func (e *Engine) recoverReviewIntegrations(ctx context.Context) map[string]bool {
@@ -78,7 +82,16 @@ func (e *Engine) recoverReviewIntegrations(ctx context.Context) map[string]bool 
 			continue
 		}
 		project := state.Projects[task.ProjectID]
-		if project == nil || !intent.applied(ctx, *project) {
+		if project == nil {
+			continue
+		}
+		index := slices.IndexFunc(run.ProjectReviews, func(review projectReview) bool { return intent.matches(&review) })
+		if index == -1 {
+			continue
+		}
+		target := firstNonempty(intent.Target, run.ProjectReviews[index].TargetCommit, run.Base)
+		confirmed, problem := e.reconcileReviewIntegration(ctx, *project, intent, target)
+		if !confirmed && problem == nil {
 			continue
 		}
 		applied[run.ID] = true
@@ -90,13 +103,15 @@ func (e *Engine) recoverReviewIntegrations(ctx context.Context) map[string]bool 
 				return nil
 			}
 			index := slices.IndexFunc(stored.ProjectReviews, func(review projectReview) bool { return intent.matches(&review) })
-			if index == -1 || !intent.applied(ctx, *registered) {
+			if index == -1 {
 				return nil
 			}
 			review := &stored.ProjectReviews[index]
-			target := firstNonempty(intent.Target, review.TargetCommit, stored.Base)
-			if err := confirmAppliedIntegration(ctx, *registered, intent.Branch, intent.Checkout, target, intent.Commit); err != nil {
-				review.Status, review.Reason = projectReviewGit, bounded(err.Error(), 1000)
+			if problem != nil {
+				review.Status, review.Reason = projectReviewGit, bounded(problem.Error(), 1000)
+				return nil
+			}
+			if !intent.applied(ctx, *registered) {
 				return nil
 			}
 			recordAcceptedResult(state.Tasks[task.Key], stored, review, intent.Commit, "", intent.Handoff)
@@ -106,6 +121,9 @@ func (e *Engine) recoverReviewIntegrations(ctx context.Context) map[string]bool 
 		if err != nil {
 			slog.Warn("recover reviewed integration", "task", task.Key, "error", err)
 		} else if settled {
+			if err := e.integrationJournal(intent).discard(); err != nil {
+				slog.Warn("remove completed Git integration journal", "task", task.Key, "error", err)
+			}
 			removeReviewCheckout(project.Path, e.reviewDirectory(intent.ReviewID))
 		}
 	}

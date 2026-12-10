@@ -94,7 +94,7 @@ func (review *projectReview) checkCandidate(ctx context.Context, repo, commit st
 
 type verifiedReviewIntegration struct {
 	target, checkout string
-	apply            func() error
+	apply            func(*integrationJournal) error
 }
 
 func prepareVerifiedReviewIntegration(ctx context.Context, project Project, review *projectReview, base string) (*verifiedReviewIntegration, error) {
@@ -115,7 +115,7 @@ func prepareVerifiedReviewIntegration(ctx context.Context, project Project, revi
 	if err != nil {
 		return nil, err
 	}
-	return &verifiedReviewIntegration{target: head, checkout: checkout, apply: func() error {
-		return advanceIntegration(ctx, project, review.TargetBranch, head, candidate, checkout)
+	return &verifiedReviewIntegration{target: head, checkout: checkout, apply: func(journal *integrationJournal) error {
+		return advanceReviewIntegration(ctx, project, review.TargetBranch, head, candidate, checkout, journal)
 	}}, nil
 }

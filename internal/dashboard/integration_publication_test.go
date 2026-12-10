@@ -46,52 +46,7 @@ func TestReviewRecoveryPublishesIndexAfterCommittedRef(t *testing.T) {
 	staged := gitMust(t, project.Path, "diff", "--cached", "--binary", "--", "draft.txt")
 	unstaged := gitMust(t, project.Path, "diff", "--binary", "--", "draft.txt")
 
-	control := t.TempDir()
-	entered, release := filepath.Join(control, "committed"), filepath.Join(control, "release")
-	hook := filepath.Join(project.Path, ".git", "hooks", "reference-transaction")
-	must(t, os.WriteFile(hook, []byte(`#!/bin/sh
-[ "$1" = committed ] || exit 0
-while read -r old new ref; do
-    if [ "$ref" = refs/heads/pilot ]; then
-        : > "$DASHBOARD_INDEX_RECOVERY_TEST_ENTERED"
-        while [ ! -f "$DASHBOARD_INDEX_RECOVERY_TEST_RELEASE" ]; do sleep 0.05; done
-    fi
-done
-`), 0o700))
-	gitMust(t, project.Path, "config", "core.hooksPath", filepath.Dir(hook))
-	child := exec.Command(os.Args[0], "-test.run=^TestReviewRecoveryPublishesIndexAfterCommittedRef$", "-test.v")
-	child.Env = append(os.Environ(),
-		"DASHBOARD_INDEX_RECOVERY_TEST_STORE="+engine.store.dataDir, "DASHBOARD_INDEX_RECOVERY_TEST_SOCKET="+fixture.socketDir,
-		"DASHBOARD_INDEX_RECOVERY_TEST_RUN="+run.ID, "DASHBOARD_INDEX_RECOVERY_TEST_ENTERED="+entered,
-		"DASHBOARD_INDEX_RECOVERY_TEST_RELEASE="+release)
-	var output bytes.Buffer
-	child.Stdout, child.Stderr = &output, &output
-	must(t, child.Start())
-	done := make(chan error, 1)
-	go func() { done <- child.Wait() }()
-	waited := false
-	defer func() {
-		_ = os.WriteFile(release, nil, 0o600)
-		if !waited {
-			_ = child.Process.Kill()
-			<-done
-		}
-	}()
-	timer := time.NewTimer(30 * time.Second)
-	defer timer.Stop()
-	for {
-		if _, err := os.Stat(entered); err == nil {
-			break
-		}
-		select {
-		case err := <-done:
-			waited = true
-			t.Fatalf("approval exited before Git committed the ref: %v\n%s", err, &output)
-		case <-timer.C:
-			t.Fatal("Git did not reach the committed-ref hook")
-		case <-time.After(25 * time.Millisecond):
-		}
-	}
+	stop := pauseReviewApprovalAtRefHook(t, engine, fixture, project, run, "committed")
 	if gitMust(t, project.Path, "rev-parse", "HEAD") != candidate ||
 		gitMust(t, project.Path, "diff", "--cached", "--name-only", "--", "tracked.txt") != "tracked.txt" {
 		t.Fatal("the ref was not committed ahead of index publication")
@@ -99,13 +54,7 @@ done
 	if err := confirmAppliedIntegration(ctx, project, "pilot", project.Path, run.Base, candidate); err == nil || !strings.Contains(err.Error(), "still working") {
 		t.Fatalf("recovery interfered with the live approval: %v", err)
 	}
-	must(t, child.Process.Kill())
-	must(t, os.WriteFile(release, nil, 0o600))
-	problem := <-done
-	waited = true
-	if problem == nil {
-		t.Fatal("approval was not interrupted")
-	}
+	stop()
 	interrupted := readState(t, engine.store)
 	if interrupted.Tasks[run.TaskKey].Status != Review || interrupted.Runs[run.ID].ReviewIntegration == nil {
 		t.Fatal("the approval record did not survive the interruption")
@@ -138,6 +87,150 @@ done
 	again := readState(t, engine.store).Runs[run.ID]
 	if again.AcceptedAt != recovered.AcceptedAt || len(again.ProjectReviews) != 1 || again.currentProjectReview().ID != reviewer.Turn.ID {
 		t.Fatal("the restart accepted the review more than once")
+	}
+}
+
+func pauseReviewApprovalAtRefHook(t *testing.T, engine *Engine, fixture *projectAgentFixture, project Project, run *Run, phase string) func() {
+	t.Helper()
+	control := t.TempDir()
+	entered, release := filepath.Join(control, "entered"), filepath.Join(control, "release")
+	hook := filepath.Join(project.Path, ".git", "hooks", "reference-transaction")
+	must(t, os.WriteFile(hook, []byte(`#!/bin/sh
+[ "$1" = "$DASHBOARD_INDEX_RECOVERY_TEST_PHASE" ] || exit 0
+while read -r old new ref; do
+    if [ "$ref" = refs/heads/pilot ]; then
+        : > "$DASHBOARD_INDEX_RECOVERY_TEST_ENTERED"
+        while [ ! -f "$DASHBOARD_INDEX_RECOVERY_TEST_RELEASE" ]; do sleep 0.05; done
+    fi
+done
+`), 0o700))
+	gitMust(t, project.Path, "config", "core.hooksPath", filepath.Dir(hook))
+	child := exec.Command(os.Args[0], "-test.run=^TestReviewRecoveryPublishesIndexAfterCommittedRef$", "-test.v")
+	child.Env = append(os.Environ(),
+		"DASHBOARD_INDEX_RECOVERY_TEST_STORE="+engine.store.dataDir, "DASHBOARD_INDEX_RECOVERY_TEST_SOCKET="+fixture.socketDir,
+		"DASHBOARD_INDEX_RECOVERY_TEST_RUN="+run.ID, "DASHBOARD_INDEX_RECOVERY_TEST_ENTERED="+entered,
+		"DASHBOARD_INDEX_RECOVERY_TEST_RELEASE="+release, "DASHBOARD_INDEX_RECOVERY_TEST_PHASE="+phase)
+	var output bytes.Buffer
+	child.Stdout, child.Stderr = &output, &output
+	must(t, child.Start())
+	done := make(chan error, 1)
+	go func() { done <- child.Wait() }()
+	waited := false
+	t.Cleanup(func() {
+		_ = os.WriteFile(release, nil, 0o600)
+		if !waited {
+			_ = child.Process.Kill()
+			<-done
+		}
+	})
+	timer := time.NewTimer(30 * time.Second)
+	defer timer.Stop()
+	for {
+		if _, err := os.Stat(entered); err == nil {
+			break
+		}
+		select {
+		case err := <-done:
+			waited = true
+			t.Fatalf("approval exited before Git committed the ref: %v\n%s", err, &output)
+		case <-timer.C:
+			t.Fatalf("Git did not reach the %s ref hook", phase)
+		case <-time.After(25 * time.Millisecond):
+		}
+	}
+	return func() {
+		t.Helper()
+		must(t, child.Process.Kill())
+		must(t, os.WriteFile(release, nil, 0o600))
+		problem := <-done
+		waited = true
+		if problem == nil {
+			t.Fatal("approval was not interrupted")
+		}
+		// At the prepared hook the surviving Git subprocess still holds the ref.
+		refLock := filepath.Join(project.Path, ".git", "refs", "heads", "pilot.lock")
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			if _, err := os.Stat(refLock); errors.Is(err, os.ErrNotExist) {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("Git retained the ref lock after the runner stopped")
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+	}
+}
+
+func TestReviewRecoveryReconcilesPreparedRefAndTargetReservation(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the reference-transaction fixture uses a POSIX shell")
+	}
+	ctx := context.Background()
+	for _, phase := range []string{"prepared", "committed"} {
+		t.Run(phase, func(t *testing.T) {
+			engine, fixture, project, _, run, candidate := reviewWorkerFixture(t, "user", "pilot")
+			if phase == "committed" {
+				gitMust(t, project.Path, "switch", "main")
+			}
+			runCycle(t, engine)
+			reviewer := requireReviewTurn(t, engine, project, run)
+			report := verifiedReview(candidate, "Verified the exact candidate.")
+			report.ApprovalReason = "Owner sign-off is required."
+			finishReview(t, fixture, reviewer, report, 0)
+			runCycle(t, engine)
+			assertProjectReviewHeld(t, engine, project, run, report.ApprovalReason, false)
+			stop := pauseReviewApprovalAtRefHook(t, engine, fixture, project, run, phase)
+			index, err := integrationIndexPath(ctx, project.Path)
+			must(t, err)
+			_, err = os.Stat(index + ".lock")
+			must(t, err)
+			owner, err := integrationCheckout(ctx, project.Path, "refs/heads/pilot")
+			must(t, err)
+			wantHead := run.Base
+			if phase == "committed" {
+				wantHead = candidate
+				if owner == "" || owner == project.Path {
+					t.Fatalf("a temporary worktree should hold the unchecked-out target, got %q", owner)
+				}
+			}
+			if gitMust(t, project.Path, "rev-parse", "pilot") != wantHead {
+				t.Fatalf("unexpected target at the %s hook", phase)
+			}
+			stop()
+			engine = fixture.restart(t, engine)
+			if phase == "prepared" {
+				must(t, engine.SetProjectPaused(ctx, project.ID, true))
+				engine.resolveProjectReviews(ctx)
+				state := readState(t, engine.store)
+				intent := state.Runs[run.ID].ReviewIntegration
+				if state.Tasks[run.TaskKey].Status != Review || intent == nil || !intent.UserApproved ||
+					gitMust(t, project.Path, "rev-parse", "pilot") != run.Base {
+					t.Fatal("Pause lost the approval or advanced the prepared ref")
+				}
+				if _, err := os.Stat(index + ".lock"); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("the interrupted runner still holds the index lock: %v", err)
+				}
+				must(t, engine.SetProjectPaused(ctx, project.ID, false))
+			}
+			engine.resolveProjectReviews(ctx)
+			state := readState(t, engine.store)
+			accepted := state.Runs[run.ID]
+			if state.Tasks[run.TaskKey].Status != Done || accepted.Integration != candidate || accepted.currentProjectReview().ID != reviewer.Turn.ID ||
+				len(accepted.ProjectReviews) != 1 || accepted.Handoff != "The owner approved the reviewed result." {
+				t.Fatal("restart did not settle the same review and approved handoff")
+			}
+			if _, err := os.Stat(index + ".lock"); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("acceptance left the index locked: %v", err)
+			}
+			if phase == "committed" {
+				owner, err = integrationCheckout(ctx, project.Path, "refs/heads/pilot")
+				must(t, err)
+				if owner != "" || gitMust(t, project.Path, "branch", "--show-current") != "main" {
+					t.Fatal("recovery left the temporary worktree or switched the user's checkout")
+				}
+			}
+		})
 	}
 }
 
@@ -174,6 +267,73 @@ func TestReviewRecoveryClearsReceiptAfterLinkedIndexPublication(t *testing.T) {
 	}
 	if gitMust(t, checkout, "status", "--porcelain") != "" || gitMust(t, checkout, "rev-parse", "HEAD") != commit {
 		t.Fatal("finalizing the linked checkout disturbed the published result")
+	}
+}
+
+func TestReviewRecoveryFinishesPreparedCheckoutAfterRun(t *testing.T) {
+	ctx := context.Background()
+	engine, fixture, project, _, run, candidate := reviewWorkerFixture(t, "user", "pilot")
+	runCycle(t, engine)
+	reviewer := requireReviewTurn(t, engine, project, run)
+	report := verifiedReview(candidate, "Checked the worker result.")
+	report.ApprovalReason = "Owner sign-off is required."
+	finishReview(t, fixture, reviewer, report, 0)
+	runCycle(t, engine)
+	assertProjectReviewHeld(t, engine, project, run, report.ApprovalReason, false)
+	intent := &reviewIntegration{ReviewID: reviewer.Turn.ID, Branch: "pilot", Commit: candidate, Target: run.Base, Checkout: project.Path,
+		UserApproved: true, Handoff: "Already approved by the owner."}
+	must(t, engine.store.Change(ctx, func(state *State) error {
+		state.Runs[run.ID].ReviewIntegration = intent
+		return nil
+	}))
+	journal := engine.integrationJournal(intent)
+	index, err := integrationIndexPath(ctx, project.Path)
+	must(t, err)
+	guard, lock, err := journal.lockIndex(index, project.Path)
+	must(t, err)
+	old, err := os.ReadFile(index)
+	must(t, err)
+	prepared := filepath.Join(guard.Directory, "index")
+	must(t, os.WriteFile(prepared, old, 0o600))
+	_, err = runGitWithIndex(ctx, project.Path, prepared, "read-tree", "-m", "-u", run.Base, candidate)
+	must(t, err)
+	pending, err := os.ReadFile(prepared)
+	must(t, err)
+	journal.Original, journal.Prepared = revisionOf(old), revisionOf(pending)
+	must(t, journal.save(integrationPrepared))
+	must(t, lock.Close())
+	write(t, filepath.Join(project.Path, "tracked.txt"), "A draft saved while the runner was down.\n")
+	engine = fixture.restart(t, engine)
+	must(t, engine.SetProjectPaused(ctx, project.ID, true))
+	engine.resolveProjectReviews(ctx)
+	if gitMust(t, project.Path, "rev-parse", "pilot") != run.Base {
+		t.Fatal("a paused project advanced its prepared Git operation")
+	}
+	must(t, engine.SetProjectPaused(ctx, project.ID, false))
+	engine.resolveProjectReviews(ctx)
+	state := readState(t, engine.store)
+	if state.Tasks[run.TaskKey].Status != Done || state.Runs[run.ID].Handoff != intent.Handoff ||
+		gitMust(t, project.Path, "rev-parse", "pilot") != candidate || gitMust(t, project.Path, "diff", "--cached", "--name-only") != "" ||
+		!strings.Contains(gitMust(t, project.Path, "diff", "--", "tracked.txt"), "A draft saved while the runner was down.") {
+		t.Fatal("Run did not resume the approved ref and index update while preserving the draft")
+	}
+}
+
+func TestReviewRecoveryLeavesReplacementIndexLock(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	index := filepath.Join(root, "index")
+	journal := integrationJournal{directory: filepath.Join(root, "journal"), Checkout: root}
+	_, lock, err := journal.lockIndex(index, root)
+	must(t, err)
+	must(t, releaseIntegrationIndex(lock))
+	const other = "A different Git operation"
+	write(t, index+".lock", other)
+	must(t, journal.cleanup(ctx, root))
+	data, err := os.ReadFile(index + ".lock")
+	must(t, err)
+	if string(data) != other {
+		t.Fatal("recovery replaced or removed another Git operation's lock")
 	}
 }
 

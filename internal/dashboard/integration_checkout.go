@@ -18,17 +18,29 @@ import (
 	"agentdashboard/internal/runnerplatform"
 )
 
-func advanceIntegrationWithoutCheckout(ctx context.Context, repo, branch, ref, head, candidate string, changed error) error {
+func advanceIntegrationWithoutCheckout(ctx context.Context, repo, branch, ref, head, candidate string, changed error, journal *integrationJournal) error {
 	// Register a temporary owner so Git refuses new checkout attempts while
 	// approval updates the ref. The worktree can stay empty.
-	checkout, remove, err := addApprovalWorktree(ctx, repo, branch, "--no-checkout", "--no-guess-remote")
+	var checkout string
+	var err error
+	if journal == nil {
+		var remove func()
+		checkout, remove, err = addApprovalWorktree(ctx, repo, branch, "--no-checkout", "--no-guess-remote")
+		if err == nil {
+			defer remove()
+		}
+	} else {
+		checkout, err = journal.reservation()
+		if err == nil {
+			_, err = gitText(ctx, repo, "worktree", "add", "--no-checkout", "--no-guess-remote", "--", checkout, branch)
+		}
+	}
 	if err != nil {
 		if active, _ := integrationCheckout(ctx, repo, ref); active != "" {
 			return changed
 		}
 		return err
 	}
-	defer remove()
 	reserved, err := gitText(ctx, checkout, "rev-parse", "--show-toplevel")
 	if err != nil {
 		return err
@@ -58,13 +70,25 @@ func advanceIntegrationWithoutCheckout(ctx context.Context, repo, branch, ref, h
 			if other.path == "" {
 				continue
 			}
-			_, lock, err := lockIntegrationIndex(ctx, other.path)
-			if err != nil {
-				return err
-			}
-			defer os.Remove(lock.Name())
-			if err := lock.Close(); err != nil {
-				return err
+			if journal == nil {
+				_, lock, err := lockIntegrationIndex(ctx, other.path)
+				if err != nil {
+					return err
+				}
+				defer os.Remove(lock.Name())
+				if err := lock.Close(); err != nil {
+					return err
+				}
+			} else {
+				index, err := integrationIndexPath(ctx, other.path)
+				if err != nil {
+					return err
+				}
+				_, lock, err := journal.lockIndex(index, other.path)
+				if err != nil {
+					return err
+				}
+				defer lock.Close()
 			}
 		}
 		return withLockedCheckoutHeads(ctx, linked, func() error {
@@ -80,7 +104,22 @@ func advanceIntegrationWithoutCheckout(ctx context.Context, repo, branch, ref, h
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			return commit()
+			if journal == nil {
+				return commit()
+			}
+			if err := journal.save(integrationPrepared); err != nil {
+				return err
+			}
+			if err := commit(); err != nil {
+				current, readErr := gitText(context.WithoutCancel(ctx), repo, "rev-parse", "--verify", ref)
+				if readErr == nil && current == head {
+					return errors.Join(err, journal.save(""))
+				}
+				if readErr != nil || current != candidate {
+					return errors.Join(err, readErr)
+				}
+			}
+			return journal.save(integrationPublished)
 		})
 	})
 	if err != nil {
@@ -146,34 +185,52 @@ func lockIntegrationIndex(ctx context.Context, checkout string) (string, *os.Fil
 	}
 	file, err := os.OpenFile(index+".lock", os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o666)
 	if err != nil {
-		return "", nil, fmt.Errorf("Git could not lock the index in %q. Finish the other Git operation and retry approval: %w", checkout, err)
+		return "", nil, integrationIndexLockError(checkout, err)
 	}
 	return index, file, nil
 }
 
-func fastForwardIntegrationCheckout(ctx context.Context, checkout, ref, head, candidate string, changed error) error {
-	index, file, err := lockIntegrationIndex(ctx, checkout)
+func integrationIndexLockError(checkout string, err error) error {
+	return fmt.Errorf("Git could not lock the index in %q. Finish the other Git operation and retry approval: %w", checkout, err)
+}
+
+func fastForwardIntegrationCheckout(ctx context.Context, checkout, ref, head, candidate string, changed error, journal *integrationJournal) error {
+	index, err := integrationIndexPath(ctx, checkout)
 	if err != nil {
 		return err
 	}
+	var file *os.File
 	var directory string
 	keepFiles, keepLock := false, false
-	defer func() {
-		if !keepLock {
-			_ = releaseIntegrationIndex(file)
-		} else {
-			_ = file.Close()
+	if journal == nil {
+		_, file, err = lockIntegrationIndex(ctx, checkout)
+		if err != nil {
+			return err
 		}
-		if directory != "" && !keepFiles {
-			_ = os.RemoveAll(directory)
+		defer func() {
+			if !keepLock {
+				_ = releaseIntegrationIndex(file)
+			} else {
+				_ = file.Close()
+			}
+			if directory != "" && !keepFiles {
+				_ = os.RemoveAll(directory)
+			}
+		}()
+		if err := runnerplatform.LockFile(file); err != nil {
+			return err
 		}
-	}()
-	if err := runnerplatform.LockFile(file); err != nil {
-		return err
-	}
-	directory, err = os.MkdirTemp(filepath.Dir(index), integrationIndexPrefix)
-	if err != nil {
-		return err
+		directory, err = os.MkdirTemp(filepath.Dir(index), integrationIndexPrefix)
+		if err != nil {
+			return err
+		}
+	} else {
+		guard, lock, err := journal.lockIndex(index, checkout)
+		if err != nil {
+			return err
+		}
+		directory, file = guard.Directory, lock
+		defer file.Close()
 	}
 	prepared := filepath.Join(directory, "index")
 	data, err := os.ReadFile(index)
@@ -190,10 +247,8 @@ func fastForwardIntegrationCheckout(ctx context.Context, checkout, ref, head, ca
 		if current, err := gitText(ctx, checkout, "symbolic-ref", "HEAD"); err != nil || current != ref {
 			return changed
 		}
-		for _, marker := range []string{"MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "sequencer", "rebase-merge", "rebase-apply"} {
-			if _, err := os.Stat(filepath.Join(filepath.Dir(index), marker)); err == nil {
-				return fmt.Errorf("Finish the Git operation in %q before approving (%s).", checkout, marker)
-			}
+		if err := checkIntegrationCheckoutOperation(checkout, index); err != nil {
+			return err
 		}
 		changedPaths, err := integrationChangedPaths(ctx, checkout, head, candidate)
 		if err != nil {
@@ -220,6 +275,9 @@ func fastForwardIntegrationCheckout(ctx context.Context, checkout, ref, head, ca
 				keepFiles = true
 				return errors.Join(cause, fmt.Errorf("Restore checkout files. Originals remain in %q: %w", backup.directory, err))
 			}
+			if journal != nil {
+				return errors.Join(cause, journal.save(""))
+			}
 			return cause
 		}
 		if err := ctx.Err(); err != nil {
@@ -233,17 +291,35 @@ func fastForwardIntegrationCheckout(ctx context.Context, checkout, ref, head, ca
 
 		// Finish publishing or restoring the checkout together with the ref update.
 		applyCtx := context.WithoutCancel(ctx)
+		if journal != nil {
+			if err := journal.save(integrationUpdating); err != nil {
+				return err
+			}
+		}
 		if _, err := runGitWithIndex(applyCtx, checkout, prepared, "read-tree", "-m", "-u", head, candidate); err != nil {
 			problem := integrationCheckoutError(checkout, err)
 			if isCheckoutOverlap(err) {
 				// Git rejected a late edit before updating the working tree.
+				if journal != nil {
+					return errors.Join(problem, journal.save(""))
+				}
 				return problem
 			}
 			return restore(problem)
 		}
 		// The receipt and prepared index must survive a stop after Git commits
 		// the ref. Keep the standard index lock until the index is published.
-		if err := saveIntegrationIndexReceipt(file, prepared, ref, head, candidate, revisionOf(data)); err != nil {
+		if journal != nil {
+			var updated []byte
+			updated, err = os.ReadFile(prepared)
+			if err == nil {
+				journal.Original, journal.Prepared = revisionOf(data), revisionOf(updated)
+				err = journal.save(integrationPrepared)
+			}
+		} else {
+			err = saveIntegrationIndexReceipt(file, prepared, ref, head, candidate, revisionOf(data))
+		}
+		if err != nil {
 			return restore(err)
 		}
 		if err := commit(); err != nil {
@@ -260,12 +336,27 @@ func fastForwardIntegrationCheckout(ctx context.Context, checkout, ref, head, ca
 		if err := checkIntegrationPublicationRef(applyCtx, checkout, ref, candidate); err != nil {
 			return fmt.Errorf("Finish publishing the integration index in %q: %w", checkout, err)
 		}
+		if journal != nil {
+			if err := installIntegrationIndex(file, index, prepared); err != nil {
+				return fmt.Errorf("Finish publishing the integration index in %q: %w", checkout, err)
+			}
+			return journal.save(integrationPublished)
+		}
 		if err := publishIntegrationIndex(file, index, prepared); err != nil {
 			return fmt.Errorf("Finish publishing the integration index in %q: %w", checkout, err)
 		}
 		keepFiles = false
 		return nil
 	})
+}
+
+func checkIntegrationCheckoutOperation(checkout, index string) error {
+	for _, marker := range []string{"MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "sequencer", "rebase-merge", "rebase-apply"} {
+		if _, err := os.Stat(filepath.Join(filepath.Dir(index), marker)); err == nil {
+			return fmt.Errorf("Finish the Git operation in %q before approving (%s).", checkout, marker)
+		}
+	}
+	return nil
 }
 
 func isCheckoutOverlap(err error) bool {

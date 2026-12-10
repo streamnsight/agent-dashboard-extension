@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestReviewRecoveryResumesPreparedReviewer(t *testing.T) {
@@ -204,6 +205,9 @@ WHEN json_extract(new.payload, '$.runs."%s".phase') = 'done' BEGIN SELECT RAISE(
 	must(t, err)
 	must(t, engine.SetProjectPaused(ctx, project.ID, true))
 	advanced := commitReviewFile(t, project.Path, "an unrelated subsequent result\n")
+	write(t, filepath.Join(project.Path, "tracked.txt"), "A later draft staged by the owner.\n")
+	gitMust(t, project.Path, "add", "--", "tracked.txt")
+	staged := gitMust(t, project.Path, "diff", "--cached", "--binary", "--", "tracked.txt")
 	engine = fixture.restart(t, engine)
 	runCycle(t, engine)
 	state = readState(t, engine.store)
@@ -213,10 +217,52 @@ WHEN json_extract(new.payload, '$.runs."%s".phase') = 'done' BEGIN SELECT RAISE(
 		gitMust(t, project.Path, "rev-parse", "pilot") != advanced {
 		t.Fatal("restart did not settle the original signed-off result already on the target")
 	}
+	if staged == "" || gitMust(t, project.Path, "diff", "--cached", "--binary", "--", "tracked.txt") != staged {
+		t.Fatal("recovery disturbed the draft staged after Git published the result")
+	}
 	engine = fixture.restart(t, engine)
 	runCycle(t, engine)
 	again := readState(t, engine.store).Runs[run.ID]
 	if again.AcceptedAt != accepted.AcceptedAt || len(again.ProjectReviews) != 1 || len(fixture.prompts(reviewer.Turn.SessionID)) != 1 {
 		t.Fatal("acceptance or the reviewer turn was repeated after recovery")
+	}
+}
+
+func TestReviewRecoveryRetriesUndeliveredRepairInUnloadedSession(t *testing.T) {
+	ctx := context.Background()
+	engine, fixture, project, _, run, candidate := reviewWorkerFixture(t, "auto_review", "pilot")
+	runCycle(t, engine)
+	reviewer := requireReviewTurn(t, engine, project, run)
+	finishReview(t, fixture, reviewer, failingCandidateReview(t, reviewer, candidate), 0)
+	engine.confirmFinishedReviews(ctx)
+	engine.resolveProjectReviews(ctx)
+	var repairID string
+	must(t, engine.store.Change(ctx, func(state *State) error {
+		stored := state.Runs[run.ID]
+		repair := stored.currentRepair()
+		if repair == nil || repair.State != repairQueued || len(fixture.prompts(run.SessionID)) != 1 {
+			t.Fatal("feedback had to be queued before simulating an interrupted send")
+		}
+		repairID = repair.ID
+		stored.Phase, repair.State = phaseRepairStarting, repairSending
+		repair.WorkerTurn, repair.SendingAt = stored.currentProjectReview().WorkerTurn, nowMillis()-(20*time.Second).Milliseconds()
+		return nil
+	}))
+	fixture.setStatus(run.SessionID, "notLoaded")
+	engine = fixture.restart(t, engine)
+	engine.restoreApprovalRepairs(ctx)
+	runCycle(t, engine)
+	state := readState(t, engine.store)
+	resumed := state.Runs[run.ID]
+	repair := resumed.currentRepair()
+	prompts := fixture.prompts(run.SessionID)
+	if repair == nil || repair.ID != repairID || repair.State != repairSent || resumed.Phase != phaseActive ||
+		resumed.Worktree != run.Worktree || state.Tasks[run.TaskKey].Status != InProgress ||
+		len(prompts) != 2 || !strings.Contains(prompts[1], repair.marker()) {
+		t.Fatal("the undelivered repair did not resume the original unloaded session")
+	}
+	runCycle(t, engine)
+	if len(fixture.prompts(run.SessionID)) != 2 {
+		t.Fatal("the original session received the feedback more than once")
 	}
 }

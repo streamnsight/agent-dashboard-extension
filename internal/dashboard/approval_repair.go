@@ -685,8 +685,10 @@ func observeApprovalRepair(ctx context.Context, provider Provider, session Sessi
 		if !finishedSession(*observed) || nowMillis()-repair.SendingAt < 15000 {
 			return *observed, "", ""
 		}
-		if thread.Status.Type == "idle" && repair.WorkerTurn != "" && observed.TurnID == repair.WorkerTurn {
-			// The authoritative transcript still ends at the result being repaired.
+		if (thread.Status.Type == "idle" || thread.Status.Type == "notLoaded") &&
+			len(thread.Turns) > 0 && repair.WorkerTurn != "" && thread.Turns[len(thread.Turns)-1].ID == repair.WorkerTurn {
+			// The saved transcript still ends at the result being repaired.
+			// replyTurn resumes this same thread before sending the queued feedback.
 			return *observed, "", repairQueued
 		}
 		return *observed, "", repairManual

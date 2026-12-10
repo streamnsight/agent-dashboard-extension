@@ -863,8 +863,6 @@ func (e *Engine) accept(ctx context.Context, key string, review acceptance) erro
 					verifiedIntegration, err = prepareVerifiedReviewIntegration(ctx, *project, proof, run.Base)
 					if err != nil {
 						err = &integrationFailure{err}
-					} else {
-						applyIntegration = verifiedIntegration.apply
 					}
 				case accepted != "":
 					var requiredParent string
@@ -939,6 +937,7 @@ func (e *Engine) accept(ctx context.Context, key string, review acceptance) erro
 	// Save the authorization and handoff before Git can update the target. A
 	// restarted runner can then settle the card against that exact commit.
 	integrating := verifiedIntegration != nil
+	var journal *integrationJournal
 	save := func(state *State, authorize bool) error {
 		current := state.Tasks[key]
 		if current == nil || current.Status != Review || current.RunID != task.RunID ||
@@ -1018,12 +1017,12 @@ func (e *Engine) accept(ctx context.Context, key string, review acceptance) erro
 			if integrating {
 				intent := stored.ReviewIntegration
 				if authorize && intent.matches(proof) && (intent.Target != verifiedIntegration.target || intent.Checkout != verifiedIntegration.checkout) {
-					if intent.applied(ctx, *currentProject) {
-						target := firstNonempty(intent.Target, proof.TargetCommit, stored.Base)
-						if err := confirmAppliedIntegration(ctx, *currentProject, intent.Branch, intent.Checkout, target, intent.Commit); err != nil {
-							return &integrationFailure{err}
-						}
-					} else {
+					target := firstNonempty(intent.Target, proof.TargetCommit, stored.Base)
+					applied, err := e.reconcileReviewIntegration(ctx, *currentProject, intent, target)
+					if err != nil {
+						return &integrationFailure{err}
+					}
+					if !applied {
 						intent.Target, intent.Checkout = verifiedIntegration.target, verifiedIntegration.checkout
 					}
 				}
@@ -1039,6 +1038,17 @@ func (e *Engine) accept(ctx context.Context, key string, review acceptance) erro
 				review.Handoff = intent.Handoff
 				if authorize {
 					return nil
+				}
+				journal = e.integrationJournal(intent)
+				target := firstNonempty(intent.Target, proof.TargetCommit, stored.Base)
+				applied, err := e.reconcileReviewIntegration(ctx, *currentProject, intent, target)
+				if err != nil {
+					return &integrationFailure{err}
+				}
+				if !applied {
+					if err := verifiedIntegration.apply(journal); err != nil {
+						return &integrationFailure{err}
+					}
 				}
 			}
 			if applyIntegration != nil {
@@ -1060,9 +1070,10 @@ func (e *Engine) accept(ctx context.Context, key string, review acceptance) erro
 		}
 	}
 	err = e.store.Change(ctx, func(state *State) error { return save(state, false) })
-	var gitFailure *integrationFailure
-	if integrating && errors.As(err, &gitFailure) {
-		e.clearUnappliedReviewIntegration(ctx, run, project, proof)
+	if err == nil && journal != nil {
+		if err := journal.discard(); err != nil {
+			slog.Warn("remove completed Git integration journal", "task", task.Key, "error", err)
+		}
 	}
 	var failure *approvalFailure
 	if errors.As(err, &failure) {

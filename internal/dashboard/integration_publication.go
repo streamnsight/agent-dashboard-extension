@@ -75,15 +75,20 @@ func releaseIntegrationIndex(lock *os.File) error {
 }
 
 func publishIntegrationIndex(lock *os.File, index, prepared string) error {
+	if err := installIntegrationIndex(lock, index, prepared); err != nil {
+		return err
+	}
+	return releaseIntegrationIndex(lock)
+}
+
+func installIntegrationIndex(lock *os.File, index, prepared string) error {
 	if err := currentIntegrationIndexLock(lock); err != nil {
 		return err
 	}
 	if prepared != "" {
-		if err := os.Rename(prepared, index); err != nil {
-			return err
-		}
+		return os.Rename(prepared, index)
 	}
-	return releaseIntegrationIndex(lock)
+	return nil
 }
 
 func checkIntegrationPublicationRef(ctx context.Context, checkout, ref, commit string) error {
@@ -112,39 +117,58 @@ func recoverIntegrationIndex(ctx context.Context, checkout, index, ref, head, co
 	if err != nil || json.Unmarshal(data, &receipt) != nil || receipt.Format != integrationIndexFormat {
 		return errors.New("finish the Git operation holding index.lock")
 	}
-	suffix, ok := strings.CutPrefix(receipt.Directory, integrationIndexPrefix)
-	if !ok || suffix == "" || strings.Trim(suffix, "0123456789") != "" || receipt.Ref != ref || receipt.Commit != commit ||
+	directory := filepath.Join(filepath.Dir(index), receipt.Directory)
+	if receipt.Directory != filepath.Base(directory) || !validIntegrationIndexDirectory(index, directory) || receipt.Ref != ref || receipt.Commit != commit ||
 		(head != "" && receipt.Head != head) {
 		return errors.New("the prepared index belongs to a different integration")
 	}
-	directory := filepath.Join(filepath.Dir(index), receipt.Directory)
 	if info, err := os.Lstat(directory); err != nil || !info.IsDir() {
 		return errors.New("the saved integration index directory is unavailable")
-	}
-	data, err = os.ReadFile(index)
-	if err != nil {
-		return err
-	}
-	var prepared string
-	if current := revisionOf(data); current != receipt.Prepared {
-		if current != receipt.Original {
-			return errors.New("the checkout index changed after approval")
-		}
-		prepared = filepath.Join(directory, "index")
-		if info, err := os.Lstat(prepared); err != nil || !info.Mode().IsRegular() {
-			return errors.New("the prepared integration index is unavailable")
-		}
-		if data, err := os.ReadFile(prepared); err != nil || revisionOf(data) != receipt.Prepared {
-			return errors.New("the prepared integration index changed after approval")
-		}
 	}
 	if err := checkIntegrationPublicationRef(ctx, checkout, ref, commit); err != nil {
 		return err
 	}
-	if err := publishIntegrationIndex(lock, index, prepared); err != nil {
+	if err := installPreparedIntegrationIndex(lock, index, filepath.Join(directory, "index"), receipt.Original, receipt.Prepared); err != nil {
+		return err
+	}
+	if err := releaseIntegrationIndex(lock); err != nil {
 		return err
 	}
 	_ = os.RemoveAll(directory)
+	return nil
+}
+
+func validIntegrationIndexDirectory(index, directory string) bool {
+	suffix, ok := strings.CutPrefix(filepath.Base(directory), integrationIndexPrefix)
+	return filepath.IsAbs(index) && filepath.Dir(index) == filepath.Dir(directory) && ok &&
+		suffix != "" && strings.Trim(suffix, "0123456789") == ""
+}
+
+func installPreparedIntegrationIndex(lock *os.File, index, prepared, original, expected string) error {
+	data, err := os.ReadFile(index)
+	if err != nil {
+		return err
+	}
+	current := revisionOf(data)
+	if current == expected {
+		return currentIntegrationIndexLock(lock)
+	}
+	if err := checkPreparedIndex(current, prepared, original, expected); err != nil {
+		return err
+	}
+	return installIntegrationIndex(lock, index, prepared)
+}
+
+func checkPreparedIndex(current, prepared, original, expected string) error {
+	if current != original {
+		return errors.New("the checkout index changed after approval")
+	}
+	if info, err := os.Lstat(prepared); err != nil || !info.Mode().IsRegular() {
+		return errors.New("the prepared integration index is unavailable")
+	}
+	if data, err := os.ReadFile(prepared); err != nil || revisionOf(data) != expected {
+		return errors.New("the prepared integration index changed after approval")
+	}
 	return nil
 }
 

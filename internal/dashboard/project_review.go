@@ -275,7 +275,9 @@ func (e *Engine) updateProjectReview(ctx context.Context, runID, reviewID, statu
 							cleanup = project.Path
 						}
 						if intent := run.ReviewIntegration; intent.matches(review) && !intent.applied(ctx, *project) {
-							run.ReviewIntegration = nil
+							if found, err := e.integrationJournal(intent).load(); !found && err == nil {
+								run.ReviewIntegration = nil
+							}
 						}
 					}
 				}

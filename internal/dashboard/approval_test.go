@@ -256,7 +256,7 @@ cat
 			if owner, err := integrationCheckout(ctx, repo, "refs/heads/pilot"); err != nil || owner != "" {
 				t.Fatalf("target should still appear unchecked out during the switch: %q, %v", owner, err)
 			}
-			if err := integration.apply(); err == nil || !strings.Contains(err.Error(), "Finish the other Git operation") {
+			if err := integration.apply(nil); err == nil || !strings.Contains(err.Error(), "Finish the other Git operation") {
 				t.Fatalf("expected a hold for the in-flight switch: %v", err)
 			}
 			must(t, os.WriteFile(release, nil, 0o600))
