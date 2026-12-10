@@ -365,7 +365,13 @@ func TestActiveTimeLiveWaitUsesCurrentTurnWithOlderTranscript(t *testing.T) {
 				!reflect.DeepEqual(log.Intervals, want) {
 				t.Fatalf("live wait should close the current turn despite the prior transcript: session=%+v timing=%+v", session, log)
 			}
-			observe(12, "active", work)
+			observe(12, "active", prior)
+			resumed := readState(t, store)
+			current := resumed.Sessions["codex:thread"]
+			open := resumed.Runs["attempt"].ActiveTime[workerTime].Open
+			if current.taskStatus() != SessionActive || current.TurnID != work.ID || open == nil || open.Start != (base+12)*1_000 {
+				t.Fatalf("live resume should open the current turn at receipt: session=%+v timing=%+v", current, open)
+			}
 			work.Status, work.CompletedAt = "completed", base+15
 			observe(17, "idle", work)
 			log = readState(t, store).Runs["attempt"].ActiveTime[workerTime]
@@ -423,6 +429,98 @@ func TestActiveTimeFirstWaitHistorySurvivesContinuation(t *testing.T) {
 			check(reopened)
 		})
 	}
+}
+
+func checkActiveTimeAfterWait(t *testing.T, store *Store, runID, role string, want activeInterval) {
+	t.Helper()
+	check := func(current *Store) {
+		t.Helper()
+		log := readState(t, current).Runs[runID].ActiveTime[role]
+		if log == nil || log.Open != nil || !log.Incomplete || !reflect.DeepEqual(log.Intervals, []activeInterval{want}) {
+			t.Fatalf("%s timing = %+v, want %v with earlier history unavailable", role, log, want)
+		}
+	}
+	check(store)
+	must(t, store.Close())
+	reopened, err := OpenStore(store.dataDir)
+	must(t, err)
+	t.Cleanup(func() { _ = reopened.Close() })
+	check(reopened)
+}
+
+func TestActiveTimeTracksFirstWaitForClaudeAndDiscoveredCodex(t *testing.T) {
+	t.Run("Claude inventory", func(t *testing.T) {
+		store, root := testStore(t)
+		engine := NewEngine(store, ProviderConfig{})
+		ctx := context.Background()
+		const id, task, attempt = "claude-thread", "task", "attempt"
+		must(t, store.Change(ctx, func(state *State) error {
+			state.Tasks[task] = &Task{Key: task, RunID: attempt, Status: TODO}
+			state.Runs[attempt] = &Run{ID: attempt, TaskKey: task, Agent: ClaudeAgent, SessionID: id, Phase: phaseStarting}
+			return nil
+		}))
+		base := nowMillis() - 60_000
+		observe := func(offset int64, state, status string) {
+			t.Helper()
+			at := base + offset
+			row := claudeSession{ID: id, Name: "Dashboard " + attempt + " fixture", Kind: "background", CWD: root,
+				StartedAt: base, UpdatedAt: at, State: state, Status: status}
+			session := row.session()
+			session.activeTime.at = at
+			must(t, engine.applySnapshot(ctx, providerSnapshot{agent: ClaudeAgent, sessions: []Session{session}}))
+		}
+		observe(4_000, "blocked", "waiting")
+		observe(12_000, "working", "busy")
+		observe(15_000, "done", "idle")
+		checkActiveTimeAfterWait(t, store, attempt, workerTime, activeInterval{base + 12_000, base + 15_000})
+	})
+	t.Run("discovered Codex hook", func(t *testing.T) {
+		store, root := testStore(t)
+		engine := NewEngine(store, ProviderConfig{})
+		const id = "discovered-thread"
+		base := nowMillis() - 60_000
+		hook := func(event string, offset int64) {
+			t.Helper()
+			writeActiveTimeHook(t, store, HookEvent{Event: event, SessionID: id, CWD: root, Timestamp: base + offset, Prompt: "Discovered work"})
+			engine.readHooks(context.Background())
+		}
+		hook("PermissionRequest", 4_000)
+		waiting := readState(t, store).Tasks["external:"+sessionKey(CodexAgent, id)]
+		if waiting == nil {
+			t.Fatal("the first permission hook should discover the waiting task")
+		}
+		hook("PostToolUse", 12_000)
+		hook("Stop", 15_000)
+		checkActiveTimeAfterWait(t, store, waiting.RunID, workerTime, activeInterval{base + 12_000, base + 15_000})
+	})
+}
+
+func TestActiveTimeBindsUnidentifiedRepairWaitAtReceipt(t *testing.T) {
+	store, base, observe := activeTimeInventoryFixture(t)
+	engine := NewEngine(store, ProviderConfig{})
+	worker := codexTurn{ID: "worker", Status: "inProgress", StartedAt: base - 10}
+	observe(-9, "active", worker)
+	worker.Status, worker.CompletedAt = "completed", base-5
+	observe(-2, "idle", worker)
+	must(t, store.Change(context.Background(), func(state *State) error {
+		run := state.Runs["attempt"]
+		run.Phase = phaseRepairStarting
+		run.ApprovalRepairs = []approvalRepair{{ID: "repair", State: repairSending, WorkerTurn: worker.ID}}
+		return nil
+	}))
+	observe(2, "active", worker, "waitingOnApproval")
+	engine.settleApprovalRepair(*readState(t, store).Runs["attempt"], "repair-turn", nil)
+	receipt := readState(t, store)
+	run, session := receipt.Runs["attempt"], receipt.Sessions["codex:thread"]
+	if run.Phase != phaseWaiting || !run.ActiveTimeMissing[repairTime] || run.ActiveTime[workerTime].Incomplete ||
+		session.activityEvents().LastWaitTurn != "repair-turn" || session.activityEvents().LastWaitAt != (base+2)*1_000 {
+		t.Fatalf("receipt should assign the saved wait to the repair: run=%+v, events=%+v", run, session.activityEvents())
+	}
+	repair := codexTurn{ID: "repair-turn", Status: "inProgress", StartedAt: base + 1}
+	observe(9, "active", repair)
+	repair.Status, repair.CompletedAt = "completed", base+12
+	observe(13, "idle", repair)
+	checkActiveTimeAfterWait(t, store, "attempt", repairTime, activeInterval{(base + 9) * 1_000, (base + 12) * 1_000})
 }
 
 func TestActiveTimeDoesNotBackfillFirstObservedWait(t *testing.T) {

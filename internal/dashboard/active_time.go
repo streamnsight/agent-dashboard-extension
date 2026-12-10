@@ -216,7 +216,7 @@ func (run *Run) observeActiveTime(role string, session *Session, eligible bool) 
 	if obs.timestampsOnly || (log != nil && obs.at != 0 && obs.at < log.Observed) {
 		return
 	}
-	if eligible && status == SessionWaiting && obs.at != 0 && session.Agent == CodexAgent && session.Managed && session.Owned {
+	if eligible && status == SessionWaiting && obs.at != 0 {
 		run.noteUnmeasuredWait(role, key, session)
 	}
 	active := eligible && status == SessionActive
@@ -390,9 +390,14 @@ func (state *State) restoreActiveTime() {
 				}
 			}
 		}
+		if run.Phase == phaseDone {
+			// The board shows unavailable history for completed attempts
+			// without creating timing records during restore.
+			continue
+		}
 		if run.ActiveTime[workerTime] == nil && run.SessionID != "" {
 			switch run.Phase {
-			case phaseActive, phaseWaiting, phasePaused, phaseReview, phaseRepairStarting, phaseDone, phaseUncertain:
+			case phaseActive, phaseWaiting, phasePaused, phaseReview, phaseRepairStarting, phaseUncertain:
 				run.timeLog(workerTime).Incomplete = true
 			}
 		}
