@@ -64,7 +64,7 @@ test('both boards show card-scoped active time and details break it down by atte
       await page.getByRole('dialog', { name: 'Legacy work' }).getByRole('button', { name: 'Close details' }).click();
       const waitingCard = card('Waiting reviewer');
       await waitingCard.getByText('Active time · 5s recorded', { exact: true }).waitFor();
-      await waitingCard.getByRole('button', { name: 'Details', exact: true }).click();
+      await waitingCard.getByRole('button', { name: 'Review', exact: true }).click();
       await page.getByRole('dialog', { name: 'Waiting reviewer' }).getByText('Reviewer · Unavailable', { exact: true }).waitFor();
       await page.close();
     }
