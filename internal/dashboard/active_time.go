@@ -94,6 +94,7 @@ type activeTimeObservation struct {
 	hookEvent        string
 	nativeTurn       string
 	nativeCompletion string
+	confirmedTurn    string // Turn ID returned by a successful turn/start call.
 	waitTurn         string
 	waitItem         string
 	waitApproval     bool
@@ -139,6 +140,9 @@ func (run *Run) needsRetryTurnTime(task *Task, previous *Session, turn string, o
 		return false
 	}
 	if task.Status != TODO && previous != nil && (turn == "" || turn == previous.TurnID) {
+		return false
+	}
+	if turn != "" && turn == obs.confirmedTurn && obs.at >= run.WorkTimeSince {
 		return false
 	}
 	cutoff := run.WorkTimeSince / 1000

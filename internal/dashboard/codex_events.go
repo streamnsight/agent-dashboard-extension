@@ -343,10 +343,6 @@ func (c *Codex) persistWorkerObservation(threadID string, timing activeTimeObser
 	}
 }
 
-func (c *Codex) recordWorkerState(ctx context.Context, threadID string, update func(*Session)) error {
-	return c.recordWorkerObservation(ctx, threadID, activeTimeObservation{at: nowMillis()}, update)
-}
-
 func (c *Codex) replayedActivityEvent(threadID, turnID, itemID string, started, requireCurrentTurn bool, timing activeTimeObservation) bool {
 	if c.store == nil {
 		return false

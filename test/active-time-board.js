@@ -20,7 +20,8 @@ test('both boards show current work time with earlier cycles and role totals in 
       'p:APP-05': { key: 'p:APP-05', projectId: 'p', runId: 'offline-resume', status: 'review', spec: { id: 'APP-05', title: 'Resumed offline' } },
       'p:APP-06': { key: 'p:APP-06', projectId: 'p', runId: 'quota-retry', status: 'todo', workTimeSince: 13000, spec: { id: 'APP-06', title: 'Queued retry' } },
       'p:APP-07': { key: 'p:APP-07', projectId: 'p', runId: 'revised', status: 'done', workTimeSince: 30000, spec: { id: 'APP-07', title: 'Revised work' } },
-      'p:APP-08': { key: 'p:APP-08', projectId: 'p', runId: 'frozen', status: 'done', spec: { id: 'APP-08', title: 'Finished with pending timing' } }
+      'p:APP-08': { key: 'p:APP-08', projectId: 'p', runId: 'frozen', status: 'done', spec: { id: 'APP-08', title: 'Finished with pending timing' } },
+      'p:APP-09': { key: 'p:APP-09', projectId: 'p', runId: 'frozen-hook', status: 'done', spec: { id: 'APP-09', title: 'Finished with pending hook' } }
     };
     const runs = {
       first: { id: 'first', created: 1, taskKey: 'p:APP-01', agent: 'codex', sessionId: 'first-thread', phase: 'review', activeTime: {
@@ -50,6 +51,10 @@ test('both boards show current work time with earlier cycles and role totals in 
       frozen: { id: 'frozen', taskKey: 'p:APP-08', agent: 'codex', sessionId: 'frozen-thread', phase: 'done', activeTime: {
         worker: { session: 'codex:frozen-thread', intervals: [{ start: 1000, end: 7000 }],
           native: { 'frozen-turn': { session: 'codex:frozen-thread', endInterval: 1 } } }
+      } },
+      'frozen-hook': { id: 'frozen-hook', taskKey: 'p:APP-09', agent: 'codex', sessionId: 'hook-thread', imported: true, phase: 'done', activeTime: {
+        worker: { session: 'codex:hook-thread', intervals: [{ start: 1000, end: 9000 }],
+          hookStops: [{ session: 'codex:hook-thread', index: 0, activeAt: 1000 }] }
       } },
       revised: { id: 'revised', taskKey: 'p:APP-07', agent: 'claude', sessionId: 'revised-thread', phase: 'done', created: 2, workTimeSince: 30000,
         approvalRepairs: [{ nativeTurn: 'old-repair', reviewUpdated: 28000, state: 'finished', failure: { operation: 'Git merge' } }],
@@ -110,10 +115,15 @@ test('both boards show current work time with earlier cycles and role totals in 
         await details.getByText('Some historical activity could not be measured.', { exact: true }).waitFor();
         await details.getByRole('button', { name: 'Close details' }).click();
       }
-      const finished = card('Finished with pending timing');
-      await finished.getByText('Work time · 6s recorded', { exact: true }).waitFor();
-      await finished.getByRole('button', { name: 'Details', exact: true }).click();
-      await page.getByRole('dialog', { name: 'Finished with pending timing' }).getByText('Worker · 6s recorded', { exact: true }).waitFor();
+      for (const [title, total] of [['Finished with pending timing', '6s'], ['Finished with pending hook', '8s']]) {
+        const finished = card(title);
+        await finished.getByText(`Work time · ${total} recorded`, { exact: true }).waitFor();
+        await finished.getByRole('button', { name: 'Details', exact: true }).click();
+        const details = page.getByRole('dialog', { name: title });
+        await details.getByText(`Worker · ${total} recorded`, { exact: true }).waitFor();
+        await details.getByText('Some historical activity could not be measured.', { exact: true }).waitFor();
+        await details.getByRole('button', { name: 'Close details' }).click();
+      }
       await page.close();
     }
   } finally {

@@ -189,14 +189,16 @@ func (c *Codex) replyToInput(ctx context.Context, session Session, reply Reply) 
 	if err != nil {
 		return err
 	}
-	return c.recordWorkerState(ctx, session.ID, func(observation *Session) {
-		// turn/start can return before its notification. Avoid exposing final
-		// acceptance in that gap or overwriting a more recent event.
-		if startedTurn != "" && observation.Updated == current.Updated {
+	timing := activeTimeObservation{at: nowMillis(), confirmedTurn: startedTurn}
+	return c.recordWorkerObservation(ctx, session.ID, timing, func(observation *Session) {
+		latest := observation.Input
+		// A poll can refresh the question's metadata while turn/start is in flight.
+		stillWaiting := observation.TurnID == current.TurnID && observation.Status != SessionFailed &&
+			latest.pending() && latest.requestID(session.ID) == reply.RequestID
+		if startedTurn != "" && !observation.turnFinished(startedTurn) && (observation.Updated == current.Updated || stillWaiting) {
 			observation.Status, observation.Reason = SessionActive, ""
 			observation.TurnID, observation.TurnInterrupted = startedTurn, false
 		}
-		latest := observation.Input
 		if latest == nil || latest.ID == input.ID || (current.Input != nil && *latest == *current.Input) {
 			observation.Input = input.resolve()
 		}
