@@ -46,8 +46,9 @@ type activeTimeLog struct {
 }
 
 type nativeIntervalRef struct {
-	Session string `json:"session"`
-	Index   int    `json:"index"` // One-based index in Intervals.
+	Session         string `json:"session"`
+	Index           int    `json:"index"` // One-based index in Intervals.
+	ApprovalChecked bool   `json:"approvalChecked,omitempty"`
 }
 
 type nativeEndEstimate struct {
@@ -122,6 +123,7 @@ type activeTimeObservation struct {
 	waitItem         string
 	waitApproval     bool
 	timestampsOnly   bool
+	fromSavedThread  bool
 	savedTurns       *map[string]nativeTurnTiming // Keep Session comparable.
 }
 
@@ -166,10 +168,10 @@ func (run *Run) needsRetryTurnTime(task *Task, previous *Session, turn string, o
 		if turn == "" || turn == previous.TurnID {
 			return false
 		}
-		// Saved turn order can confirm an untimed follow-up to work in this cycle.
+		// Saved turn order can link an untimed turn to work in this cycle.
 		if obs.savedTurns != nil {
-			prior := (*obs.savedTurns)[previous.TurnID]
-			if prior.completion != "" && prior.nextTurn == turn {
+			turns := *obs.savedTurns
+			if turns[previous.TurnID].completion != "" && savedTurnPrecedes(turns, previous.TurnID, turn) {
 				key := sessionKey(previous.Agent, previous.ID)
 				for _, role := range [...]string{workerTime, repairTime} {
 					if log := run.ActiveTime[role]; log != nil && log.Session == key && log.Turn == previous.TurnID {
@@ -572,16 +574,32 @@ func (log *activeTimeLog) refineNativeTime(key string, obs activeTimeObservation
 	if obs.savedTurns == nil {
 		return
 	}
+	turns := *obs.savedTurns
 	for turn, recovered := range log.RecoveredTurns {
-		if recovered.Session == key && (*obs.savedTurns)[turn].hasDeclinedApproval(nil) {
+		if recovered.Session != key {
+			continue
+		}
+		saved := turns[turn]
+		if saved.hasDeclinedApproval(nil) {
 			interval := &log.Intervals[recovered.Index-1]
 			interval.End = interval.Start
 			delete(log.RecoveredTurns, turn)
 			log.markIncomplete()
+		} else if obs.fromSavedThread && saved.completion != "" && saved.End <= obs.at {
+			recovered.ApprovalChecked = true
+			log.RecoveredTurns[turn] = recovered
 		}
 	}
 	for turn, estimates := range log.NativeEndEstimates {
-		if !(*obs.savedTurns)[turn].hasDeclinedApproval(log.ObservedApprovals) {
+		saved := turns[turn]
+		if !saved.hasDeclinedApproval(log.ObservedApprovals) {
+			if obs.fromSavedThread && saved.completion != "" && saved.End <= obs.at {
+				for i := range estimates {
+					if estimates[i].Session == key {
+						estimates[i].ApprovalChecked = true
+					}
+				}
+			}
 			continue
 		}
 		// A decline with no observed wait cannot establish activity after the last live confirmation.
@@ -602,9 +620,9 @@ func (log *activeTimeLog) refineNativeTime(key string, obs activeTimeObservation
 	}
 	// Look up the turns with pending corrections, even for long transcripts.
 	for turn, bounds := range log.Native {
-		if saved, ok := (*obs.savedTurns)[turn]; ok {
+		if saved, ok := turns[turn]; ok {
 			if bounds.Session == key && bounds.AnswerWaitAt > 0 && saved.nextTurn != "" {
-				followUp := (*obs.savedTurns)[saved.nextTurn]
+				followUp := turns[saved.nextTurn]
 				observed := bounds.ObservedFollowUp == saved.nextTurn
 				// A terminal status can arrive before the saved items that confirm work.
 				if (observed || followUp.hasWork) && followUp.completion != "" && obs.at > bounds.AnswerWaitAt && followUp.End <= obs.at {
@@ -716,10 +734,14 @@ func (run *Run) timeLog(role string) *activeTimeLog {
 	return run.ActiveTime[role]
 }
 
+func (run *Run) ownsNativeTiming(task *Task, session *Session) bool {
+	return task != nil && task.RunID == run.ID && task.WorkTimeSince == run.WorkTimeSince &&
+		run.Agent == CodexAgent && !run.Imported && session != nil && session.Managed && session.Owned &&
+		session.Agent == run.Agent && session.ID == run.SessionID
+}
+
 func (run *Run) canRecoverSavedFollowUps(task *Task, session *Session) bool {
-	if task == nil || task.RunID != run.ID || task.Status != Review || task.WorkTimeSince != run.WorkTimeSince ||
-		run.Agent != CodexAgent || run.Imported || session == nil || !session.Managed || !session.Owned ||
-		session.Agent != run.Agent || session.ID != run.SessionID {
+	if !run.ownsNativeTiming(task, session) || task.Status != Review {
 		return false
 	}
 	// A terminal failure can be recorded before its saved work is available.
@@ -757,10 +779,29 @@ func (run *Run) savedWorkerStart(key string, session *Session) string {
 	return first
 }
 
+func savedTurnPrecedes(turns map[string]nativeTurnTiming, earlier, later string) bool {
+	if earlier == later {
+		return false
+	}
+	for range len(turns) {
+		earlier = turns[earlier].nextTurn
+		if earlier == "" {
+			return false
+		}
+		if earlier == later {
+			return true
+		}
+	}
+	return false
+}
+
 func (run *Run) recordCompletedFollowUps(key string, previous, session *Session) {
 	obs := session.activeTime
 	var completed []string
-	if launch := run.savedWorkerStart(key, session); launch != "" && run.recordCompletedFollowUp(key, previous, session, "", launch, true) {
+	var liveTurn string
+	if run.Phase == phaseActive || run.Phase == phaseWaiting {
+		liveTurn = firstNonempty(obs.waitTurn, session.TurnID)
+	} else if launch := run.savedWorkerStart(key, session); launch != "" && run.recordCompletedFollowUp(key, previous, session, "", launch, true) {
 		completed = append(completed, launch)
 	}
 	if run.Phase == phaseStarting && len(completed) == 0 {
@@ -782,9 +823,12 @@ func (run *Run) recordCompletedFollowUps(key string, previous, session *Session)
 			if turns[turn].completion == "" && !previous.turnFinished(turn) {
 				continue
 			}
+			if liveTurn != "" && !savedTurnPrecedes(turns, turn, liveTurn) {
+				continue
+			}
 			for range len(turns) {
 				next := turns[turn].nextTurn
-				if next == "" {
+				if next == "" || next == liveTurn {
 					break
 				}
 				if run.recordCompletedFollowUp(key, previous, session, turn, next, false) {
@@ -794,7 +838,7 @@ func (run *Run) recordCompletedFollowUps(key string, previous, session *Session)
 			}
 		}
 	}
-	if turn := session.TurnID; previous.turnFinished(previous.TurnID) && !previous.supersededTurn(turn) &&
+	if turn := session.TurnID; liveTurn == "" && previous.turnFinished(previous.TurnID) && !previous.supersededTurn(turn) &&
 		run.recordCompletedFollowUp(key, previous, session, previous.TurnID, turn, false) {
 		completed = append(completed, turn)
 	}
@@ -853,7 +897,7 @@ func (run *Run) recordCompletedFollowUp(key string, previous, session *Session, 
 		delete(run.ActiveTimeMissing, workerTime)
 		since = max(since, run.Created)
 	}
-	if log == nil || log.Session != key || log.Open != nil {
+	if log == nil || log.Session != key || (log.Open != nil && run.Phase != phaseActive) {
 		return false
 	}
 	// A turn that finished between polls can have both saved boundaries
@@ -1189,9 +1233,15 @@ func (state *State) recordActiveTime() {
 		wasWorking := (worker != nil && worker.Open != nil) || (repair != nil && repair.Open != nil)
 		state.observeActiveTime(run, workerTime, session, owned && activeOrWaiting && !repairing)
 		state.observeActiveTime(run, repairTime, session, repairing)
-		if wasWorking && run.canRecoverSavedFollowUps(task, session) && session.activeTime.savedTurns != nil {
-			// The same transcript can close live work and supply later completed turns.
-			run.recordCompletedFollowUps(key, session, session)
+		if session != nil && session.activeTime.savedTurns != nil {
+			// A transcript can supply completed work between two observed turns.
+			status := session.taskStatus()
+			currentTurn := firstNonempty(session.activeTime.waitTurn, session.TurnID)
+			liveTurn := (run.Phase == phaseActive && status == SessionActive) || (run.Phase == phaseWaiting && status == SessionWaiting)
+			if (liveTurn && currentTurn != "" && session.activeTime.at >= run.WorkTimeSince && run.ownsNativeTiming(task, session)) ||
+				(wasWorking && run.canRecoverSavedFollowUps(task, session)) {
+				run.recordCompletedFollowUps(key, session, session)
+			}
 		}
 		reviewKey := reviewers[run.ID]
 		lookup := reviewKey

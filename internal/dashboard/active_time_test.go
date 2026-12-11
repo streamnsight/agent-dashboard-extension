@@ -2338,16 +2338,80 @@ func TestActiveTimeRecoversSavedTranscriptDuringPollingAndDetails(t *testing.T) 
 	}
 }
 
+func TestActiveTimePollingChecksSavedApprovalAfterCompletion(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	store, base, observe := activeTimeInventoryFixture(t)
+	engine := NewEngine(store, ProviderConfig{})
+	codex := engine.providers[CodexAgent].(*Codex)
+	readSession := func() Session { return *readState(t, store).Sessions["codex:thread"] }
+	turn := codexTurn{ID: "work", Status: "inProgress", StartedAt: base + 1}
+	observe(2, "active", turn)
+	observe(4, "active", turn)
+	turn.Status, turn.CompletedAt = "completed", base+19
+	listed := codexThread{ID: "thread", UpdatedAt: base + 19}
+	listed.Status.Type = "idle"
+	saved := listed
+	saved.Turns = []codexTurn{turn}
+	saved.Turns[0].Items = []json.RawMessage{json.RawMessage(`{"id":"edit","type":"fileChange","status":"declined"}`)}
+	encode := func(value any) []byte {
+		t.Helper()
+		raw, err := json.Marshal(value)
+		must(t, err)
+		return raw
+	}
+	listReply := encode(map[string]any{"data": []codexThread{listed}})
+	historyReply := encode(map[string]any{"thread": saved})
+	socketDir, err := socketTestTemp("ade-time-approval-")
+	must(t, err)
+	t.Cleanup(func() { _ = os.RemoveAll(socketDir) })
+	t.Setenv("CODEX_HOME", socketDir)
+	codex.socket, codex.version = filepath.Join(socketDir, "codex.sock"), "fixture"
+	var fullReads atomic.Int32
+	serveCodexFixture(t, codex.socket, func(message rpcMessage) string {
+		switch message.Method {
+		case "thread/list":
+			return string(listReply)
+		case "thread/read":
+			fullReads.Add(1)
+			return string(historyReply)
+		}
+		return "{}"
+	})
+	client, err := codex.connected(ctx)
+	must(t, err)
+	defer client.conn.Close()
+	codex.recordSubscription(client, listed.ID)
+	codex.event(client, rpcMessage{Method: "turn/completed", Params: encode(map[string]any{"threadId": listed.ID, "turn": turn})})
+
+	for range 2 {
+		sessions, err := codex.Inventory(ctx, []Session{readSession()})
+		must(t, err)
+		must(t, engine.applySnapshot(ctx, providerSnapshot{agent: CodexAgent, sessions: sessions}))
+		codex.connectMu.Lock()
+		delete(codex.timingReadAfter, listed.ID)
+		codex.connectMu.Unlock()
+	}
+	log := readState(t, store).Runs["attempt"].ActiveTime[workerTime]
+	want := []activeInterval{{(base + 1) * 1_000, (base + 4) * 1_000}}
+	if fullReads.Load() != 1 || log == nil || !log.Incomplete || log.Open != nil || !reflect.DeepEqual(log.Intervals, want) {
+		t.Fatalf("inventory made %d detailed reads, timing = %+v; want one read and %v marked incomplete", fullReads.Load(), log, want)
+	}
+}
+
 func TestActiveTimePollingMovesToSavedLiveTurn(t *testing.T) {
 	for _, scenario := range []struct {
-		name             string
-		waitFlag         string
-		savedStart       bool
-		missingEnd       bool
-		unidentifiedWait bool
+		name              string
+		waitFlag          string
+		savedStart        bool
+		missingEnd        bool
+		unidentifiedWait  bool
+		completedFollowUp bool
 	}{
 		{name: "provisional first start"},
 		{name: "saved first start", savedStart: true},
+		{name: "completed follow-up before live turn", savedStart: true, completedFollowUp: true},
+		{name: "completed follow-up before waiting turn", waitFlag: "waitingOnApproval", savedStart: true, completedFollowUp: true},
 		{name: "missing completion time", savedStart: true, missingEnd: true},
 		{name: "input wait during read cooldown", waitFlag: "waitingOnUserInput", savedStart: true},
 		{name: "approval wait with missing completion time", waitFlag: "waitingOnApproval", savedStart: true, missingEnd: true},
@@ -2395,6 +2459,9 @@ func TestActiveTimePollingMovesToSavedLiveTurn(t *testing.T) {
 			}
 			next := codexTurn{ID: "second", Status: "inProgress", StartedAt: base + 12}
 			history.Turns = []codexTurn{first}
+			if scenario.completedFollowUp {
+				history.Turns = append(history.Turns, codexTurn{ID: "follow-up", Status: "completed", StartedAt: base + 8, CompletedAt: base + 11})
+			}
 			if !scenario.unidentifiedWait {
 				history.Turns = append(history.Turns, next)
 			}
@@ -2443,6 +2510,9 @@ func TestActiveTimePollingMovesToSavedLiveTurn(t *testing.T) {
 			state := readState(t, store)
 			log := state.Runs["attempt"].ActiveTime[workerTime]
 			want := []activeInterval{{at(1), firstEnd}}
+			if scenario.completedFollowUp {
+				want = append(want, activeInterval{at(8), at(11)})
+			}
 			var wantOpen *activeInterval
 			wantIncomplete := scenario.missingEnd || scenario.waitFlag != ""
 			if wantStatus == SessionActive {
