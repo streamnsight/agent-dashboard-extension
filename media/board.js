@@ -130,7 +130,9 @@ function attemptActiveTime(run, history) {
     const intervals = [...(log?.intervals || []), ...(log?.open ? [log.open] : [])]
       .filter(interval => interval.end >= since)
       .map(interval => ({ start: Math.max(interval.start, since), end: interval.end }));
-    return [{ label, intervals, incomplete: !log || !!(log.incomplete || log.awaitingHook) }];
+    const unverifiedHistory = history && log && ((!log.session && intervals.length > 0) ||
+      Object.values(log.native || {}).some(bounds => bounds.startInterval || bounds.endInterval));
+    return [{ label, intervals, incomplete: !log || !!(log.incomplete || log.awaitingHook || unverifiedHistory) }];
   });
   const intervals = roles.flatMap(role => role.intervals);
   const incomplete = roles.some(role => role.incomplete);

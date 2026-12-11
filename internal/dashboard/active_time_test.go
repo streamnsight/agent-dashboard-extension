@@ -782,6 +782,93 @@ func TestActiveTimeQuotaRetryReusesRunWithFreshTiming(t *testing.T) {
 	}
 }
 
+func quotaTimingFixture(t *testing.T) (*Store, *Codex, *rpcSocket, int64) {
+	t.Helper()
+	ctx := context.Background()
+	store, createProvider, client := activeTimeCodexFixture(t)
+	codex := createProvider()
+	base := (time.Now().Unix() - 60) * 1_000
+	must(t, codex.recordWorkerObservation(ctx, "thread", activeTimeObservation{at: base + 2_000}, func(session *Session) {
+		session.TurnID, session.Status = "quota-turn", SessionActive
+	}))
+	must(t, codex.recordWorkerObservation(ctx, "thread", activeTimeObservation{
+		at: base + 20_000, nativeTurn: "quota-turn", nativeCompletion: "failed",
+	}, func(session *Session) {
+		session.Status, session.Reason = SessionFailed, "Usage limit reached"
+		session.rememberActivityEvent("quota-turn", "")
+	}))
+	return store, codex, client, base
+}
+
+func TestActiveTimeQuotaRetryRejectsPriorCycleStart(t *testing.T) {
+	for _, source := range []string{"notification", "inventory"} {
+		t.Run(source, func(t *testing.T) {
+			ctx := context.Background()
+			store, codex, client, base := quotaTimingFixture(t)
+			engine := NewEngine(store, ProviderConfig{})
+			poll := func(turns ...codexTurn) {
+				t.Helper()
+				session := *readState(t, store).Sessions["codex:thread"]
+				thread := codexThread{ID: session.ID, Turns: turns}
+				thread.Status.Type = "active"
+				observed := codex.threadSession(thread, session)
+				must(t, engine.applySnapshot(ctx, providerSnapshot{agent: CodexAgent, sessions: []Session{observed}}))
+			}
+			start := func(turn string, seconds int64) {
+				t.Helper()
+				codex.event(client, rpcMessage{Method: "turn/started", Params: json.RawMessage(fmt.Sprintf(
+					`{"threadId":"thread","turn":{"id":%q,"startedAt":%d}}`, turn, seconds,
+				))})
+			}
+			if source == "notification" {
+				start("earlier-turn", base/1_000)
+			} else {
+				poll(codexTurn{ID: "earlier-turn", Status: "inProgress", StartedAt: base / 1_000})
+			}
+			start("earlier-turn", 0) // Replay without timing data.
+			poll()                   // Active inventory may carry the last known turn ID.
+			state := readState(t, store)
+			queued, run := state.Tasks["task"], state.Runs["attempt"]
+			if queued.Status != TODO || len(run.ActiveTime) != 0 || state.Sessions["codex:thread"].TurnID != "quota-turn" {
+				t.Fatalf("old activity escaped the quota attempt: %+v, %+v", queued, run.ActiveTime)
+			}
+			start("retry-turn", queued.WorkTimeSince/1_000)
+			state = readState(t, store)
+			log := state.Runs["attempt"].ActiveTime[workerTime]
+			if state.Tasks["task"].Status != InProgress || log == nil || log.Turn != "retry-turn" || log.Open == nil || log.Open.Start < queued.WorkTimeSince {
+				t.Fatalf("a valid retry in the reset's second did not start a new interval: %+v", log)
+			}
+		})
+	}
+}
+
+func TestActiveTimeQuotaHistoryUsesLateSavedBoundaries(t *testing.T) {
+	ctx := context.Background()
+	store, codex, _, base := quotaTimingFixture(t)
+	before := readState(t, store).Runs["attempt"].ActiveTimeHistory[0][workerTime]
+	if !reflect.DeepEqual(before.Intervals, []activeInterval{{base + 2_000, base + 20_000}}) || before.Native["quota-turn"] == nil {
+		t.Fatalf("quota reset lost the pending correction: %+v", before)
+	}
+	must(t, store.Close())
+	reopened, err := OpenStore(store.dataDir)
+	must(t, err)
+	t.Cleanup(func() { _ = reopened.Close() })
+	codex.store = reopened
+	// Delivery can be split or repeated. Reconcile both bounds on the archived turn.
+	for _, boundary := range []activeInterval{{End: base + 6_000}, {Start: base + 1_000}, {base + 1_000, base + 6_000}} {
+		must(t, codex.recordWorkerObservation(ctx, "thread", activeTimeObservation{
+			at: nowMillis(), nativeTurn: "quota-turn", start: boundary.Start, end: boundary.End, timestampsOnly: true,
+		}, nil))
+	}
+	state := readState(t, reopened)
+	run := state.Runs["attempt"]
+	history := run.ActiveTimeHistory[0][workerTime]
+	if state.Tasks["task"].Status != TODO || len(run.ActiveTime) != 0 || history.Incomplete || len(history.Native) != 0 ||
+		!reflect.DeepEqual(history.Intervals, []activeInterval{{base + 1_000, base + 6_000}}) {
+		t.Fatalf("saved boundaries did not resolve the archived interval: %+v; current = %+v", history, run.ActiveTime)
+	}
+}
+
 func TestActiveTimeMarksUnobservedResumeAfterWait(t *testing.T) {
 	const earlierCommand = `{"id":"earlier","type":"commandExecution","status":"completed","exitCode":0}`
 	const pendingCommand = `{"id":"approved","type":"commandExecution","status":"inProgress"}`

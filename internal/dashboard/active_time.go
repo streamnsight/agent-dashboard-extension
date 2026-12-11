@@ -105,6 +105,44 @@ func (obs activeTimeObservation) hasSavedNativeTime() bool {
 	return obs.savedTurns != nil || (obs.nativeTurn != "" && (obs.start > 0 || obs.end > 0 || obs.nativeCompletion != ""))
 }
 
+func (run *Run) priorWorkTimeTurn(key, turn string, obs activeTimeObservation) bool {
+	if run.WorkTimeSince == 0 || turn == "" {
+		return false
+	}
+	var start int64
+	if obs.nativeTurn == turn {
+		start = obs.start
+	}
+	if obs.savedTurns != nil && (*obs.savedTurns)[turn].Start > 0 {
+		start = (*obs.savedTurns)[turn].Start
+	}
+	// Codex timestamps have second precision. A retry can start in the
+	// same second as the reset, so use the known turn identity in that case.
+	if start > 0 && start/1000 < run.WorkTimeSince/1000 {
+		return true
+	}
+	for _, history := range run.ActiveTimeHistory {
+		if log := history[workerTime]; log != nil && log.Session == key && log.Turn == turn {
+			return true
+		}
+	}
+	return false
+}
+
+func (state *State) priorCodexWorkTimeTurn(threadID, turn string, obs activeTimeObservation) bool {
+	if turn == "" {
+		return false
+	}
+	key := sessionKey(CodexAgent, threadID)
+	for _, task := range state.Tasks {
+		if run := state.Runs[task.RunID]; run != nil && run.Agent == CodexAgent && run.SessionID == threadID && !run.Imported &&
+			run.priorWorkTimeTurn(key, turn, obs) {
+			return true
+		}
+	}
+	return false
+}
+
 func (obs activeTimeObservation) savedNativeEnd(turn string) int64 {
 	if turn == "" {
 		return 0
@@ -682,24 +720,20 @@ func (state *State) resetWorkTime(task *Task) {
 	if run == nil || run.TaskKey != task.Key {
 		return
 	}
-	// A quota retry can reuse its worktree, run, and Codex thread. Keep the
-	// earlier measurement in the drawer without reusing its timing boundaries.
+	// A quota retry can reuse its worktree, run, and Codex thread. Move the
+	// closed logs and their pending timestamp corrections into history.
 	run.closeWorkTime()
 	run.markUnmeasuredReviewTime()
 	if run.WorkTimeSince == 0 && run.TokensUsed > 0 && run.ActiveTime[workerTime] == nil {
 		run.timeLog(workerTime).Incomplete = true
 	}
-	history := make(map[string]*activeTimeLog)
 	for role, missing := range run.ActiveTimeMissing {
 		if missing {
-			history[role] = &activeTimeLog{Incomplete: true}
+			run.timeLog(role).Incomplete = true
 		}
 	}
-	for role, log := range run.ActiveTime {
-		history[role] = &activeTimeLog{Intervals: log.Intervals, Incomplete: log.Incomplete || log.AwaitingHook}
-	}
-	if len(history) > 0 {
-		run.ActiveTimeHistory = append(run.ActiveTimeHistory, history)
+	if len(run.ActiveTime) > 0 {
+		run.ActiveTimeHistory = append(run.ActiveTimeHistory, run.ActiveTime)
 	}
 	run.WorkTimeSince = task.WorkTimeSince
 	run.ActiveTime, run.ActiveTimeMissing = nil, nil
@@ -776,8 +810,16 @@ func (state *State) recordActiveTime() {
 		if hookStart {
 			latest = state.latestTimingObservation(key)
 		}
-		if hookEnd || hookStart || obs.hasSavedNativeTime() {
+		savedNativeTime := obs.hasSavedNativeTime()
+		if hookEnd || hookStart || savedNativeTime {
 			for _, run := range state.Runs {
+				if savedNativeTime {
+					for _, history := range run.ActiveTimeHistory {
+						for _, log := range history {
+							log.refineNativeTime(key, obs)
+						}
+					}
+				}
 				task := state.Tasks[run.TaskKey]
 				// Keep the total frozen while the card is Done. A saved
 				// boundary can still refine timing outside that total.

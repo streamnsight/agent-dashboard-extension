@@ -433,6 +433,23 @@ func newImportedFollowUp(state *State, task *Task, previous *Run) (*Run, error) 
 }
 
 func observeRun(state *State, task *Task, run *Run, session Session, projectID string, explicit bool) error {
+	key := sessionKey(session.Agent, session.ID)
+	if run.Agent == CodexAgent && !run.Imported && run.WorkTimeSince > 0 {
+		timing := session.activeTime
+		turn := firstNonempty(timing.nativeTurn, timing.waitTurn, session.TurnID)
+		// Inventory can report an active thread before it identifies the new turn.
+		finished := task.Status == TODO && session.taskStatus() == SessionActive && session.turnFinished(turn)
+		if finished || run.priorWorkTimeTurn(key, turn, timing) {
+			if previous := state.Sessions[key]; previous != nil {
+				previous.rememberObservedTurn(turn)
+				if timing.hasSavedNativeTime() {
+					timing.timestampsOnly = true
+					previous.activeTime = timing
+				}
+			}
+			return nil
+		}
+	}
 	if run.Imported && task.Source == "imported" && task.ProjectID == "" {
 		task.ProjectID = projectID
 	}
@@ -448,7 +465,6 @@ func observeRun(state *State, task *Task, run *Run, session Session, projectID s
 	}
 	session.Managed = !run.Imported
 	session.Owned = !run.Imported && session.Agent == CodexAgent
-	key := sessionKey(session.Agent, session.ID)
 	if run.SessionID != session.ID {
 		previousKey := sessionKey(run.Agent, run.SessionID)
 		if run.Agent == ClaudeAgent && run.SessionID != "" && run.SessionID == session.Token {

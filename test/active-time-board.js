@@ -40,7 +40,8 @@ test('both boards show current work time with earlier cycles and role totals in 
         worker: { intervals: [{ start: 1000, end: 4000 }], incomplete: true }
       } },
       'quota-retry': { id: 'quota-retry', taskKey: 'p:APP-06', agent: 'codex', sessionId: 'quota-thread', phase: 'setup', workTimeSince: 13000,
-        activeTimeHistory: [{ worker: { intervals: [{ start: 1000, end: 12000 }], incomplete: true } }] },
+        activeTimeHistory: [{ worker: { session: 'codex:quota-thread', intervals: [{ start: 1000, end: 12000 }],
+          native: { 'quota-turn': { endInterval: 1 } } } }] },
       accepted: { id: 'accepted', taskKey: 'p:APP-07', agent: 'codex', sessionId: 'accepted-thread', phase: 'done', created: 1, activeTime: {
         worker: { intervals: [{ start: 1000, end: 26000 }] }
       } },

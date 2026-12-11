@@ -151,7 +151,7 @@ func (c *Codex) event(client *rpcSocket, message rpcMessage) {
 		}
 	}
 	if (started || completed || (request && (eventTurn != "" || event.ItemID != ""))) &&
-		c.replayedActivityEvent(event.ThreadID, eventTurn, event.ItemID, started, completed || request) {
+		c.replayedActivityEvent(event.ThreadID, eventTurn, event.ItemID, started, completed || request, observed) {
 		if observed.hasSavedNativeTime() {
 			observed.timestampsOnly = true
 			c.persistWorkerObservation(event.ThreadID, observed, nil)
@@ -347,7 +347,7 @@ func (c *Codex) recordWorkerState(ctx context.Context, threadID string, update f
 	return c.recordWorkerObservation(ctx, threadID, activeTimeObservation{at: nowMillis()}, update)
 }
 
-func (c *Codex) replayedActivityEvent(threadID, turnID, itemID string, started, requireCurrentTurn bool) bool {
+func (c *Codex) replayedActivityEvent(threadID, turnID, itemID string, started, requireCurrentTurn bool, timing activeTimeObservation) bool {
 	if c.store == nil {
 		return false
 	}
@@ -364,7 +364,8 @@ func (c *Codex) replayedActivityEvent(threadID, turnID, itemID string, started, 
 	live := session.Status == SessionActive || session.Status == SessionWaiting
 	return session.turnFinished(turnID) || session.supersededTurn(turnID) || session.activityEvents().ResolvedItems[itemID] ||
 		(started && turnID != "" && session.TurnID == turnID) ||
-		(requireCurrentTurn && turnID != "" && session.TurnID != "" && session.TurnID != turnID && live && !session.turnFinished(session.TurnID))
+		(requireCurrentTurn && turnID != "" && session.TurnID != "" && session.TurnID != turnID && live && !session.turnFinished(session.TurnID)) ||
+		(session.Managed && session.Owned && state.priorCodexWorkTimeTurn(threadID, turnID, timing))
 }
 
 func (c *Codex) recordWorkerObservation(ctx context.Context, threadID string, timing activeTimeObservation, update func(*Session)) error {
@@ -377,6 +378,9 @@ func (c *Codex) recordWorkerObservation(ctx context.Context, threadID string, ti
 			return nil
 		}
 		if timing.timestampsOnly {
+			if state.priorCodexWorkTimeTurn(threadID, timing.nativeTurn, timing) {
+				session.rememberObservedTurn(timing.nativeTurn)
+			}
 			session.activeTime = timing
 			return nil
 		}
