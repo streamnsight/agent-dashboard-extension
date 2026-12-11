@@ -138,6 +138,7 @@ func TestManagedCodexQuestionsStayWithOriginalRun(t *testing.T) {
 			return item.Kind == "tool" && strings.Contains(item.Text, "request_user_input_async")
 		})
 	})
+	runCycle(t, engine) // Confirm the resumed thread through inventory.
 	checkBoard(InProgress, "", "", 1)
 
 	advance()
