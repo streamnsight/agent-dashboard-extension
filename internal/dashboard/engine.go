@@ -91,6 +91,7 @@ type providerSnapshot struct {
 	tracked  []Session
 	sessions []Session
 	err      error
+	started  int64
 }
 
 func (e *Engine) reconcile(ctx context.Context) {
@@ -117,9 +118,16 @@ func (e *Engine) reconcile(ctx context.Context) {
 		go func() {
 			poll, cancel := context.WithTimeout(ctx, 19*time.Second)
 			defer cancel()
+			started := nowMillis()
 			sessions, err := provider.Inventory(poll, tracked)
+			observed := nowMillis()
+			for i := range sessions {
+				if sessions[i].activeTime.at == 0 {
+					sessions[i].activeTime.at = observed
+				}
+			}
 			health := provider.Check(poll, "")
-			observation <- providerSnapshot{agent: agent, tracked: agentViewJobs, sessions: sessions, health: health, err: err}
+			observation <- providerSnapshot{agent: agent, tracked: agentViewJobs, sessions: sessions, health: health, err: err, started: started}
 		}()
 	}
 	for range e.providers {
@@ -368,7 +376,7 @@ func (e *Engine) launch(ctx context.Context, run Run) {
 		e.launchIssue(run, &HoldError{Kind: "subscription", Reason: "The task's agent is unavailable"})
 		return
 	}
-	_, nativeCodex := provider.(*Codex)
+	codex, nativeCodex := provider.(*Codex)
 	if nativeCodex {
 		launch.Prompt = workerTurnMarker(&run) + "\n\n" + launch.Prompt
 		launch.beforeTurn = func() error {
@@ -417,7 +425,12 @@ func (e *Engine) launch(ctx context.Context, run Run) {
 				stored.Usage = &RunUsage{Partial: stored.TokensUsed > 0}
 			}
 			stored.SessionID = session.ID
-			state.Sessions[sessionKey(session.Agent, session.ID)] = &session
+			key := sessionKey(session.Agent, session.ID)
+			if previous := state.Sessions[key]; previous != nil && session.ActivityEvents == nil {
+				session.ActivityEvents = previous.ActivityEvents
+			}
+			session.activeTime.runID = stored.ID
+			state.Sessions[key] = &session
 			if session.Status == SessionActive {
 				stored.Phase, task.Status, task.Reason, task.ReviewKind = phaseActive, InProgress, "", ""
 			}
@@ -431,12 +444,15 @@ func (e *Engine) launch(ctx context.Context, run Run) {
 	if run.Agent == CodexAgent && run.SessionID != "" {
 		session := Session{Agent: run.Agent, ID: run.SessionID, CWD: run.Worktree, Title: launch.Title, Launcher: "codex-app-server", Owned: true, Managed: true, Status: SessionUnknown, Updated: nowMillis()}
 		if nativeCodex {
-			err = provider.Reply(ctx, session, Reply{Text: launch.Prompt, project: &project, beforeTurn: launch.beforeTurn})
+			session.TurnID, err = codex.replyTurn(ctx, session, Reply{Text: launch.Prompt, project: &project, beforeTurn: launch.beforeTurn})
 		} else if err = bind(session); err == nil {
 			err = provider.Reply(ctx, session, Reply{Text: launch.Prompt, project: &project})
 		}
 		if err == nil {
 			session.Status, session.Updated = SessionActive, nowMillis()
+			if nativeCodex {
+				session.activeTime.at = session.Updated
+			}
 			err = bind(session)
 		}
 	} else {

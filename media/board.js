@@ -97,6 +97,75 @@ function costAmount(cost) {
   return `${formatted} ${cost.unit}`;
 }
 
+const activeTimeRoles = [['worker', 'Worker'], ['repair', 'Repair'], ['reviewer', 'Reviewer']];
+
+function activeDuration(intervals) {
+  let total = 0;
+  let end = 0;
+  for (const interval of intervals.sort((a, b) => a.start - b.start)) {
+    total += Math.max(0, interval.end - Math.max(end, interval.start));
+    end = Math.max(end, interval.end);
+  }
+  return total;
+}
+
+function formatActiveTime(milliseconds) {
+  if (milliseconds === undefined) return 'Unavailable';
+  if (milliseconds > 0 && milliseconds < 1000) return '<1s';
+  const seconds = Math.floor(milliseconds / 1000);
+  const hours = Math.floor(seconds / 3600);
+  const minutes = Math.floor(seconds / 60) % 60;
+  return [hours && `${hours}h`, minutes && `${minutes}m`, `${seconds % 60}s`].filter(Boolean).join(' ');
+}
+
+function taskActiveTime(task, attempts) {
+  const intervals = [];
+  let incomplete = attempts.length === 0 && task.status === 'done';
+  const breakdown = attempts.map(run => {
+    const roles = activeTimeRoles.flatMap(([key, label]) => {
+      const log = run.activeTime?.[key];
+      const historyMissing = run.activeTimeMissing?.[key] ||
+        (key === 'worker' && run.sessionId && !['setup', 'preparing', 'starting'].includes(run.phase)) ||
+        (key === 'repair' && run.approvalRepairs?.some(repair => repair.nativeTurn)) ||
+        (key === 'reviewer' && run.projectReviews?.some(review => review.nativeTurn));
+      if (!log && !historyMissing) return [];
+      return [{ label, intervals: [...(log?.intervals || []), ...(log?.open ? [log.open] : [])], incomplete: !log || !!(log.incomplete || log.awaitingHook) }];
+    });
+    const measured = roles.flatMap(role => role.intervals);
+    const missing = roles.some(role => role.incomplete);
+    intervals.push(...measured);
+    incomplete ||= missing;
+    return { roles, total: measured.length || !missing ? activeDuration(measured) : undefined, incomplete: missing };
+  });
+  return { total: intervals.length || !incomplete ? activeDuration(intervals) : undefined, incomplete, breakdown };
+}
+
+function activeTimeLabel(time) {
+  return `${formatActiveTime(time.total)}${time.total !== undefined && time.incomplete ? ' recorded' : ''}`;
+}
+
+function activeTimeDetails(task, attempts) {
+  const time = taskActiveTime(task, attempts);
+  const section = node('section', 'criteria');
+  section.append(node('h3', '', 'Active time'), node('p', '', `Total · ${activeTimeLabel(time)}`));
+  if (time.incomplete) section.append(node('p', 'subtle', 'Some historical activity could not be measured.'));
+  if (time.breakdown.reduce((total, attempt) => total + (attempt.total ?? 0), 0) > time.total ||
+      time.breakdown.some(attempt => attempt.roles.reduce((total, role) => total + activeDuration(role.intervals), 0) > attempt.total)) {
+    section.append(node('p', 'subtle', 'Time worked in parallel counts once toward the total.'));
+  }
+  for (const [index, attempt] of time.breakdown.entries()) {
+    if (attempt.roles.length === 0) continue;
+    const item = node('article', 'activity');
+    item.append(node('strong', '', `Attempt ${index + 1} · ${agentName(attempts[index].agent)} · ${activeTimeLabel(attempt)}`));
+    for (const role of attempt.roles) {
+      const total = role.intervals.length || !role.incomplete ? activeDuration(role.intervals) : undefined;
+      item.append(node('div', 'subtle', `${role.label} · ${activeTimeLabel({ total, incomplete: role.incomplete })}`));
+    }
+    section.append(item);
+  }
+  return section;
+}
+
 function stat(name, value, appearance) {
   const item = node('div', `stat ${appearance}`);
   item.append(node('span', 'stat-value', value), node('span', 'stat-label', name));
@@ -402,6 +471,8 @@ function card(task, project) {
   if (reviewStageLabels[reviewStage]) meta.append(node('span', reviewStage === 'decision' ? 'needs-input' : '', reviewStageLabels[reviewStage]));
   else if (question) meta.append(node('span', 'needs-input', 'Needs input'));
   if (task.source === 'imported') meta.append(node('span', '', 'Discovered'));
+  const time = taskActiveTime(task, runsByTask.get(task.key) || []);
+  meta.append(node('span', '', `Active time · ${activeTimeLabel(time)}`));
   const usage = usageSummary([task]);
   if (usage.tokens !== undefined) meta.append(node('span', '', `${formatUsageAmount(usage.tokens)} tokens`));
   for (const cost of usage.costs) {
@@ -754,6 +825,7 @@ function renderDetails(task, run, details) {
     }
     body.append(history);
   }
+  body.append(activeTimeDetails(task, attempts));
   if (attempts.length || task.status === 'done') body.append(usageDetails(attempts));
   const spec = run?.spec || task.spec;
   if (spec.description) body.append(node('p', 'preserve', spec.description));
@@ -1015,7 +1087,7 @@ window.addEventListener('message', event => {
       state = msg.state;
       runsByTask.clear();
       for (const run of Object.values(state.runs)) {
-        if (!state.tasks[run.taskKey] || (!run.sessionId && !run.tokensUsed)) continue;
+        if (!state.tasks[run.taskKey] || (!run.sessionId && !run.tokensUsed && !run.activeTime)) continue;
         if (!runsByTask.has(run.taskKey)) runsByTask.set(run.taskKey, []);
         runsByTask.get(run.taskKey).push(run);
       }

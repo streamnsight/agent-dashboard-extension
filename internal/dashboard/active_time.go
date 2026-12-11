@@ -1,0 +1,827 @@
+// Copyright (c) 2020-2022 Oracle and/or its affiliates. All rights reserved.
+// Licensed under the Universal Permissive License v 1.0 as shown at http://oss.oracle.com/licenses/upl.
+
+package dashboard
+
+import (
+	"encoding/json"
+	"slices"
+	"strings"
+)
+
+const (
+	workerTime   = "worker"
+	repairTime   = "repair"
+	reviewerTime = "reviewer"
+)
+
+type activeInterval struct {
+	Start int64 `json:"start"`
+	End   int64 `json:"end"`
+}
+
+type activeTimeLog struct {
+	Intervals        []activeInterval                 `json:"intervals,omitempty"`
+	Open             *activeInterval                  `json:"open,omitempty"`
+	Incomplete       bool                             `json:"incomplete,omitempty"`
+	Session          string                           `json:"session,omitempty"`
+	Turn             string                           `json:"turn,omitempty"`
+	Observed         int64                            `json:"observed,omitempty"`
+	StartAfter       int64                            `json:"startAfter,omitempty"`
+	AwaitingHook     bool                             `json:"awaitingHook,omitempty"`
+	Native           map[string]*nativeTimeBoundaries `json:"native,omitempty"`
+	HookActiveAt     int64                            `json:"hookActiveAt,omitempty"`
+	HookStartPending bool                             `json:"hookStartPending,omitempty"`
+	HookEnds         []hookTimeBoundary               `json:"hookStops,omitempty"`
+}
+
+type hookTimeBoundary struct {
+	Session       string `json:"session"`
+	Index         int    `json:"index"`
+	ActiveAt      int64  `json:"activeAt"`
+	StartAfter    *int64 `json:"startAfter,omitempty"`
+	ResumeThrough int64  `json:"resumeThrough,omitempty"`
+	AwaitingHook  bool   `json:"awaitingHook,omitempty"`
+}
+
+// The indexes are one-based. The first interval can still be open at the
+// next index while a stop recorded at receipt is already in Intervals.
+type nativeTimeBoundaries struct {
+	Session          string   `json:"session"`
+	StartInterval    int      `json:"startInterval,omitempty"`
+	StartAfter       int64    `json:"startAfter,omitempty"`
+	EndInterval      int      `json:"endInterval,omitempty"`
+	EarlierEnds      []int    `json:"earlierEnds,omitempty"`
+	EndAt            int64    `json:"endAt,omitempty"`
+	WaitAt           int64    `json:"waitAt,omitempty"` // First wait since activity was last confirmed for this turn.
+	WaitItem         string   `json:"waitItem,omitempty"`
+	OtherWaitItems   []string `json:"otherWaitItems,omitempty"`
+	AnswerWaitAt     int64    `json:"answerWaitAt,omitempty"`
+	ObservedFollowUp string   `json:"observedFollowUp,omitempty"`
+}
+
+func (bounds *nativeTimeBoundaries) rememberWaitItem(item string) {
+	if item == "" || item == bounds.WaitItem || slices.Contains(bounds.OtherWaitItems, item) {
+		return
+	}
+	if bounds.WaitItem == "" {
+		bounds.WaitItem = item
+		return
+	}
+	bounds.OtherWaitItems = append(bounds.OtherWaitItems, item)
+}
+
+func (bounds *nativeTimeBoundaries) clearWait() {
+	bounds.WaitAt, bounds.WaitItem, bounds.OtherWaitItems = 0, "", nil
+}
+
+type nativeTurnTiming struct {
+	activeInterval
+	completion string
+	nextTurn   string
+	hasWork    bool
+	items      []json.RawMessage
+}
+
+// An observation belongs to a single store update. Updated on a Session can
+// also reflect metadata, so it is only a timing boundary for saved hooks.
+type activeTimeObservation struct {
+	at, start, end   int64
+	missingBefore    int64
+	status           string
+	runID            string
+	taskKey          string
+	hookEvent        string
+	nativeTurn       string
+	nativeCompletion string
+	waitTurn         string
+	waitItem         string
+	waitApproval     bool
+	timestampsOnly   bool
+	savedTurns       *map[string]nativeTurnTiming // Keep Session comparable.
+}
+
+func (obs activeTimeObservation) hasSavedNativeTime() bool {
+	return obs.savedTurns != nil || (obs.nativeTurn != "" && (obs.start > 0 || obs.end > 0 || obs.nativeCompletion != ""))
+}
+
+func (obs activeTimeObservation) savedNativeEnd(turn string) int64 {
+	if turn == "" {
+		return 0
+	}
+	var end int64
+	if obs.nativeTurn == turn {
+		end = obs.end
+	}
+	if obs.savedTurns != nil {
+		if saved := (*obs.savedTurns)[turn].End; saved > 0 {
+			end = saved
+		}
+	}
+	if end <= obs.at {
+		return end
+	}
+	return 0
+}
+
+func (obs activeTimeObservation) isSavedHookEnd() bool {
+	return obs.at > 0 && (obs.hookEvent == "Stop" || obs.hookEvent == "SessionEnd" || obs.hookEvent == "PermissionRequest")
+}
+
+func (obs activeTimeObservation) isSavedHookStart() bool {
+	return obs.at > 0 && (obs.hookEvent == "UserPromptSubmit" || obs.hookEvent == "PreToolUse" || obs.hookEvent == "PostToolUse")
+}
+
+func (obs activeTimeObservation) hasSavedHookTime() bool {
+	return obs.isSavedHookEnd() || obs.isSavedHookStart()
+}
+
+func (session *Session) rememberObservedWait(at int64, turnID string) {
+	managedCodex := session.Agent == CodexAgent && session.Managed && session.Owned
+	if (!managedCodex && !session.acceptsCodexHooks()) || session.taskStatus() != SessionWaiting {
+		return
+	}
+	events := session.activityEvents()
+	if at == 0 || at < events.LastWaitAt {
+		return
+	}
+	turnID = firstNonempty(turnID, session.TurnID)
+	if turnID == "" || session.turnFinished(turnID) {
+		turnID = events.LastWaitTurn
+		if session.turnFinished(turnID) {
+			turnID = ""
+		}
+	}
+	events.LastWaitAt, events.LastWaitTurn = at, turnID
+	session.ActivityEvents = &events
+}
+
+func (log *activeTimeLog) close(end int64) {
+	interval := *log.Open
+	interval.End = max(interval.Start, end)
+	if log.Turn != "" && strings.HasPrefix(log.Session, CodexAgent+":") {
+		// Keep the turn that owned this span, including when a restart or
+		// replacement turn forced it to close without a native completion.
+		bounds := log.nativeBoundaries(log.Session, log.Turn)
+		if bounds.EndInterval > 0 {
+			bounds.EarlierEnds = append(bounds.EarlierEnds, bounds.EndInterval)
+		}
+		bounds.EndInterval = len(log.Intervals) + 1
+	}
+	if (log.HookActiveAt > 0 && log.HookActiveAt < interval.End) || log.HookStartPending {
+		// Retain poll estimates that saved hooks can replace after closing.
+		boundary := hookTimeBoundary{
+			Session: log.Session, Index: len(log.Intervals), ActiveAt: log.HookActiveAt, AwaitingHook: log.AwaitingHook,
+		}
+		if log.HookStartPending {
+			startAfter := log.StartAfter
+			boundary.StartAfter = &startAfter
+		}
+		log.HookEnds = append(log.HookEnds, boundary)
+	}
+	log.Intervals = append(log.Intervals, interval)
+	log.Open = nil
+	log.StartAfter, log.AwaitingHook = 0, false
+	log.HookActiveAt, log.HookStartPending = 0, false
+}
+
+func (log *activeTimeLog) refineHookEnd(key string, at int64) {
+	for i := range log.HookEnds {
+		pending := &log.HookEnds[i]
+		if pending.Session != key || pending.ActiveAt == 0 || pending.ResumeThrough != 0 || at < pending.ActiveAt {
+			continue
+		}
+		interval := &log.Intervals[pending.Index]
+		if at > interval.Start && at <= interval.End {
+			pending.ResumeThrough, interval.End = interval.End, at
+			if pending.ResumeThrough == at {
+				log.HookEnds = slices.Delete(log.HookEnds, i, i+1)
+			}
+			return
+		}
+	}
+	if log.Session != key || log.Open == nil || log.HookActiveAt == 0 || at < log.HookActiveAt || at <= log.Open.Start || at > log.Open.End {
+		return
+	}
+	pending := hookTimeBoundary{
+		Session: key, Index: len(log.Intervals), ActiveAt: log.HookActiveAt,
+		ResumeThrough: log.Open.End, AwaitingHook: log.AwaitingHook,
+	}
+	log.HookActiveAt = 0
+	log.close(at)
+	if at < pending.ResumeThrough {
+		log.HookEnds = append(log.HookEnds, pending)
+	}
+}
+
+func (log *activeTimeLog) refineHookStart(key string, at int64, canOpen bool) {
+	for i, pending := range log.HookEnds {
+		if pending.Session != key {
+			continue
+		}
+		interval := log.Intervals[pending.Index]
+		if pending.StartAfter != nil && at > *pending.StartAfter && at <= interval.Start {
+			interval.Start = at
+			if pending.AwaitingHook && log.Turn == "" && log.canResumeHook(key, pending.Index+1, interval.End, canOpen) {
+				// A restart closed the latest resumed span at the last active poll.
+				log.Intervals = log.Intervals[:pending.Index]
+				log.HookEnds = slices.Delete(log.HookEnds, i, i+1)
+				log.Open, log.HookActiveAt, log.AwaitingHook = &interval, at, true
+			} else {
+				log.Intervals[pending.Index] = interval
+				log.HookEnds[i].StartAfter, log.HookEnds[i].ActiveAt = nil, at
+			}
+			return
+		}
+		if at > pending.ResumeThrough || at <= interval.End {
+			continue
+		}
+		log.HookEnds = slices.Delete(log.HookEnds, i, i+1)
+		index := pending.Index + 1
+		interval = activeInterval{Start: at, End: pending.ResumeThrough}
+		if log.canResumeHook(key, index, interval.End, canOpen) {
+			log.Open, log.HookActiveAt, log.AwaitingHook = &interval, at, pending.AwaitingHook
+		} else if interval.Start < interval.End {
+			log.insertInterval(index, interval)
+			log.HookEnds = append(log.HookEnds, hookTimeBoundary{
+				Session: key, Index: index, ActiveAt: at, AwaitingHook: pending.AwaitingHook,
+			})
+		}
+		return
+	}
+	// Inventory can also open the next span before the saved resume arrives.
+	if canOpen && log.Session == key && log.Open != nil && log.HookStartPending &&
+		at > log.StartAfter && at <= log.Open.Start {
+		log.Open.Start, log.HookActiveAt, log.HookStartPending = at, at, false
+	}
+}
+
+func (log *activeTimeLog) canResumeHook(key string, index int, through int64, canOpen bool) bool {
+	return canOpen && log.Session == key && log.Open == nil && index == len(log.Intervals) && log.Observed == through
+}
+
+type markedPromptTiming struct {
+	interval     activeInterval
+	observed     int64
+	open         bool
+	awaitingHook bool
+}
+
+// Move the latest poll-confirmed span when a saved prompt identifies its card.
+func (log *activeTimeLog) takeMarkedPrompt(at int64, active bool) (markedPromptTiming, bool) {
+	timing := markedPromptTiming{observed: log.Observed}
+	if log.Open != nil {
+		timing.interval = activeInterval{Start: at, End: log.Open.End}
+		timing.open, timing.awaitingHook = active, log.AwaitingHook
+		switch {
+		case log.HookStartPending && at > log.StartAfter && at <= log.Open.Start:
+			log.Open = nil
+			log.StartAfter, log.AwaitingHook, log.HookActiveAt, log.HookStartPending = 0, false, 0, false
+		case log.HookActiveAt > 0 && at > log.HookActiveAt && at <= log.Open.End:
+			// The prior hook still confirms earlier work for the original card.
+			log.Open.End = log.HookActiveAt
+			log.loseConfirmation()
+		default:
+			return markedPromptTiming{}, false
+		}
+	} else {
+		last := len(log.Intervals) - 1
+		index := slices.IndexFunc(log.HookEnds, func(pending hookTimeBoundary) bool {
+			return pending.Session == log.Session && pending.Index == last && pending.StartAfter != nil &&
+				at > *pending.StartAfter && at <= log.Intervals[last].Start
+		})
+		if index < 0 {
+			return markedPromptTiming{}, false
+		}
+		pending := log.HookEnds[index]
+		timing.interval = activeInterval{Start: at, End: log.Intervals[last].End}
+		timing.open, timing.awaitingHook = active && pending.AwaitingHook, pending.AwaitingHook
+		log.Intervals = log.Intervals[:last]
+		log.HookEnds = slices.Delete(log.HookEnds, index, index+1)
+	}
+	log.Observed = 0
+	if last := len(log.Intervals) - 1; last >= 0 {
+		log.Observed = log.Intervals[last].End
+	}
+	return timing, true
+}
+
+func (log *activeTimeLog) addMarkedPrompt(key string, timing markedPromptTiming) {
+	if log.Open != nil {
+		log.loseConfirmation()
+	}
+	log.Session, log.Turn, log.Observed = key, "", timing.observed
+	if timing.open {
+		log.Open, log.HookActiveAt, log.AwaitingHook = &timing.interval, timing.interval.Start, timing.awaitingHook
+		return
+	}
+	log.HookEnds = append(log.HookEnds, hookTimeBoundary{Session: key, Index: len(log.Intervals), ActiveAt: timing.interval.Start})
+	log.Intervals = append(log.Intervals, timing.interval)
+}
+
+func (log *activeTimeLog) insertInterval(index int, interval activeInterval) {
+	log.Intervals = slices.Insert(log.Intervals, index, interval)
+	for i := range log.HookEnds {
+		if log.HookEnds[i].Index >= index {
+			log.HookEnds[i].Index++
+		}
+	}
+	// Native references are one-based, including a pending start on Open.
+	for _, bounds := range log.Native {
+		if bounds.StartInterval > index {
+			bounds.StartInterval++
+		}
+		if bounds.EndInterval > index {
+			bounds.EndInterval++
+		}
+		for i, end := range bounds.EarlierEnds {
+			if end > index {
+				bounds.EarlierEnds[i]++
+			}
+		}
+	}
+}
+
+func (log *activeTimeLog) loseConfirmation() {
+	log.AwaitingHook = true
+	log.close(log.Open.End)
+	log.Incomplete = true
+}
+
+func (log *activeTimeLog) useSavedStart(obs activeTimeObservation) {
+	// An earlier observation may have ended a span of this same turn for a
+	// wait or an interruption. Its boundary still applies when the start arrives late.
+	if obs.start > log.StartAfter && obs.start <= obs.at {
+		log.Open.Start = obs.start
+	}
+}
+
+func (log *activeTimeLog) nativeBoundaries(key, turn string) *nativeTimeBoundaries {
+	if log.Native == nil {
+		log.Native = make(map[string]*nativeTimeBoundaries)
+	}
+	if bounds := log.Native[turn]; bounds != nil && bounds.Session == key {
+		return bounds
+	}
+	bounds := &nativeTimeBoundaries{Session: key}
+	log.Native[turn] = bounds
+	return bounds
+}
+
+func (log *activeTimeLog) bindTurn(key string, session *Session, native bool) {
+	if native && (log.Session != key || log.Turn != session.TurnID) {
+		bounds := log.nativeBoundaries(key, session.TurnID)
+		if bounds.StartInterval == 0 && bounds.EndInterval == 0 {
+			bounds.StartInterval, bounds.StartAfter = len(log.Intervals)+1, log.StartAfter
+		}
+	}
+	if log.Session != key || session.TurnID != "" {
+		log.Session, log.Turn = key, session.TurnID
+	}
+}
+
+func (log *activeTimeLog) refineNativeTime(key string, obs activeTimeObservation) {
+	log.refineNativeTurn(key, obs.nativeTurn, obs.at, nativeTurnTiming{
+		activeInterval: activeInterval{Start: obs.start, End: obs.end}, completion: obs.nativeCompletion,
+	})
+	if obs.savedTurns == nil {
+		return
+	}
+	// Look up the turns with pending corrections, even for long transcripts.
+	for turn, bounds := range log.Native {
+		if saved, ok := (*obs.savedTurns)[turn]; ok {
+			if bounds.Session == key && bounds.AnswerWaitAt > 0 && saved.nextTurn != "" {
+				followUp := (*obs.savedTurns)[saved.nextTurn]
+				observed := bounds.ObservedFollowUp == saved.nextTurn
+				// A terminal status can arrive before the saved items that confirm work.
+				if (observed || followUp.hasWork) && followUp.completion != "" && obs.at > bounds.AnswerWaitAt && followUp.End <= obs.at {
+					// The answer is a separate turn. Its bounds alone cannot account for waits within it.
+					if !observed && (followUp.End == 0 || followUp.End > bounds.AnswerWaitAt) {
+						log.Incomplete = true
+					}
+					bounds.AnswerWaitAt, bounds.ObservedFollowUp = 0, ""
+				}
+			}
+			log.refineNativeTurn(key, turn, obs.at, saved)
+		}
+	}
+}
+
+func (log *activeTimeLog) refineNativeTurn(key, turn string, at int64, saved nativeTurnTiming) {
+	bounds := log.Native[turn]
+	if bounds == nil || bounds.Session != key {
+		return
+	}
+	if bounds.WaitAt > 0 && at > bounds.WaitAt && saved.End <= at {
+		// Several approvals can occur before the next confirmed active status.
+		executed, resolved := saved.approvalResults(bounds.WaitItem, bounds.OtherWaitItems)
+		afterWait := saved.End == 0 || saved.End > bounds.WaitAt
+		if afterWait && (saved.completion == "completed" || executed) {
+			log.Incomplete = true
+		}
+		// The terminal status can arrive before the saved approval outcome.
+		if saved.completion != "" && (resolved || saved.completion == "completed" || !afterWait) {
+			bounds.clearWait()
+		}
+	}
+	if bounds.StartInterval > 0 && saved.Start > bounds.StartAfter && saved.Start <= at {
+		var interval *activeInterval
+		if bounds.StartInterval <= len(log.Intervals) {
+			interval = &log.Intervals[bounds.StartInterval-1]
+		} else if log.Session == key && log.Turn == turn {
+			interval = log.Open
+		}
+		if interval != nil && saved.Start <= interval.End {
+			interval.Start = saved.Start
+			if bounds.EndAt > 0 {
+				interval.End = max(interval.Start, bounds.EndAt)
+			}
+			bounds.StartInterval, bounds.StartAfter, bounds.EndAt = 0, 0, 0
+		}
+	}
+	if bounds.EndInterval > 0 && saved.End > 0 && saved.End <= at {
+		// A saved completion can shorten any span of this turn without
+		// filling a wait or extending activity across lost confirmation.
+		for _, index := range append(bounds.EarlierEnds, bounds.EndInterval) {
+			interval := &log.Intervals[index-1]
+			interval.End = max(interval.Start, min(interval.End, saved.End))
+			if bounds.StartInterval == index && saved.End < interval.Start {
+				// Reuse this stop if a later saved start replaces the estimate.
+				bounds.EndAt = saved.End
+			}
+		}
+		bounds.EndInterval, bounds.EarlierEnds = 0, nil
+	}
+	if bounds.StartInterval == 0 && bounds.EndInterval == 0 && bounds.WaitAt == 0 && bounds.AnswerWaitAt == 0 {
+		delete(log.Native, turn)
+	}
+}
+
+func (run *Run) timeLog(role string) *activeTimeLog {
+	if run.ActiveTime == nil {
+		run.ActiveTime = make(map[string]*activeTimeLog)
+	}
+	if run.ActiveTime[role] == nil {
+		run.ActiveTime[role] = &activeTimeLog{Incomplete: run.ActiveTimeMissing[role]}
+		delete(run.ActiveTimeMissing, role)
+	}
+	return run.ActiveTime[role]
+}
+
+func (run *Run) noteUnmeasuredWait(role, key string, session *Session) {
+	waitTurn := firstNonempty(session.activeTime.waitTurn, session.TurnID)
+	input := session.Input
+	blockingQuestion := input.pending() && input.Blocking && input.TurnID == waitTurn
+	if !blockingQuestion && session.activeTime.waitTurn == "" && session.Status == SessionWaiting && session.turnFinished(waitTurn) {
+		// A live wait can precede the identity of the next turn.
+		waitTurn = ""
+	}
+	if log := run.ActiveTime[role]; log != nil {
+		measured := log.Session == key && (log.Turn == waitTurn ||
+			(log.Open != nil && (log.Turn == "" || waitTurn == "") && !session.turnFinished(log.Turn)))
+		log.Incomplete = log.Incomplete || !measured
+		if measured && waitTurn != "" && log.Turn == waitTurn && session.Agent == CodexAgent && session.Managed && session.Owned {
+			if blockingQuestion {
+				bounds := log.nativeBoundaries(key, waitTurn)
+				if bounds.AnswerWaitAt == 0 {
+					bounds.AnswerWaitAt = session.activeTime.at
+				}
+			} else if !session.turnFinished(waitTurn) {
+				bounds := log.nativeBoundaries(key, waitTurn)
+				if bounds.WaitAt == 0 {
+					bounds.WaitAt = session.activeTime.at
+				}
+				obs := session.activeTime
+				item := obs.waitItem
+				if item == "" && obs.waitApproval && obs.savedTurns != nil {
+					item = (*obs.savedTurns)[waitTurn].pendingApprovalItem()
+				}
+				bounds.rememberWaitItem(item)
+			}
+		}
+		return
+	}
+	// The first wait can end in a different turn or session before this
+	// role gains a measured interval. Keep that gap with the attempt.
+	if run.ActiveTimeMissing == nil {
+		run.ActiveTimeMissing = make(map[string]bool)
+	}
+	run.ActiveTimeMissing[role] = true
+}
+
+func (state *State) observeActiveTime(run *Run, role string, session *Session, eligible bool) {
+	log := run.ActiveTime[role]
+	if session == nil {
+		if log != nil && log.Open != nil {
+			log.loseConfirmation()
+		}
+		return
+	}
+	obs := session.activeTime
+	key, status := sessionKey(session.Agent, session.ID), firstNonempty(obs.status, session.taskStatus())
+	native := session.Agent == CodexAgent && session.Managed && session.Owned && session.TurnID != ""
+	if status == SessionActive && session.turnFinished(session.TurnID) {
+		// A thread-status notification can precede the next turn's identity.
+		status = SessionUnknown
+	}
+	if obs.timestampsOnly || (log != nil && obs.at != 0 && obs.at < log.Observed) {
+		return
+	}
+	if eligible && status == SessionWaiting && obs.at != 0 {
+		run.noteUnmeasuredWait(role, key, session)
+	}
+	active := eligible && status == SessionActive
+	if log == nil {
+		if !active || obs.at == 0 {
+			return
+		}
+		log = run.timeLog(role)
+	}
+	if log.Open != nil {
+		staleTurn := log.Turn != "" && session.TurnID != "" && log.Turn != session.TurnID
+		newHookTurn := obs.at > log.Observed && obs.hookEvent == "UserPromptSubmit"
+		hookContinuityLost := log.AwaitingHook && obs.at > log.Observed && obs.hookEvent == ""
+		waitAfterTurn := status == SessionWaiting && session.Status == SessionWaiting && obs.waitTurn == "" && session.turnFinished(log.Turn)
+		switch {
+		case log.Session != key || obs.missingBefore >= log.Observed || status == SessionUnknown || newHookTurn || hookContinuityLost:
+			log.loseConfirmation()
+		case staleTurn || waitAfterTurn:
+			if end := obs.savedNativeEnd(log.Turn); native && end > 0 {
+				// The saved completion establishes how far this still-open turn ran.
+				log.close(end)
+			} else {
+				log.loseConfirmation()
+			}
+		case status != SessionActive && obs.at != 0:
+			log.bindTurn(key, session, native)
+			end := obs.at
+			if obs.nativeTurn == "" {
+				log.useSavedStart(obs)
+				if obs.end > 0 && obs.end <= end {
+					end = obs.end
+				}
+			}
+			if obs.hookEvent != "" {
+				log.HookActiveAt, log.HookStartPending = 0, false
+			}
+			log.close(end)
+			log.Observed = obs.at
+		case !eligible:
+			log.loseConfirmation()
+		}
+	}
+	if !active || obs.at == 0 || obs.missingBefore != 0 {
+		return
+	}
+	if log.Open == nil {
+		sameSession := log.Session == key
+		sameTurn := sameSession && log.Turn == session.TurnID
+		newNativeTurn := native && sameSession && log.Turn != "" && !sameTurn
+		if obs.at == log.Observed && !newNativeTurn {
+			return
+		}
+		log.Open = &activeInterval{Start: obs.at}
+		log.StartAfter = log.Observed
+		if newNativeTurn {
+			// A prior turn's receipt can come after this turn's saved start.
+			log.StartAfter = 0
+		}
+		events := session.activityEvents()
+		if events.LastWaitAt > 0 && (events.LastWaitTurn == "" || session.TurnID == "" || events.LastWaitTurn == session.TurnID) {
+			log.StartAfter = max(log.StartAfter, events.LastWaitAt)
+			if events.LastWaitTurn != "" && session.TurnID == events.LastWaitTurn {
+				log.StartAfter = max(log.StartAfter, obs.at)
+			}
+		}
+		if obs.hookEvent == "" && session.acceptsCodexHooks() && session.TurnID == "" && (log.StartAfter > 0 || !log.Incomplete) {
+			// Inventory can precede the saved start. Respect timing
+			// already attributed to other attempts that used the same session.
+			log.StartAfter = max(log.StartAfter, state.latestTimingObservation(key))
+			log.HookStartPending = log.StartAfter < obs.at
+		}
+	}
+	if obs.at > log.Observed {
+		log.AwaitingHook = false
+	}
+	if obs.nativeTurn == "" {
+		log.useSavedStart(obs)
+	}
+	if native && log.Session == key && log.Turn != session.TurnID {
+		if bounds := log.Native[log.Turn]; bounds != nil && bounds.AnswerWaitAt > 0 && bounds.ObservedFollowUp == "" && obs.at >= bounds.AnswerWaitAt {
+			bounds.ObservedFollowUp = session.TurnID
+		}
+	}
+	log.Open.End = obs.at
+	log.bindTurn(key, session, native)
+	log.Observed = obs.at
+	if native {
+		if bounds := log.Native[session.TurnID]; bounds != nil && obs.at >= bounds.WaitAt {
+			bounds.clearWait()
+		}
+	}
+	if obs.hookEvent != "" {
+		log.HookActiveAt, log.HookStartPending = obs.at, false
+	}
+}
+
+func repairTimeEligible(run *Run, session *Session, activeOrWaiting bool) bool {
+	repair := run.currentRepair()
+	if repair == nil || session == nil {
+		return false
+	}
+	turn := firstNonempty(session.activeTime.waitTurn, session.TurnID)
+	if repair.WorkerTurn != "" && repair.WorkerTurn == turn {
+		return false
+	}
+	switch repair.State {
+	case repairSent, repairManual:
+		return activeOrWaiting
+	case repairSending:
+		return activeOrWaiting || (run.Phase == phaseRepairStarting && turn != "")
+	}
+	return false
+}
+
+func (state *State) latestTimingObservation(key string) int64 {
+	var latest int64
+	for _, run := range state.Runs {
+		for _, log := range run.ActiveTime {
+			if log.Session == key {
+				latest = max(latest, log.Observed)
+			}
+		}
+	}
+	return latest
+}
+
+// Attribute observations in the same transaction that updates the card and
+// session. A reviewer can keep working while the original worker resumes.
+func (state *State) recordActiveTime() {
+	reviewers := make(map[string]string)
+	for _, project := range state.Projects {
+		add := func(ticket *finishedReviewTurn) {
+			if ticket == nil || ticket.Turn.SessionID == "" ||
+				(ticket.Turn.Phase != coordinationSending && ticket.Turn.Phase != coordinationSubmitted) {
+				return
+			}
+			task, run := state.Tasks[ticket.TaskKey], state.Runs[ticket.Result.RunID]
+			if task != nil && run != nil && task.ProjectID == project.ID && run.TaskKey == task.Key {
+				reviewers[run.ID] = sessionKey(CodexAgent, ticket.Turn.SessionID)
+			}
+		}
+		add(project.ReviewTurn)
+		for _, ticket := range project.WaitingReviews {
+			add(ticket)
+		}
+	}
+	currentSessions := make(map[string]bool)
+	for _, task := range state.Tasks {
+		if run := state.Runs[task.RunID]; run != nil && run.SessionID != "" {
+			currentSessions[sessionKey(run.Agent, run.SessionID)] = true
+		}
+	}
+	for _, run := range state.Runs {
+		task := state.Tasks[run.TaskKey]
+		key := sessionKey(run.Agent, run.SessionID)
+		session := state.Sessions[key]
+		if session != nil && session.activeTime.runID != "" && session.activeTime.runID != run.ID {
+			// Discovery can attach the same chat to several cards over time.
+			// Its observation belongs to the attempt selected for this turn.
+			session = nil
+		}
+		owned := task != nil && (task.RunID == run.ID || (!run.Imported && !currentSessions[key] && len(run.ActiveTime) > 0))
+		activeOrWaiting := run.Phase == phaseActive || (run.Phase == phaseWaiting && session != nil && session.taskStatus() == SessionWaiting)
+		repairing := owned && repairTimeEligible(run, session, activeOrWaiting)
+		state.observeActiveTime(run, workerTime, session, owned && activeOrWaiting && !repairing)
+		state.observeActiveTime(run, repairTime, session, repairing)
+		reviewKey := reviewers[run.ID]
+		lookup := reviewKey
+		if log := run.ActiveTime[reviewerTime]; lookup == "" && log != nil {
+			lookup = log.Session
+		}
+		state.observeActiveTime(run, reviewerTime, state.Sessions[lookup], reviewKey != "")
+	}
+	// Apply saved timestamps after recording the status transition. The
+	// measured interval can belong to a session that the card has since left.
+	for key, session := range state.Sessions {
+		obs := session.activeTime
+		session.rememberObservedTurn(session.TurnID)
+		if !obs.timestampsOnly {
+			session.rememberObservedWait(obs.at, obs.waitTurn)
+		}
+		hookEnd, hookStart := obs.isSavedHookEnd(), obs.timestampsOnly && obs.isSavedHookStart()
+		var latest int64
+		if hookStart {
+			latest = state.latestTimingObservation(key)
+		}
+		if hookEnd || hookStart || obs.hasSavedNativeTime() {
+			for _, run := range state.Runs {
+				for role, log := range run.ActiveTime {
+					switch {
+					case hookEnd:
+						log.refineHookEnd(key, obs.at)
+					case hookStart:
+						if obs.taskKey != "" && obs.taskKey != run.TaskKey {
+							continue
+						}
+						task := state.Tasks[run.TaskKey]
+						currentWorker := role == workerTime && run.SessionID == session.ID && task != nil && task.RunID == run.ID
+						canOpen := currentWorker && log.Observed == latest && session.acceptsCodexHooks() &&
+							session.taskStatus() == SessionActive && run.Phase == phaseActive
+						log.refineHookStart(key, obs.at, canOpen)
+					default:
+						log.refineNativeTime(key, obs)
+					}
+				}
+			}
+		}
+	}
+}
+
+func (log *activeTimeLog) restoreNativeWait(session *Session) {
+	if log.Open != nil || session == nil || session.Agent != CodexAgent || !session.Managed || !session.Owned ||
+		log.Observed == 0 || log.Turn == "" {
+		return
+	}
+	if input := session.Input; input != nil && input.Blocking && input.TurnID == log.Turn &&
+		(input.pending() || (!log.Incomplete && session.TurnID != "" && session.TurnID != log.Turn)) {
+		// The recorded question may predate tracking the answer's observation.
+		bounds := log.nativeBoundaries(log.Session, log.Turn)
+		if bounds.AnswerWaitAt == 0 {
+			bounds.AnswerWaitAt = log.Observed
+		}
+	}
+	if session.taskStatus() != SessionWaiting {
+		return
+	}
+	events := session.activityEvents()
+	if log.Turn != events.LastWaitTurn || log.Observed > events.LastWaitAt {
+		return
+	}
+	// Earlier stores recorded the wait on the session and closed the timed span.
+	if bounds := log.Native[log.Turn]; bounds != nil && bounds.Session == log.Session && bounds.WaitAt == 0 && bounds.EndInterval > 0 {
+		bounds.WaitAt = log.Observed
+	}
+}
+
+func (state *State) restoreActiveTime() {
+	for _, session := range state.Sessions {
+		if session.activityEvents().LastWaitAt == 0 && session.taskStatus() == SessionWaiting {
+			// Older state can retain a wait without its receipt time. The
+			// restart boundary keeps that wait outside any backfill.
+			session.rememberObservedWait(nowMillis(), "")
+		}
+	}
+	for _, run := range state.Runs {
+		for _, log := range run.ActiveTime {
+			session := state.Sessions[log.Session]
+			log.restoreNativeWait(session)
+			for i := range log.HookEnds {
+				if log.HookEnds[i].ResumeThrough != 0 {
+					log.HookEnds[i].AwaitingHook = true
+				}
+			}
+			if log.Open != nil {
+				if session != nil && session.FromHook && session.Updated == log.Observed && session.taskStatus() == SessionActive {
+					// Hooks can save the rest of this turn while the runner is offline.
+					log.AwaitingHook = true
+					log.HookActiveAt = session.Updated
+				} else {
+					log.loseConfirmation()
+				}
+			}
+			for turn, bounds := range log.Native {
+				if session := state.Sessions[bounds.Session]; session != nil {
+					session.rememberObservedTurn(turn)
+				}
+			}
+		}
+		if run.Phase == phaseDone {
+			// The board shows unavailable history for completed attempts
+			// without creating timing records during restore.
+			continue
+		}
+		if run.ActiveTime[workerTime] == nil && run.SessionID != "" {
+			switch run.Phase {
+			case phaseActive, phaseWaiting, phasePaused, phaseReview, phaseRepairStarting, phaseUncertain:
+				run.timeLog(workerTime).Incomplete = true
+			}
+		}
+		if run.ActiveTime[repairTime] == nil {
+			for _, repair := range run.ApprovalRepairs {
+				if repair.NativeTurn != "" {
+					run.timeLog(repairTime).Incomplete = true
+					break
+				}
+			}
+		}
+		if run.ActiveTime[reviewerTime] == nil {
+			for _, review := range run.ProjectReviews {
+				if review.NativeTurn != "" {
+					run.timeLog(reviewerTime).Incomplete = true
+					break
+				}
+			}
+		}
+	}
+}
