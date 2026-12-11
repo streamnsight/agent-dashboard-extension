@@ -849,6 +849,90 @@ func TestActiveTimeMatchesNativeApprovalRequestAfterRestart(t *testing.T) {
 	}
 }
 
+func TestActiveTimeApprovalResolutionRequiresConfirmation(t *testing.T) {
+	for _, scenario := range []struct {
+		name, method              string
+		idle, anotherRequest      bool
+		activeBefore, activeAfter bool
+	}{
+		{name: "cancelled approval"},
+		{name: "idle before resolution", idle: true},
+		{name: "permission request without a command", method: "item/permissions/requestApproval"},
+		{name: "last resolution is for another request", anotherRequest: true},
+		{name: "activity arrives after resolution", activeAfter: true},
+		{name: "activity arrives before resolution", activeBefore: true},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			store, newProvider, client := activeTimeCodexFixture(t)
+			codex := newProvider()
+			codex.threadEvents("thread").costTurn = "work"
+			event := func(method, id, params string) {
+				t.Helper()
+				codex.event(client, rpcMessage{Method: method, ID: json.RawMessage(id), Params: json.RawMessage(params)})
+			}
+			read := func() (*activeTimeLog, *Session) {
+				t.Helper()
+				state := readState(t, store)
+				return state.Runs["attempt"].ActiveTime[workerTime], state.Sessions["codex:thread"]
+			}
+			const request = `{"threadId":"thread","turnId":"work","itemId":"approved"}`
+			const resolved = `{"threadId":"thread","requestId":"approval"}`
+			const active = `{"threadId":"thread","status":{"type":"active","activeFlags":[]}}`
+			start := time.Now().Unix() - 3
+			event("turn/started", "", fmt.Sprintf(`{"threadId":"thread","turn":{"id":"work","status":"inProgress","startedAt":%d}}`, start))
+			method := firstNonempty(scenario.method, "item/commandExecution/requestApproval")
+			event(method, `"approval"`, request)
+			wait, _ := read()
+			if wait == nil || wait.Open != nil || len(wait.Intervals) != 1 {
+				t.Fatalf("approval should close the pre-wait interval: %+v", wait)
+			}
+			if scenario.anotherRequest {
+				event("item/tool/requestUserInput", `"question"`, `{"threadId":"thread","turnId":"work","itemId":"question"}`)
+			}
+			if scenario.idle {
+				event("thread/status/changed", "", `{"threadId":"thread","status":{"type":"idle"}}`)
+			}
+			if scenario.activeBefore {
+				event("thread/status/changed", "", active)
+				event(method, `"approval"`, request)
+				if log, session := read(); log.Open != nil || session.taskStatus() != SessionWaiting {
+					t.Fatalf("the pending approval should still exclude wait time: %+v, %s", log, session.Status)
+				}
+			}
+			time.Sleep(2 * time.Millisecond)
+			resumeAt := nowMillis()
+			event("serverRequest/resolved", "", resolved)
+			if scenario.anotherRequest {
+				event("serverRequest/resolved", "", `{"threadId":"thread","requestId":"question"}`)
+			}
+			if log, session := read(); !scenario.activeBefore {
+				wantStatus := SessionUnknown
+				if scenario.idle {
+					wantStatus = SessionIdle
+				}
+				if !reflect.DeepEqual(log, wait) || session.taskStatus() != wantStatus {
+					t.Fatalf("resolution should preserve the closed interval and status %s: %+v, %s", wantStatus, log, session.Status)
+				}
+			}
+			if scenario.activeAfter {
+				time.Sleep(2 * time.Millisecond)
+				resumeAt = nowMillis()
+				event("thread/status/changed", "", active)
+			}
+			log, _ := read()
+			if scenario.activeBefore || scenario.activeAfter {
+				if log.Open == nil || log.Open.Start < resumeAt || !reflect.DeepEqual(log.Intervals, wait.Intervals) {
+					t.Fatalf("confirmed work should open a fresh interval after the wait: %+v", log)
+				}
+			}
+			event("serverRequest/resolved", "", resolved)
+			if replay, _ := read(); !reflect.DeepEqual(replay, log) {
+				t.Fatalf("duplicate resolution changed the timing: before %+v, after %+v", log, replay)
+			}
+		})
+	}
+}
+
 func TestActiveTimeSeparatesWorkerRepairAndReviewer(t *testing.T) {
 	ctx := context.Background()
 	store, _ := testStore(t)
