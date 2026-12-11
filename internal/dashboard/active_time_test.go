@@ -2048,6 +2048,92 @@ func TestActiveTimeLiveStatusDoesNotExtendItsSavedCompletedTurn(t *testing.T) {
 	}
 }
 
+func TestActiveTimeReconcilesSavedInventoryWhenLiveWorkCloses(t *testing.T) {
+	for _, scenario := range []struct {
+		name                                    string
+		follow, decline, lateDecline, knownWait bool
+	}{
+		{name: "one detailed read includes a follow-up", follow: true},
+		{name: "untimed decline on completion", decline: true},
+		{name: "decline for the preceding turn", decline: true, follow: true},
+		{name: "decline arrives after completion and restart", decline: true, lateDecline: true},
+		{name: "decline for an observed wait", decline: true, knownWait: true},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			ctx := context.Background()
+			store, base, observe := activeTimeInventoryFixture(t)
+			at := func(offset int64) int64 { return (base + offset) * 1_000 }
+			const decline = `{"id":"edit","type":"fileChange","status":"declined"}`
+			initial := codexTurn{ID: "initial", Status: "inProgress", StartedAt: base + 1}
+			observe(2, "active", initial)
+			if scenario.knownWait {
+				initial.Items = []json.RawMessage{json.RawMessage(`{"id":"edit","type":"fileChange","status":"inProgress"}`)}
+				observe(3, "active", initial, "waitingOnApproval")
+				initial.Items[0] = json.RawMessage(decline)
+			}
+			observe(4, "active", initial)
+			initial.Status, initial.CompletedAt = "completed", base+19
+			if scenario.follow {
+				initial.CompletedAt = base + 5
+			}
+			if scenario.decline && !scenario.lateDecline {
+				initial.Items = []json.RawMessage{json.RawMessage(decline)}
+			}
+			turns := []codexTurn{initial}
+			if scenario.follow {
+				turns = append(turns, codexTurn{ID: "follow", Status: "completed", StartedAt: base + 8, CompletedAt: base + 11})
+			}
+			poll := func(seconds int64, turns ...codexTurn) {
+				t.Helper()
+				engine := NewEngine(store, ProviderConfig{})
+				codex := engine.providers[CodexAgent].(*Codex)
+				known := readState(t, store).Sessions["codex:thread"]
+				thread := codexThread{ID: known.ID, UpdatedAt: base + seconds, Turns: turns}
+				thread.Status.Type = "idle"
+				session := codex.threadSession(thread, *known)
+				session.activeTime.at = at(seconds)
+				must(t, engine.applySnapshot(ctx, providerSnapshot{agent: CodexAgent, sessions: []Session{session}}))
+			}
+			check := func(want []activeInterval, incomplete bool) {
+				t.Helper()
+				state := readState(t, store)
+				log := state.Runs["attempt"].ActiveTime[workerTime]
+				if state.Tasks["task"].Status != Review || log == nil || log.Open != nil || log.Incomplete != incomplete ||
+					!reflect.DeepEqual(log.Intervals, want) {
+					t.Fatalf("got timing %+v, want %v with incomplete=%t in Review", log, want, incomplete)
+				}
+			}
+
+			poll(20, turns...)
+			if scenario.lateDecline {
+				check([]activeInterval{{at(1), at(19)}}, false)
+				must(t, store.Close())
+				reopened, err := OpenStore(store.dataDir)
+				must(t, err)
+				t.Cleanup(func() { _ = reopened.Close() })
+				store = reopened
+				turns[0].Items = []json.RawMessage{json.RawMessage(decline)}
+				poll(21, turns...)
+				poll(22, turns...)
+			}
+			want := []activeInterval{{at(1), initial.CompletedAt * 1_000}}
+			incomplete := scenario.decline && !scenario.knownWait
+			if incomplete {
+				want[0].End = at(4)
+			}
+			if scenario.knownWait {
+				want = []activeInterval{{at(1), at(3)}, {at(4), at(19)}}
+			}
+			if scenario.follow {
+				want = append(want, activeInterval{at(8), at(11)})
+			}
+			check(want, incomplete)
+			poll(23) // The next inventory read can omit the transcript.
+			check(want, incomplete)
+		})
+	}
+}
+
 func TestActiveTimeRefinesEarlierTurnsInSavedTranscript(t *testing.T) {
 	for _, scenario := range []string{"live transcript", "after restart", "stale status"} {
 		t.Run(scenario, func(t *testing.T) {

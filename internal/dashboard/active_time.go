@@ -40,12 +40,19 @@ type activeTimeLog struct {
 	// Timing gaps that filling a saved follow-up's boundaries cannot resolve.
 	UnmeasuredActivity bool `json:"unmeasuredActivity,omitempty"`
 	// Keep the turn identity for spans recovered without live observations.
-	RecoveredTurns map[string]recoveredTurnInterval `json:"recoveredTurns,omitempty"`
+	RecoveredTurns     map[string]nativeIntervalRef   `json:"recoveredTurns,omitempty"`
+	NativeEndEstimates map[string][]nativeEndEstimate `json:"nativeEndEstimates,omitempty"`
+	ObservedApprovals  map[string]bool                `json:"observedApprovals,omitempty"`
 }
 
-type recoveredTurnInterval struct {
+type nativeIntervalRef struct {
 	Session string `json:"session"`
 	Index   int    `json:"index"` // One-based index in Intervals.
+}
+
+type nativeEndEstimate struct {
+	nativeIntervalRef
+	LastActiveAt int64 `json:"lastActiveAt"`
 }
 
 type hookTimeBoundary struct {
@@ -291,6 +298,19 @@ func (log *activeTimeLog) close(end int64) {
 	log.HookActiveAt, log.HookStartPending = 0, false
 }
 
+func (log *activeTimeLog) closeNativeEstimate(end int64) {
+	if log.Turn != "" {
+		if log.NativeEndEstimates == nil {
+			log.NativeEndEstimates = make(map[string][]nativeEndEstimate)
+		}
+		log.NativeEndEstimates[log.Turn] = append(log.NativeEndEstimates[log.Turn], nativeEndEstimate{
+			nativeIntervalRef: nativeIntervalRef{Session: log.Session, Index: len(log.Intervals) + 1},
+			LastActiveAt:      log.Open.End,
+		})
+	}
+	log.close(end)
+}
+
 func (log *activeTimeLog) refineHookEnd(key string, at int64) {
 	for i := range log.HookEnds {
 		pending := &log.HookEnds[i]
@@ -452,6 +472,13 @@ func (log *activeTimeLog) insertInterval(index int, interval activeInterval) {
 			log.RecoveredTurns[turn] = recovered
 		}
 	}
+	for _, estimates := range log.NativeEndEstimates {
+		for i := range estimates {
+			if estimates[i].Index > index {
+				estimates[i].Index++
+			}
+		}
+	}
 }
 
 func (log *activeTimeLog) recordRecoveredInterval(key, turn string, interval activeInterval) {
@@ -461,9 +488,9 @@ func (log *activeTimeLog) recordRecoveredInterval(key, turn string, interval act
 		log.insertInterval(len(log.Intervals), interval)
 	}
 	if log.RecoveredTurns == nil {
-		log.RecoveredTurns = make(map[string]recoveredTurnInterval)
+		log.RecoveredTurns = make(map[string]nativeIntervalRef)
 	}
-	log.RecoveredTurns[turn] = recoveredTurnInterval{Session: key, Index: len(log.Intervals)}
+	log.RecoveredTurns[turn] = nativeIntervalRef{Session: key, Index: len(log.Intervals)}
 }
 
 func (log *activeTimeLog) loseConfirmation() {
@@ -546,11 +573,31 @@ func (log *activeTimeLog) refineNativeTime(key string, obs activeTimeObservation
 		return
 	}
 	for turn, recovered := range log.RecoveredTurns {
-		if recovered.Session == key && (*obs.savedTurns)[turn].hasDeclinedApproval() {
+		if recovered.Session == key && (*obs.savedTurns)[turn].hasDeclinedApproval(nil) {
 			interval := &log.Intervals[recovered.Index-1]
 			interval.End = interval.Start
 			delete(log.RecoveredTurns, turn)
 			log.markIncomplete()
+		}
+	}
+	for turn, estimates := range log.NativeEndEstimates {
+		if !(*obs.savedTurns)[turn].hasDeclinedApproval(log.ObservedApprovals) {
+			continue
+		}
+		// A decline with no observed wait cannot establish activity after the last live confirmation.
+		estimates = slices.DeleteFunc(estimates, func(estimate nativeEndEstimate) bool {
+			if estimate.Session != key {
+				return false
+			}
+			interval := &log.Intervals[estimate.Index-1]
+			interval.End = max(interval.Start, min(interval.End, estimate.LastActiveAt))
+			log.markIncomplete()
+			return true
+		})
+		if len(estimates) == 0 {
+			delete(log.NativeEndEstimates, turn)
+		} else {
+			log.NativeEndEstimates[turn] = estimates
 		}
 	}
 	// Look up the turns with pending corrections, even for long transcripts.
@@ -631,7 +678,7 @@ func (log *activeTimeLog) refineNativeTurn(key, turn string, at int64, saved nat
 }
 
 func (log *activeTimeLog) refineUntimedFollowUp(turn string, bounds *nativeTimeBoundaries, at int64, saved nativeTurnTiming) {
-	if saved.hasDeclinedApproval() {
+	if saved.hasDeclinedApproval(nil) {
 		delete(log.Native, turn)
 		log.markIncomplete()
 		return
@@ -818,7 +865,7 @@ func (run *Run) recordCompletedFollowUp(key string, previous, session *Session, 
 	events := previous.activityEvents()
 	savedStart, end := obs.savedNativeStart(turn), obs.savedNativeEnd(turn)
 	start := max(savedStart, since)
-	if saved.hasDeclinedApproval() || unobservedAnswer || events.WaitTurns[turn] || events.LastWaitTurn == turn ||
+	if saved.hasDeclinedApproval(nil) || unobservedAnswer || events.WaitTurns[turn] || events.LastWaitTurn == turn ||
 		(events.LastWaitTurn == "" && events.LastWaitAt > 0 && events.LastWaitAt >= start) {
 		log.markIncomplete()
 	} else if savedStart == 0 || end == 0 || end < start {
@@ -867,6 +914,12 @@ func (run *Run) noteUnmeasuredWait(role, key string, session *Session) {
 					item = (*obs.savedTurns)[waitTurn].pendingApprovalItem()
 				}
 				bounds.rememberWaitItem(item)
+				if item != "" {
+					if log.ObservedApprovals == nil {
+						log.ObservedApprovals = make(map[string]bool)
+					}
+					log.ObservedApprovals[item] = true
+				}
 			}
 		}
 		return
@@ -918,7 +971,7 @@ func (state *State) observeActiveTime(run *Run, role string, session *Session, e
 		case staleTurn || waitAfterTurn:
 			if end := obs.savedNativeEnd(log.Turn); native && end > 0 {
 				// The saved completion establishes how far this still-open turn ran.
-				log.close(end)
+				log.closeNativeEstimate(end)
 			} else {
 				log.loseConfirmation()
 			}
@@ -934,7 +987,11 @@ func (state *State) observeActiveTime(run *Run, role string, session *Session, e
 			if obs.hookEvent != "" {
 				log.HookActiveAt, log.HookStartPending = 0, false
 			}
-			log.close(end)
+			if native && status != SessionWaiting {
+				log.closeNativeEstimate(end)
+			} else {
+				log.close(end)
+			}
 			log.Observed = obs.at
 		case !eligible:
 			log.loseConfirmation()
@@ -1128,8 +1185,14 @@ func (state *State) recordActiveTime() {
 			(task.RunID == run.ID || (!run.Imported && !currentSessions[key] && len(run.ActiveTime) > 0))
 		activeOrWaiting := run.Phase == phaseActive || (run.Phase == phaseWaiting && session != nil && session.taskStatus() == SessionWaiting)
 		repairing := owned && repairTimeEligible(run, session, activeOrWaiting)
+		worker, repair := run.ActiveTime[workerTime], run.ActiveTime[repairTime]
+		wasWorking := (worker != nil && worker.Open != nil) || (repair != nil && repair.Open != nil)
 		state.observeActiveTime(run, workerTime, session, owned && activeOrWaiting && !repairing)
 		state.observeActiveTime(run, repairTime, session, repairing)
+		if wasWorking && run.canRecoverSavedFollowUps(task, session) && session.activeTime.savedTurns != nil {
+			// The same transcript can close live work and supply later completed turns.
+			run.recordCompletedFollowUps(key, session, session)
+		}
 		reviewKey := reviewers[run.ID]
 		lookup := reviewKey
 		if log := run.ActiveTime[reviewerTime]; lookup == "" && log != nil {
