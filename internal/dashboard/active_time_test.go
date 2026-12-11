@@ -800,8 +800,8 @@ func quotaTimingFixture(t *testing.T) (*Store, *Codex, *rpcSocket, int64) {
 	return store, codex, client, base
 }
 
-func TestActiveTimeQuotaRetryRejectsPriorCycleStart(t *testing.T) {
-	for _, source := range []string{"notification", "inventory"} {
+func TestActiveTimeQuotaRetryRejectsPriorCycleActivity(t *testing.T) {
+	for _, source := range []string{"start notification", "inventory", "completion during launch"} {
 		t.Run(source, func(t *testing.T) {
 			ctx := context.Background()
 			store, codex, client, base := quotaTimingFixture(t)
@@ -820,17 +820,29 @@ func TestActiveTimeQuotaRetryRejectsPriorCycleStart(t *testing.T) {
 					`{"threadId":"thread","turn":{"id":%q,"startedAt":%d}}`, turn, seconds,
 				))})
 			}
-			if source == "notification" {
+			wantPhase := phaseSetup
+			switch source {
+			case "start notification":
 				start("earlier-turn", base/1_000)
-			} else {
+			case "inventory":
 				poll(codexTurn{ID: "earlier-turn", Status: "inProgress", StartedAt: base / 1_000})
+			case "completion during launch":
+				wantPhase = phaseStarting
+				must(t, store.Change(ctx, func(state *State) error {
+					run := state.Runs["attempt"]
+					run.Phase, run.StartRequested = phaseStarting, true
+					return nil
+				}))
+				codex.event(client, rpcMessage{Method: "turn/completed", Params: json.RawMessage(fmt.Sprintf(
+					`{"threadId":"thread","turn":{"id":"earlier-turn","status":"completed","completedAt":%d}}`, base/1_000+6,
+				))})
 			}
 			start("earlier-turn", 0) // Replay without timing data.
 			poll()                   // Active inventory may carry the last known turn ID.
 			state := readState(t, store)
 			queued, run := state.Tasks["task"], state.Runs["attempt"]
-			if queued.Status != TODO || len(run.ActiveTime) != 0 || state.Sessions["codex:thread"].TurnID != "quota-turn" {
-				t.Fatalf("old activity escaped the quota attempt: %+v, %+v", queued, run.ActiveTime)
+			if queued.Status != TODO || run.Phase != wantPhase || len(run.ActiveTime) != 0 || state.Sessions["codex:thread"].TurnID != "quota-turn" {
+				t.Fatalf("old activity changed the queued retry: card %s, phase %s, timing %+v", queued.Status, run.Phase, run.ActiveTime)
 			}
 			start("retry-turn", queued.WorkTimeSince/1_000)
 			state = readState(t, store)
@@ -866,6 +878,55 @@ func TestActiveTimeQuotaHistoryUsesLateSavedBoundaries(t *testing.T) {
 	if state.Tasks["task"].Status != TODO || len(run.ActiveTime) != 0 || history.Incomplete || len(history.Native) != 0 ||
 		!reflect.DeepEqual(history.Intervals, []activeInterval{{base + 1_000, base + 6_000}}) {
 		t.Fatalf("saved boundaries did not resolve the archived interval: %+v; current = %+v", history, run.ActiveTime)
+	}
+}
+
+func TestActiveTimeQuotaHistoryUsesSavedInventory(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	store, codex, _, base := quotaTimingFixture(t)
+	must(t, store.Close())
+	reopened, err := OpenStore(store.dataDir)
+	must(t, err)
+	t.Cleanup(func() { _ = reopened.Close() })
+	codex.store = reopened
+	known := *readState(t, reopened).Sessions["codex:thread"]
+	listed := codexThread{ID: known.ID}
+	listed.Status.Type = "systemError"
+	saved := listed
+	saved.Turns = []codexTurn{{ID: "quota-turn", Status: "failed", StartedAt: base/1000 + 1, CompletedAt: base/1000 + 6}}
+	reply, err := json.Marshal(map[string]any{"thread": saved})
+	must(t, err)
+	socketDir, err := socketTestTemp("ade-quota-time-")
+	must(t, err)
+	t.Cleanup(func() { _ = os.RemoveAll(socketDir) })
+	codex.socket, codex.version = filepath.Join(socketDir, "codex.sock"), "fixture"
+	var reads atomic.Int32
+	serveCodexFixture(t, codex.socket, func(message rpcMessage) string {
+		if message.Method == "thread/read" {
+			reads.Add(1)
+			return string(reply)
+		}
+		return "{}"
+	})
+	client, err := codex.connected(ctx)
+	must(t, err)
+	defer client.conn.Close()
+	sessions := []Session{codex.threadSession(listed, known)}
+	pending := codex.pendingActiveTimeReads(ctx, sessions)
+	codex.readInventoryTiming(ctx, client, sessions, pending, map[string]Session{known.ID: known})
+	engine := NewEngine(reopened, ProviderConfig{})
+	must(t, engine.applySnapshot(ctx, providerSnapshot{agent: CodexAgent, sessions: sessions}))
+	state := readState(t, reopened)
+	run := state.Runs["attempt"]
+	archived := run.ActiveTimeHistory[0][workerTime]
+	if reads.Load() != 1 || len(archived.Native) != 0 || !reflect.DeepEqual(archived.Intervals, []activeInterval{{base + 1_000, base + 6_000}}) ||
+		state.Tasks["task"].Status != TODO || len(run.ActiveTime) != 0 {
+		t.Fatalf("inventory made %d saved reads; previous timing = %+v, current timing = %+v, card = %s",
+			reads.Load(), archived, run.ActiveTime, state.Tasks["task"].Status)
+	}
+	if codex.pendingActiveTimeReads(ctx, sessions)[known.ID] {
+		t.Fatal("confirmed archived boundaries still require a saved-thread read")
 	}
 }
 

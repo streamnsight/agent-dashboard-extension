@@ -118,7 +118,9 @@ func (run *Run) priorWorkTimeTurn(key, turn string, obs activeTimeObservation) b
 	}
 	// Codex timestamps have second precision. A retry can start in the
 	// same second as the reset, so use the known turn identity in that case.
-	if start > 0 && start/1000 < run.WorkTimeSince/1000 {
+	cutoff := run.WorkTimeSince / 1000
+	end := obs.savedNativeEnd(turn)
+	if (start > 0 && start/1000 < cutoff) || (end > 0 && end/1000 < cutoff) {
 		return true
 	}
 	for _, history := range run.ActiveTimeHistory {

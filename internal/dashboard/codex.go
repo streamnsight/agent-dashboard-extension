@@ -671,16 +671,24 @@ func (c *Codex) pendingActiveTimeReads(ctx context.Context, observed []Session) 
 			advanced[key] = session.TurnID
 		}
 	}
+	addPendingReads := func(log *activeTimeLog) {
+		// thread/list can advance without identifying the new turn.
+		if turn := advanced[log.Session]; log.Open != nil && turn != "" && turn == log.Turn {
+			pending[state.Sessions[log.Session].ID] = true
+		}
+		for _, bounds := range log.Native {
+			if session := state.Sessions[bounds.Session]; session != nil && session.Agent == CodexAgent && session.Managed && session.Owned {
+				pending[session.ID] = true
+			}
+		}
+	}
 	for _, run := range state.Runs {
 		for _, log := range run.ActiveTime {
-			// thread/list can advance without identifying the new turn.
-			if turn := advanced[log.Session]; log.Open != nil && turn != "" && turn == log.Turn {
-				pending[state.Sessions[log.Session].ID] = true
-			}
-			for _, bounds := range log.Native {
-				if session := state.Sessions[bounds.Session]; session != nil && session.Agent == CodexAgent && session.Managed && session.Owned {
-					pending[session.ID] = true
-				}
+			addPendingReads(log)
+		}
+		for _, history := range run.ActiveTimeHistory {
+			for _, log := range history {
+				addPendingReads(log)
 			}
 		}
 	}

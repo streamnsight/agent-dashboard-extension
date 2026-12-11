@@ -43,7 +43,8 @@ test('both boards show current work time with earlier cycles and role totals in 
         activeTimeHistory: [{ worker: { session: 'codex:quota-thread', intervals: [{ start: 1000, end: 12000 }],
           native: { 'quota-turn': { endInterval: 1 } } } }] },
       accepted: { id: 'accepted', taskKey: 'p:APP-07', agent: 'codex', sessionId: 'accepted-thread', phase: 'done', created: 1, activeTime: {
-        worker: { intervals: [{ start: 1000, end: 26000 }] }
+        worker: { session: 'codex:accepted-thread', intervals: [{ start: 1000, end: 26000 }],
+          native: { 'accepted-turn': { session: 'codex:accepted-thread', endInterval: 1 } } }
       } },
       revised: { id: 'revised', taskKey: 'p:APP-07', agent: 'claude', sessionId: 'revised-thread', phase: 'done', created: 2, workTimeSince: 30000,
         approvalRepairs: [{ nativeTurn: 'old-repair', reviewUpdated: 28000, state: 'finished', failure: { operation: 'Git merge' } }],
@@ -94,14 +95,14 @@ test('both boards show current work time with earlier cycles and role totals in 
       await page.getByRole('dialog', { name: 'Waiting reviewer' }).getByRole('button', { name: 'Close details' }).click();
 
       for (const [title, total, previous] of [
-        ['Queued retry', '0s', '11s recorded'], ['Revised work', '7s', '25s']
+        ['Queued retry', '0s', '11s recorded'], ['Revised work', '7s', '25s recorded']
       ]) {
         await card(title).getByText(`Work time · ${total}`, { exact: true }).waitFor();
         await card(title).getByRole('button', { name: 'Details', exact: true }).click();
         const details = page.getByRole('dialog', { name: title });
         await details.getByText(`Total · ${total}`, { exact: true }).waitFor();
         await details.getByText(`Attempt 1 · Codex · ${previous} · Previous cycle`, { exact: true }).waitFor();
-        if (title === 'Queued retry') await details.getByText('Some historical activity could not be measured.', { exact: true }).waitFor();
+        await details.getByText('Some historical activity could not be measured.', { exact: true }).waitFor();
         await details.getByRole('button', { name: 'Close details' }).click();
       }
       await page.close();

@@ -118,7 +118,7 @@ function formatActiveTime(milliseconds) {
   return [hours && `${hours}h`, minutes && `${minutes}m`, `${seconds % 60}s`].filter(Boolean).join(' ');
 }
 
-function attemptActiveTime(run, history) {
+function attemptActiveTime(run, previous, history) {
   const since = history ? 0 : run.workTimeSince || 0;
   const roles = activeTimeRoles.flatMap(([key, label]) => {
     const log = (history || run.activeTime)?.[key];
@@ -130,13 +130,13 @@ function attemptActiveTime(run, history) {
     const intervals = [...(log?.intervals || []), ...(log?.open ? [log.open] : [])]
       .filter(interval => interval.end >= since)
       .map(interval => ({ start: Math.max(interval.start, since), end: interval.end }));
-    const unverifiedHistory = history && log && ((!log.session && intervals.length > 0) ||
+    const unverifiedHistory = previous && log && ((history && !log.session && intervals.length > 0) ||
       Object.values(log.native || {}).some(bounds => bounds.startInterval || bounds.endInterval));
     return [{ label, intervals, incomplete: !log || !!(log.incomplete || log.awaitingHook || unverifiedHistory) }];
   });
   const intervals = roles.flatMap(role => role.intervals);
   const incomplete = roles.some(role => role.incomplete);
-  return { agent: run.agent, roles, intervals, total: intervals.length || !incomplete ? activeDuration(intervals) : undefined, incomplete };
+  return { agent: run.agent, roles, intervals, total: intervals.length || !incomplete ? activeDuration(intervals) : undefined, incomplete, previous };
 }
 
 function taskActiveTime(task, attempts, includeHistory = false) {
@@ -146,14 +146,14 @@ function taskActiveTime(task, attempts, includeHistory = false) {
   for (const run of attempts) {
     const current = task.status !== 'todo' && run.workTimeSince === task.workTimeSince;
     if (includeHistory) {
-      for (const history of run.activeTimeHistory || []) breakdown.push({ ...attemptActiveTime(run, history), previous: true });
+      for (const history of run.activeTimeHistory || []) breakdown.push(attemptActiveTime(run, true, history));
     } else if (!current) continue;
-    const attempt = attemptActiveTime(run);
+    const attempt = attemptActiveTime(run, !current);
     if (current) {
       intervals.push(...attempt.intervals);
       incomplete ||= attempt.incomplete;
     }
-    if (includeHistory && attempt.roles.length) breakdown.push({ ...attempt, previous: !current });
+    if (includeHistory && attempt.roles.length) breakdown.push(attempt);
   }
   return { total: intervals.length || !incomplete ? activeDuration(intervals) : undefined, incomplete, breakdown };
 }
