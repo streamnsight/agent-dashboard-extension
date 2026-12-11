@@ -5,6 +5,7 @@ package dashboard
 
 import (
 	"encoding/json"
+	"maps"
 	"slices"
 	"strings"
 )
@@ -30,6 +31,8 @@ type activeTimeLog struct {
 	StartAfter       int64                            `json:"startAfter,omitempty"`
 	AwaitingHook     bool                             `json:"awaitingHook,omitempty"`
 	Native           map[string]*nativeTimeBoundaries `json:"native,omitempty"`
+	FirstNativeTurn  string                           `json:"firstNativeTurn,omitempty"`
+	NativeTurns      map[string]bool                  `json:"nativeTurns,omitempty"`
 	HookActiveAt     int64                            `json:"hookActiveAt,omitempty"`
 	HookStartPending bool                             `json:"hookStartPending,omitempty"`
 	HookEnds         []hookTimeBoundary               `json:"hookStops,omitempty"`
@@ -118,7 +121,7 @@ func (run *Run) priorWorkTimeTurn(key, turn string, obs activeTimeObservation) b
 		return true
 	}
 	for _, history := range run.ActiveTimeHistory {
-		if log := history[workerTime]; log != nil && log.Session == key && log.Turn == turn {
+		if log := history[workerTime]; log != nil && log.Session == key && (log.Turn == turn || log.NativeTurns[turn]) {
 			return true
 		}
 	}
@@ -234,6 +237,13 @@ func (session *Session) rememberWaitBoundary(at int64, turnID string) {
 	events := session.activityEvents()
 	if at == 0 || at < events.LastWaitAt {
 		return
+	}
+	if turnID != "" && !events.WaitTurns[turnID] {
+		events.WaitTurns = maps.Clone(events.WaitTurns)
+		if events.WaitTurns == nil {
+			events.WaitTurns = make(map[string]bool)
+		}
+		events.WaitTurns[turnID] = true
 	}
 	events.LastWaitAt, events.LastWaitTurn = at, turnID
 	session.ActivityEvents = &events
@@ -458,9 +468,26 @@ func (log *activeTimeLog) bindTurn(key string, session *Session, native bool) {
 			bounds.StartInterval, bounds.StartAfter = len(log.Intervals)+1, log.StartAfter
 		}
 	}
+	if native {
+		log.rememberNativeTurn(key, session.TurnID)
+	}
 	if log.Session != key || session.TurnID != "" {
 		log.Session, log.Turn = key, session.TurnID
 	}
+}
+
+func (log *activeTimeLog) rememberNativeTurn(key, turn string) {
+	if log.Session != key {
+		log.FirstNativeTurn, log.NativeTurns = turn, nil
+	}
+	if log.NativeTurns == nil {
+		log.NativeTurns = make(map[string]bool)
+		if log.Session == key && log.Turn != "" {
+			log.NativeTurns[log.Turn] = true
+		}
+	}
+	log.FirstNativeTurn = firstNonempty(log.FirstNativeTurn, log.Turn, turn)
+	log.NativeTurns[turn] = true
 }
 
 func (log *activeTimeLog) refineNativeTime(key string, obs activeTimeObservation) {
@@ -481,6 +508,9 @@ func (log *activeTimeLog) refineNativeTime(key string, obs activeTimeObservation
 					// The answer is a separate turn. Its bounds alone cannot account for waits within it.
 					if !observed && (followUp.End == 0 || followUp.End > bounds.AnswerWaitAt) {
 						log.Incomplete = true
+						if log.Session == key {
+							log.rememberNativeTurn(key, saved.nextTurn)
+						}
 					}
 					bounds.AnswerWaitAt, bounds.ObservedFollowUp = 0, ""
 				}
@@ -551,10 +581,58 @@ func (run *Run) timeLog(role string) *activeTimeLog {
 	return run.ActiveTime[role]
 }
 
-func (run *Run) recordCompletedFollowUp(key string, previous *Session, session Session) {
-	turn := session.TurnID
-	if turn == "" || previous.supersededTurn(turn) || !previous.turnFinished(previous.TurnID) {
-		return
+func (run *Run) recordCompletedFollowUps(key string, previous, session *Session) {
+	obs := session.activeTime
+	var completed []string
+	if obs.savedTurns != nil {
+		turns := *obs.savedTurns
+		// Walk forward from recorded work, including follow-ups that are
+		// no longer the session's latest turn when the transcript is read.
+		for _, role := range [...]string{workerTime, repairTime} {
+			log := run.ActiveTime[role]
+			if log == nil || log.Session != key {
+				continue
+			}
+			turn := firstNonempty(log.FirstNativeTurn, log.Turn)
+			if _, found := turns[turn]; !found {
+				turn = log.Turn
+			}
+			if turns[turn].completion == "" && !previous.turnFinished(turn) {
+				continue
+			}
+			for range len(turns) {
+				next := turns[turn].nextTurn
+				if next == "" {
+					break
+				}
+				if run.recordCompletedFollowUp(key, previous, session, turn, next) {
+					completed = append(completed, next)
+				}
+				turn = next
+			}
+		}
+	}
+	if turn := session.TurnID; previous.turnFinished(previous.TurnID) && !previous.supersededTurn(turn) &&
+		run.recordCompletedFollowUp(key, previous, session, previous.TurnID, turn) {
+		completed = append(completed, turn)
+	}
+	if len(completed) > 0 {
+		// Inventory can recover an intermediate turn before a delayed notification arrives.
+		events := session.activityEvents()
+		events.FinishedTurns = maps.Clone(events.FinishedTurns)
+		if events.FinishedTurns == nil {
+			events.FinishedTurns = make(map[string]bool)
+		}
+		for _, turn := range completed {
+			events.FinishedTurns[turn] = true
+		}
+		session.ActivityEvents = &events
+	}
+}
+
+func (run *Run) recordCompletedFollowUp(key string, previous, session *Session, preceding, turn string) bool {
+	if turn == "" {
+		return false
 	}
 	obs := session.activeTime
 	completed := obs.nativeTurn == turn && obs.nativeCompletion == "completed"
@@ -562,33 +640,41 @@ func (run *Run) recordCompletedFollowUp(key string, previous *Session, session S
 		completed = completed || (*obs.savedTurns)[turn].completion == "completed"
 	}
 	start, end := obs.savedNativeStart(turn), obs.savedNativeEnd(turn)
-	if !completed || start <= 0 || end <= max(start, run.WorkTimeSince) {
-		return
+	if !completed || start <= 0 || end <= max(start, run.WorkTimeSince) || run.priorWorkTimeTurn(key, turn, obs) {
+		return false
 	}
 	start = max(start, run.WorkTimeSince)
+	var unobservedAnswer bool
 	for _, log := range run.ActiveTime {
-		if log.Session == key && log.Turn == turn {
-			return
+		if log.Session == key && (log.Turn == turn || log.NativeTurns[turn]) {
+			return false
+		}
+		if bounds := log.Native[preceding]; bounds != nil && bounds.Session == key && bounds.AnswerWaitAt > 0 && bounds.ObservedFollowUp != turn {
+			unobservedAnswer = true
 		}
 	}
 	role := workerTime
 	repair := run.currentRepair()
-	if (repair != nil && repair.NativeTurn == turn) || repairTimeEligible(run, &session, true) {
+	if (repair != nil && repair.NativeTurn == turn) || (turn == session.TurnID && repairTimeEligible(run, session, true)) {
 		role = repairTime
 	}
 	log := run.ActiveTime[role]
-	if log == nil || log.Session != key || !previous.turnFinished(log.Turn) || log.Open != nil {
-		return
+	if log == nil || log.Session != key || log.Open != nil {
+		return false
 	}
 	// A turn that finished between polls can have both saved boundaries
 	// even though its untimed start could not identify the retry cycle.
-	log.Turn, log.Observed = turn, max(log.Observed, obs.at)
+	log.rememberNativeTurn(key, turn)
+	if turn == session.TurnID {
+		log.Turn, log.Observed = turn, max(log.Observed, obs.at)
+	}
 	events := previous.activityEvents()
-	if events.LastWaitTurn == turn || (events.LastWaitTurn == "" && events.LastWaitAt >= start) {
+	if unobservedAnswer || events.WaitTurns[turn] || events.LastWaitTurn == turn || (events.LastWaitTurn == "" && events.LastWaitAt >= start) {
 		log.Incomplete = true
-		return
+		return true
 	}
 	log.Intervals = append(log.Intervals, activeInterval{Start: start, End: end})
+	return true
 }
 
 func (run *Run) noteUnmeasuredWait(role, key string, session *Session) {
@@ -916,6 +1002,11 @@ func (state *State) recordActiveTime() {
 				// boundary can still refine timing outside that total.
 				if obs.at < run.WorkTimeSince || state.workTimeFrozen(run) {
 					continue
+				}
+				if savedNativeTime && obs.timestampsOnly && session.Agent == CodexAgent && session.Managed && session.Owned &&
+					run.Agent == session.Agent && run.SessionID == session.ID && !run.Imported && run.Phase == phaseReview &&
+					task != nil && task.RunID == run.ID && task.Status == Review && task.WorkTimeSince == run.WorkTimeSince {
+					run.recordCompletedFollowUps(key, session, session)
 				}
 				for role, log := range run.ActiveTime {
 					switch {

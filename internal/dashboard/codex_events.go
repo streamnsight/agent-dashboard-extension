@@ -20,6 +20,7 @@ type codexActivityEvents struct {
 	FinishedTurns map[string]bool `json:"finishedTurns,omitempty"`
 	ResolvedItems map[string]bool `json:"resolvedItems,omitempty"`
 	ObservedTurns map[string]bool `json:"observedTurns,omitempty"`
+	WaitTurns     map[string]bool `json:"waitTurns,omitempty"`
 	LastWaitAt    int64           `json:"lastWaitAt,omitempty"`
 	LastWaitTurn  string          `json:"lastWaitTurn,omitempty"`
 }
