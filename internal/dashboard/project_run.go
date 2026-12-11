@@ -174,7 +174,7 @@ func (c *Codex) pauseWorker(ctx context.Context, run Run, session Session) error
 	}
 	c.eventsMu.Lock()
 	entry := c.threadEvents(session.ID)
-	pending, _ := entry.requestStatus(true)
+	pending, _, _ := entry.requestStatus(true)
 	if entry.projectStopTurn == turn.ID || pending != "" || (entry.turnID != "" && entry.turnID != turn.ID) {
 		c.eventsMu.Unlock()
 		return nil

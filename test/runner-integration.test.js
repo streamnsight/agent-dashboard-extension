@@ -186,7 +186,12 @@ test('a live upgrade keeps the worktree, run, session and pending question acros
     return details.requests?.find(request => request.questions?.[0]?.text === 'Which desktop should the test app use?');
   };
   await eventually(question);
-  const saved = await previous.call('board');
+  const saved = await eventually(async () => {
+    const board = await previous.call('board');
+    const task = board.tasks[taskKey];
+    const timing = board.runs[task?.runId]?.activeTime?.worker;
+    return task?.reviewKind === 'input' && timing?.intervals.length === 1 && !timing.open && board;
+  });
   const runId = saved.tasks[taskKey].runId;
   const active = saved.runs[runId];
   assert.equal(active.sessionId, 'ade-39-fixture-thread');
@@ -234,6 +239,7 @@ test('a live upgrade keeps the worktree, run, session and pending question acros
   assert.equal(recovered.tasks[taskKey].runId, runId);
   assert.equal(recovered.runs[runId].sessionId, active.sessionId);
   assert.equal(recovered.runs[runId].worktree, active.worktree);
+  assert.deepEqual(recovered.runs[runId].activeTime.worker, active.activeTime.worker, 'the waiting span stayed closed across runner replacement');
   assert.equal(git(active.worktree, 'rev-parse', 'HEAD'), worktreeHead);
   assert.deepEqual(recovered.projects[project.id], saved.projects[project.id]);
   assert.deepEqual(recovered.settings, saved.settings);
@@ -242,6 +248,12 @@ test('a live upgrade keeps the worktree, run, session and pending question acros
     const details = await updated.call('details', { taskKey }, 2500);
     return !details.requests?.length && details.activity?.some(item => item.text.includes('request_user_input_async'));
   });
+  const resumed = await eventually(async () => {
+    const board = await updated.call('board', { projectId: project.id });
+    const timing = board.runs[board.tasks[taskKey]?.runId]?.activeTime?.worker;
+    return timing?.open && timing;
+  });
+  assert.deepEqual(resumed.intervals, active.activeTime.worker.intervals, 'resuming started a fresh interval after the input wait');
 
   assert.deepEqual(await host(source, version).reconnect(), replacement, 'a same-version reload kept the new runner');
   assert.deepEqual(await previous.start(), replacement, 'the older extension used the newer runner');

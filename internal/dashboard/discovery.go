@@ -47,15 +47,51 @@ func (e *Engine) applySnapshot(ctx context.Context, snapshot providerSnapshot) e
 			}
 		}
 		seen := map[string]bool{}
-		for _, session := range snapshot.sessions {
-			key := sessionKey(session.Agent, session.ID)
+		for _, observed := range snapshot.sessions {
+			key := sessionKey(observed.Agent, observed.ID)
 			seen[key] = true
-			session, current := mergeObservation(session, state.Sessions[key])
-			if !current {
+			previous := state.Sessions[key]
+			session, current := mergeObservation(observed, previous)
+			timing := observed.activeTime
+			savedHookTime := timing.hasSavedHookTime()
+			// Session.Updated can lag a live poll that already measured more work.
+			var measuredThrough int64
+			if previous != nil && savedHookTime {
+				measuredThrough = state.latestTimingObservation(key)
+				if timing.hookEvent == "UserPromptSubmit" && timing.at <= measuredThrough && observed.TaskID != "" {
+					associated, err := associateDelayedPrompt(state, *previous, projectIDs[observed.CWD], observed.TaskID, timing.at)
+					if err != nil {
+						return err
+					}
+					if associated {
+						continue
+					}
+				}
+			}
+			if !current || (savedHookTime && measuredThrough > timing.at) {
+				if timing.hasSavedNativeTime() || savedHookTime {
+					if timing.isSavedHookStart() && observed.TaskID != "" {
+						timing.taskKey = projectTaskKey(projectIDs[observed.CWD], observed.TaskID)
+					}
+					timing.timestampsOnly = true
+					previous.activeTime = timing
+				}
 				continue
+			}
+			if session.FromHook && session.activeTime.hookEvent == "" {
+				session.activeTime = activeTimeObservation{at: session.Updated}
+			} else if session.activeTime.at == 0 {
+				session.activeTime.at = nowMillis()
 			}
 			if err := recordObservation(state, session, projectIDs[session.CWD]); err != nil {
 				return err
+			}
+		}
+		if snapshot.started != 0 {
+			for key, session := range state.Sessions {
+				if session.Agent == snapshot.agent && !seen[key] && !(session.FromHook && fresh(session.Updated)) {
+					session.activeTime.missingBefore = snapshot.started
+				}
 			}
 		}
 		if snapshot.err == nil {
@@ -193,8 +229,20 @@ func mergeObservation(session Session, previous *Session) (Session, bool) {
 	if previous.FromHook && !session.FromHook && session.Status == SessionUnknown && fresh(previous.Updated) {
 		session.FromHook, session.Status, session.Reason, session.Updated = true, previous.Status, previous.Reason, previous.Updated
 	}
-	if session.Updated < previous.Updated && (previous.Owned || (session.FromHook && previous.FromHook)) {
+	if session.Updated < previous.Updated &&
+		(previous.Owned || (session.FromHook && (previous.FromHook || session.activeTime.isSavedHookEnd()))) {
 		return *previous, false
+	}
+	if previous.Owned && previous.Managed && previous.supersededTurn(session.TurnID) {
+		return *previous, false
+	}
+	if previous.ActivityEvents != nil {
+		// Preserve events recorded after the inventory took its copy of the session.
+		finished := session.turnFinished(session.TurnID)
+		session.ActivityEvents = previous.ActivityEvents
+		if finished && !session.turnFinished(session.TurnID) {
+			session.rememberActivityEvent(session.TurnID, "")
+		}
 	}
 	return session, true
 }
@@ -206,6 +254,54 @@ func fresh(updated int64) bool {
 func isCurrent(session Session) bool {
 	return session.Status == SessionActive || session.Status == SessionWaiting ||
 		(session.Status == SessionUnknown && fresh(session.Updated))
+}
+
+func associateDelayedPrompt(state *State, current Session, projectID, taskID string, at int64) (bool, error) {
+	if !current.acceptsCodexHooks() || projectID == "" {
+		return false, nil
+	}
+	for _, project := range state.Projects {
+		if (project.PlanningAgent == current.Agent && project.PlanningSession == current.ID) || project.ownsReviewer(current.ID) {
+			return false, nil
+		}
+	}
+	key := sessionKey(current.Agent, current.ID)
+	task := state.Tasks[projectTaskKey(projectID, taskID)]
+	outside := state.Tasks["external:"+key]
+	if task == nil || task.Source != "plan" || outside == nil {
+		return false, nil
+	}
+	linked, discovered := state.Runs[task.RunID], state.Runs[outside.RunID]
+	if linked == nil || !linked.Imported || linked.SessionID != current.ID || linked.Agent != current.Agent ||
+		!linked.Spec.equal(task.Spec) || at <= linked.AcceptedAt || discovered == nil || !discovered.Imported ||
+		discovered.SessionID != current.ID || discovered.Agent != current.Agent || discovered.Phase == phaseDone {
+		return false, nil
+	}
+	log := discovered.ActiveTime[workerTime]
+	if log == nil || log.Session != key || log.Turn != "" || log.Observed != state.latestTimingObservation(key) {
+		return false, nil
+	}
+	timing, ok := log.takeMarkedPrompt(at, current.taskStatus() == SessionActive)
+	if !ok {
+		return false, nil
+	}
+	// The prompt identifies the follow-up. Keep the latest status for that chat.
+	if linked.Phase == phaseDone {
+		var err error
+		linked, err = newImportedFollowUp(state, task, linked)
+		if err != nil {
+			return false, err
+		}
+	}
+	linked.timeLog(workerTime).addMarkedPrompt(key, timing)
+	current.activeTime = activeTimeObservation{timestampsOnly: true}
+	if err := observeRun(state, task, linked, current, projectID, true); err != nil {
+		return false, err
+	}
+	if discovered.Phase == phaseActive || discovered.Phase == phaseWaiting {
+		updateRunFromSession(state, outside, discovered, Session{Status: SessionDone})
+	}
+	return true, nil
 }
 
 func recordObservation(state *State, session Session, projectID string) error {
@@ -316,9 +412,22 @@ func recordObservation(state *State, session Session, projectID string) error {
 	}
 	run := &Run{ID: id, TaskKey: task.Key, SessionID: session.ID, Worktree: session.CWD, Agent: session.Agent,
 		Spec: task.Spec, Revision: task.Revision, Imported: true, ExplicitAssociation: explicit, Created: nowMillis(), Updated: nowMillis()}
+	session.activeTime.runID = id
 	state.Runs[id], state.Sessions[key], task.RunID = run, &session, id
 	updateRunFromSession(state, task, run, session)
 	return nil
+}
+
+func newImportedFollowUp(state *State, task *Task, previous *Run) (*Run, error) {
+	id, err := newID()
+	if err != nil {
+		return nil, err
+	}
+	run := &Run{ID: id, TaskKey: task.Key, Spec: task.Spec, Revision: task.Revision, Agent: previous.Agent,
+		SessionID: previous.SessionID, Worktree: previous.Worktree, Imported: true, Created: nowMillis()}
+	resetTask(task)
+	state.Runs[id], task.RunID = run, id
+	return run, nil
 }
 
 func observeRun(state *State, task *Task, run *Run, session Session, projectID string, explicit bool) error {
@@ -326,25 +435,31 @@ func observeRun(state *State, task *Task, run *Run, session Session, projectID s
 		task.ProjectID = projectID
 	}
 	if run.Imported && run.Phase == phaseDone && (session.Status == SessionActive || (explicit && session.Status == SessionWaiting)) {
-		id, err := newID()
+		var err error
+		run, err = newImportedFollowUp(state, task, run)
 		if err != nil {
 			return err
 		}
-		run = &Run{ID: id, TaskKey: task.Key, Spec: task.Spec, Revision: task.Revision, Agent: run.Agent,
-			SessionID: run.SessionID, Worktree: run.Worktree, Imported: true, Created: nowMillis()}
-		resetTask(task)
-		state.Runs[id], task.RunID = run, id
 	}
 	if explicit {
 		run.ExplicitAssociation = true
 	}
 	session.Managed = !run.Imported
 	session.Owned = !run.Imported && session.Agent == CodexAgent
+	key := sessionKey(session.Agent, session.ID)
 	if run.SessionID != session.ID {
-		delete(state.Sessions, sessionKey(run.Agent, run.SessionID))
+		previousKey := sessionKey(run.Agent, run.SessionID)
+		if run.Agent == ClaudeAgent && run.SessionID != "" && run.SessionID == session.Token {
+			// Agent View now supplies the full ID for the job already timed.
+			for _, log := range run.ActiveTime {
+				if log.Session == previousKey {
+					log.Session = key
+				}
+			}
+		}
+		delete(state.Sessions, previousKey)
 		run.SessionID = session.ID
 	}
-	key := sessionKey(session.Agent, session.ID)
 	if run.ProjectPauseTurn != "" && (run.Phase == phasePaused || run.Phase == phaseStarting) &&
 		(session.TurnID == run.ProjectPauseTurn || session.TurnID == "") && session.Status == SessionActive {
 		// A poll that began before the interruption can race its completion.
@@ -352,6 +467,7 @@ func observeRun(state *State, task *Task, run *Run, session Session, projectID s
 			return nil
 		}
 	}
+	session.activeTime.runID = run.ID
 	state.Sessions[key] = &session
 	updateRunFromSession(state, task, run, session)
 	return nil
@@ -534,6 +650,10 @@ func validHook(event string) bool {
 	}
 }
 
+func (session *Session) acceptsCodexHooks() bool {
+	return session.Agent == CodexAgent && !session.Owned
+}
+
 func (e *Engine) readHooks(ctx context.Context) {
 	root := filepath.Join(e.store.dataDir, "hooks", "inbox")
 	files, err := os.ReadDir(root)
@@ -558,16 +678,18 @@ func (e *Engine) readHooks(ctx context.Context) {
 		if err != nil {
 			return
 		}
-		var session Session
+		session := Session{Agent: CodexAgent}
 		if observed := state.Sessions[sessionKey(CodexAgent, hook.SessionID)]; observed != nil {
 			session = *observed
 		}
-		if session.Owned || (session.FromHook && session.Updated > hook.Timestamp) {
+		timing := activeTimeObservation{at: hook.Timestamp, hookEvent: hook.Event}
+		if !session.acceptsCodexHooks() || (session.FromHook && session.Updated > hook.Timestamp && !timing.hasSavedHookTime()) {
 			_ = os.Remove(path)
 			continue
 		}
-		session.ID, session.Agent, session.CWD = hook.SessionID, CodexAgent, firstNonempty(hook.CWD, session.CWD)
+		session.ID, session.CWD = hook.SessionID, firstNonempty(hook.CWD, session.CWD)
 		session.Updated, session.Title, session.FromHook = hook.Timestamp, firstNonempty(session.Title, hook.Prompt), true
+		session.activeTime = timing
 		session.Launcher = firstNonempty(session.Launcher, "codex-cli")
 		session.TaskID = strings.TrimSpace(hook.TaskID)
 		if prompt, marked := strings.CutPrefix(hook.Prompt, "Dashboard task "); session.TaskID == "" && hook.Event == "UserPromptSubmit" && marked {

@@ -63,8 +63,9 @@ func OpenStore(dataDir string) (*Store, error) {
 	}
 	store := &Store{dataDir: dataDir, db: db}
 	var state State
-	// Persist any legacy dispatch hold before exposing the store to the runner.
+	// Restore persisted activity and legacy dispatch holds before serving the boards.
 	if err := store.Change(context.Background(), func(loaded *State) error {
+		loaded.restoreActiveTime()
 		state = *loaded
 		return nil
 	}); err != nil {
@@ -131,6 +132,7 @@ func (s *Store) change(ctx context.Context, fn func(*State, *sql.Tx) error) erro
 	if err := fn(&state, tx); err != nil {
 		return err
 	}
+	state.recordActiveTime()
 	after, err := json.Marshal(state)
 	if err != nil {
 		return err

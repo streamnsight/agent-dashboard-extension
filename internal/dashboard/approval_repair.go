@@ -521,7 +521,22 @@ func (e *Engine) settleApprovalRepair(claim Run, nativeID string, problem error)
 		case problem == nil && repair.State == repairSending && (nativeID != "" || repair.WorkerTurn == ""):
 			repair.State, repair.Reason, repair.NativeTurn = repairSent, "", nativeID
 			if session != nil && (nativeID == "" || session.TurnID != nativeID) && !session.Input.pending() {
-				session.Status, session.Reason, session.TurnID, session.Updated = SessionActive, "", nativeID, max(nowMillis(), session.Updated)
+				waiting := session.awaitsTurnInput(nativeID, 0)
+				receiptAt := nowMillis()
+				session.TurnID, session.Updated = nativeID, max(receiptAt, session.Updated)
+				switch {
+				case waiting && nativeID != "":
+					waitAt := session.activityEvents().LastWaitAt
+					if waitAt == 0 {
+						waitAt = receiptAt
+					}
+					session.activeTime = activeTimeObservation{at: waitAt, runID: run.ID, waitTurn: nativeID}
+				case !waiting:
+					session.Status, session.Reason = SessionActive, ""
+					if nativeID != "" {
+						session.activeTime = activeTimeObservation{at: receiptAt, runID: run.ID}
+					}
+				}
 			}
 		case errors.Is(problem, errRepairResultChanged):
 			repair.State, repair.Reason = repairFinished, problem.Error()
@@ -660,6 +675,7 @@ func (e *Engine) confirmApprovalRepairs(ctx context.Context) {
 				pending.Reason = "Delivery is unconfirmed. Check the original session before sending the repair prompt."
 			}
 			stored.Updated = max(nowMillis(), stored.Updated+1)
+			observed.activeTime.runID = stored.ID
 			state.Sessions[key] = &observed
 			updateRunFromSession(state, current, stored, observed)
 			return nil
