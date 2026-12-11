@@ -779,14 +779,11 @@ func (e *Engine) Board(ctx context.Context, projectID string) (Board, error) {
 		}
 	}
 	for _, run := range board.Runs {
-		task := board.Tasks[run.TaskKey]
-		if task == nil {
+		if board.Tasks[run.TaskKey] == nil {
 			continue
 		}
-		if task.Status == Done || task.Status == TODO || task.WorkTimeSince != run.WorkTimeSince {
-			for _, log := range run.ActiveTime {
-				log.applyApprovalEvidenceToBoard()
-			}
+		for _, log := range run.ActiveTime {
+			log.applyApprovalEvidenceToBoard()
 		}
 		for _, history := range run.ActiveTimeHistory {
 			for _, log := range history {

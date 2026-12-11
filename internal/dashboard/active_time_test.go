@@ -2397,28 +2397,22 @@ func TestActiveTimeBoardFreezesApprovalEvidence(t *testing.T) {
 			observe(2, "active", turn)
 			observe(4, "active", turn)
 			turn.Status, turn.CompletedAt = "completed", base+19
-			if scenario.checked {
-				observe(20, "idle", turn)
-			} else {
-				must(t, codex.recordWorkerObservation(ctx, "thread", activeTimeObservation{
-					at: at(20), start: at(1), end: at(19), nativeTurn: turn.ID, nativeCompletion: "completed",
-				}, func(session *Session) {
-					session.Status = SessionDone
-					session.rememberActivityEvent(turn.ID, "")
-				}))
-				turn.Items = []json.RawMessage{json.RawMessage(`{"id":"edit","type":"fileChange","status":"declined"}`)}
-			}
-			must(t, engine.accept(ctx, "task", acceptance{Approve: true, RunID: "attempt", Handoff: "Verified fixture"}))
-			check := func() {
+			must(t, codex.recordWorkerObservation(ctx, "thread", activeTimeObservation{
+				at: at(20), start: at(1), end: at(19), nativeTurn: turn.ID, nativeCompletion: "completed",
+			}, func(session *Session) {
+				session.Status = SessionDone
+				session.rememberActivityEvent(turn.ID, "")
+			}))
+			check := func(status string, end int64, incomplete bool) {
 				t.Helper()
-				want := []activeInterval{{at(1), at(scenario.end)}}
+				want := []activeInterval{{at(1), at(end)}}
 				for _, scope := range []string{"", project.ID} {
 					board, err := engine.Board(ctx, scope)
 					must(t, err)
 					task, log := board.Tasks["task"], board.Runs["attempt"].ActiveTime[workerTime]
-					if task == nil || task.Status != Done || log == nil || log.Open != nil || log.Incomplete == scenario.checked ||
+					if task == nil || task.Status != status || log == nil || log.Open != nil || log.Incomplete != incomplete ||
 						!reflect.DeepEqual(log.Intervals, want) {
-						t.Fatalf("board %q timing = %+v; want %v with incomplete=%t", scope, log, want, !scenario.checked)
+						t.Fatalf("board %q timing in %s = %+v; want %v with incomplete=%t", scope, status, log, want, incomplete)
 					}
 				}
 				stored := readState(t, store).Runs["attempt"].ActiveTime[workerTime]
@@ -2426,8 +2420,16 @@ func TestActiveTimeBoardFreezesApprovalEvidence(t *testing.T) {
 					t.Fatalf("the board changed the stored estimate: %+v", stored)
 				}
 			}
-			check()
-			timing := activeTimeObservation{at: at(21), timestampsOnly: true, fromSavedThread: true}
+			check(Review, 4, true)
+			if scenario.checked {
+				observe(21, "idle", turn)
+				check(Review, 19, false)
+			} else {
+				turn.Items = []json.RawMessage{json.RawMessage(`{"id":"edit","type":"fileChange","status":"declined"}`)}
+			}
+			must(t, engine.accept(ctx, "task", acceptance{Approve: true, RunID: "attempt", Handoff: "Verified fixture"}))
+			check(Done, scenario.end, !scenario.checked)
+			timing := activeTimeObservation{at: at(22), timestampsOnly: true, fromSavedThread: true}
 			timing.addSavedTurnTimes([]codexTurn{turn})
 			for range 2 {
 				must(t, codex.recordWorkerObservation(ctx, "thread", timing, nil))
@@ -2437,7 +2439,7 @@ func TestActiveTimeBoardFreezesApprovalEvidence(t *testing.T) {
 			must(t, err)
 			t.Cleanup(func() { _ = reopened.Close() })
 			store, engine = reopened, NewEngine(reopened, ProviderConfig{})
-			check()
+			check(Done, scenario.end, !scenario.checked)
 		})
 	}
 }
