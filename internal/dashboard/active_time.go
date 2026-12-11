@@ -552,31 +552,43 @@ func (run *Run) timeLog(role string) *activeTimeLog {
 }
 
 func (run *Run) recordCompletedFollowUp(key string, previous *Session, session Session) {
-	obs := session.activeTime
-	turn := obs.nativeTurn
-	start := max(obs.start, run.WorkTimeSince)
-	if turn == "" || turn != session.TurnID || turn == previous.TurnID || previous.supersededTurn(turn) ||
-		!previous.turnFinished(previous.TurnID) || obs.nativeCompletion != "completed" ||
-		obs.start <= 0 || obs.end <= start || obs.end > obs.at {
+	turn := session.TurnID
+	if turn == "" || previous.supersededTurn(turn) || !previous.turnFinished(previous.TurnID) {
 		return
 	}
+	obs := session.activeTime
+	completed := obs.nativeTurn == turn && obs.nativeCompletion == "completed"
+	if obs.savedTurns != nil {
+		completed = completed || (*obs.savedTurns)[turn].completion == "completed"
+	}
+	start, end := obs.savedNativeStart(turn), obs.savedNativeEnd(turn)
+	if !completed || start <= 0 || end <= max(start, run.WorkTimeSince) {
+		return
+	}
+	start = max(start, run.WorkTimeSince)
+	for _, log := range run.ActiveTime {
+		if log.Session == key && log.Turn == turn {
+			return
+		}
+	}
 	role := workerTime
-	if repairTimeEligible(run, &session, true) {
+	repair := run.currentRepair()
+	if (repair != nil && repair.NativeTurn == turn) || repairTimeEligible(run, &session, true) {
 		role = repairTime
 	}
 	log := run.ActiveTime[role]
-	if log == nil || log.Session != key || log.Turn != previous.TurnID || log.Open != nil {
+	if log == nil || log.Session != key || !previous.turnFinished(log.Turn) || log.Open != nil {
 		return
 	}
 	// A turn that finished between polls can have both saved boundaries
 	// even though its untimed start could not identify the retry cycle.
+	log.Turn, log.Observed = turn, max(log.Observed, obs.at)
 	events := previous.activityEvents()
 	if events.LastWaitTurn == turn || (events.LastWaitTurn == "" && events.LastWaitAt >= start) {
 		log.Incomplete = true
 		return
 	}
-	log.Intervals = append(log.Intervals, activeInterval{Start: start, End: obs.end})
-	log.Turn, log.Observed = turn, obs.at
+	log.Intervals = append(log.Intervals, activeInterval{Start: start, End: end})
 }
 
 func (run *Run) noteUnmeasuredWait(role, key string, session *Session) {

@@ -863,8 +863,19 @@ func TestActiveTimeQuotaRetryRecognizesOrderedFollowUp(t *testing.T) {
 }
 
 func TestActiveTimeQuotaRetryRecordsFastFollowUp(t *testing.T) {
-	for _, scenario := range []string{"completed", "prior cycle", "approval wait"} {
-		t.Run(scenario, func(t *testing.T) {
+	for _, scenario := range []struct {
+		name                                            string
+		inventory, priorCycle, approvalWait, lateBounds bool
+	}{
+		{name: "completed notification"},
+		{name: "prior cycle notification", priorCycle: true},
+		{name: "approval wait before notification", approvalWait: true},
+		{name: "saved completion after restart", inventory: true},
+		{name: "saved completion from prior cycle", inventory: true, priorCycle: true},
+		{name: "saved completion with persisted wait", inventory: true, approvalWait: true},
+		{name: "saved boundaries arrive after completion", inventory: true, lateBounds: true},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
 			ctx := context.Background()
 			store, codex, client, old := quotaTimingFixture(t)
 			cycle := old + 30_000
@@ -899,32 +910,54 @@ func TestActiveTimeQuotaRetryRecordsFastFollowUp(t *testing.T) {
 				t.Fatal("the untimed start should wait for evidence of its cycle")
 			}
 			followStart := end + 3_000
-			if scenario == "prior cycle" {
+			if scenario.priorCycle {
 				followStart = old + 6_000
 			}
-			if scenario == "approval wait" {
+			if scenario.approvalWait {
 				codex.event(client, rpcMessage{Method: "item/commandExecution/requestApproval", ID: json.RawMessage(`1`),
 					Params: json.RawMessage(`{"threadId":"thread","turnId":"follow-up","itemId":"command","command":"pwd"}`)})
 			}
 			follow.Status, follow.StartedAt, follow.CompletedAt = "completed", followStart/1_000, followStart/1_000+2
-			notify("turn/completed", follow)
-			notify("turn/completed", follow)
+			if !scenario.inventory {
+				notify("turn/completed", follow)
+				notify("turn/completed", follow)
+			}
 
 			must(t, store.Close())
 			reopened, err := OpenStore(store.dataDir)
 			must(t, err)
 			t.Cleanup(func() { _ = reopened.Close() })
-			codex = newCodex(ProviderConfig{})
-			codex.store = reopened
-			notify("turn/completed", follow)
+			engine := NewEngine(reopened, ProviderConfig{})
+			codex = engine.providers[CodexAgent].(*Codex)
+			if scenario.inventory {
+				retry := codexTurn{ID: "retry", Status: "completed", StartedAt: start / 1_000, CompletedAt: end / 1_000}
+				poll := func(turn codexTurn) {
+					t.Helper()
+					known := *readState(t, reopened).Sessions["codex:thread"]
+					thread := codexThread{ID: known.ID, UpdatedAt: follow.CompletedAt + 1, Turns: []codexTurn{retry, turn}}
+					thread.Status.Type = "idle"
+					session := codex.threadSession(thread, known)
+					must(t, engine.applySnapshot(ctx, providerSnapshot{agent: CodexAgent, sessions: []Session{session}}))
+				}
+				if scenario.lateBounds {
+					poll(codexTurn{ID: follow.ID, Status: follow.Status})
+					if got := readState(t, reopened).Sessions["codex:thread"].TurnID; got != follow.ID {
+						t.Fatalf("inventory should identify the finished turn before its timestamps, got %q", got)
+					}
+				}
+				poll(follow)
+				poll(follow)
+			} else {
+				notify("turn/completed", follow)
+			}
 			state = readState(t, reopened)
 			task, log := state.Tasks["task"], state.Runs["attempt"].ActiveTime[workerTime]
 			want := []activeInterval{{start, end}}
-			if scenario == "completed" {
+			if !scenario.priorCycle && !scenario.approvalWait {
 				want = append(want, activeInterval{followStart, followStart + 2_000})
 			}
 			if task.Status != Review || task.WorkTimeSince != cycle || log.Open != nil ||
-				log.Incomplete != (scenario == "approval wait") || !reflect.DeepEqual(log.Intervals, want) {
+				log.Incomplete != scenario.approvalWait || !reflect.DeepEqual(log.Intervals, want) {
 				t.Fatalf("after duplicate completion and restart: card %s, timing %+v, want intervals %v", task.Status, log, want)
 			}
 		})
