@@ -44,6 +44,8 @@ type activeTimeLog struct {
 	NativeEndEstimates map[string][]nativeEndEstimate `json:"nativeEndEstimates,omitempty"`
 	// Approval waits that were observed or excluded as gaps in timing.
 	ObservedApprovals map[string]bool `json:"observedApprovals,omitempty"`
+	// The latest transcript-backed confirmation for the open span, or its first active receipt.
+	ApprovalEvidenceAt int64 `json:"approvalEvidenceAt,omitempty"`
 }
 
 type nativeIntervalRef struct {
@@ -297,6 +299,7 @@ func (log *activeTimeLog) close(end int64) {
 	}
 	log.Intervals = append(log.Intervals, interval)
 	log.Open = nil
+	log.ApprovalEvidenceAt = 0
 	log.StartAfter, log.AwaitingHook = 0, false
 	log.HookActiveAt, log.HookStartPending = 0, false
 }
@@ -308,7 +311,7 @@ func (log *activeTimeLog) closeNativeEstimate(end int64) {
 		}
 		log.NativeEndEstimates[log.Turn] = append(log.NativeEndEstimates[log.Turn], nativeEndEstimate{
 			nativeIntervalRef: nativeIntervalRef{Session: log.Session, Index: len(log.Intervals) + 1},
-			LastActiveAt:      log.Open.End,
+			LastActiveAt:      log.approvalBoundary(),
 		})
 	}
 	log.close(end)
@@ -498,8 +501,19 @@ func (log *activeTimeLog) recordRecoveredInterval(key, turn string, interval act
 
 func (log *activeTimeLog) loseConfirmation() {
 	log.AwaitingHook = true
-	log.close(log.Open.End)
+	if log.ApprovalEvidenceAt > 0 && log.ApprovalEvidenceAt < log.Open.End {
+		log.closeNativeEstimate(log.Open.End)
+	} else {
+		log.close(log.Open.End)
+	}
 	log.markIncomplete()
+}
+
+func (log *activeTimeLog) approvalBoundary() int64 {
+	if log.ApprovalEvidenceAt > 0 {
+		return max(log.Open.Start, min(log.Open.End, log.ApprovalEvidenceAt))
+	}
+	return log.Open.End
 }
 
 func (log *activeTimeLog) markIncomplete() {
@@ -653,7 +667,7 @@ func (log *activeTimeLog) refineNativeTime(key string, obs activeTimeObservation
 }
 
 func (log *activeTimeLog) trimUnconfirmedEnds(key, turn string) {
-	// A decline with no observed wait cannot establish activity after the last live confirmation.
+	// A saved decline leaves continuous activity after the approval evidence boundary uncertain.
 	estimates := slices.DeleteFunc(log.NativeEndEstimates[turn], func(estimate nativeEndEstimate) bool {
 		if estimate.Session != key {
 			return false
@@ -936,24 +950,71 @@ func (run *Run) recordCompletedFollowUp(key string, previous, session *Session, 
 		log.Turn, log.Observed = turn, max(log.Observed, obs.at)
 	}
 	events := previous.activityEvents()
-	savedStart, end := obs.savedNativeStart(turn), obs.savedNativeEnd(turn)
-	start := max(savedStart, since)
-	if saved.hasDeclinedApproval(nil) || unobservedAnswer || events.WaitTurns[turn] || events.LastWaitTurn == turn ||
-		(events.LastWaitTurn == "" && events.LastWaitAt > 0 && events.LastWaitAt >= start) {
+	saved.Start, saved.End = obs.savedNativeStart(turn), obs.savedNativeEnd(turn)
+	waited := unobservedAnswer || events.WaitTurns[turn] || events.LastWaitTurn == turn ||
+		(events.LastWaitTurn == "" && events.LastWaitAt > 0 && events.LastWaitAt >= max(saved.Start, since))
+	log.recordUnobservedTurn(key, turn, saved, since, waited)
+	return true
+}
+
+func (log *activeTimeLog) recordUnobservedTurn(key, turn string, saved nativeTurnTiming, since int64, waited bool) {
+	start := max(saved.Start, since)
+	if waited || saved.hasDeclinedApproval(nil) {
 		log.markIncomplete()
-	} else if savedStart == 0 || end == 0 || end < start {
+	} else if saved.Start == 0 || saved.End == 0 || saved.End < start {
 		// Preserve any known boundary so later reads can supply its counterpart.
 		if !log.hasUntimedFollowUps() {
 			log.UnmeasuredActivity = log.Incomplete
 		}
 		bounds := log.nativeBoundaries(key, turn)
 		bounds.StartAfter = since
-		bounds.FollowUp = &activeInterval{Start: savedStart, End: end}
+		bounds.FollowUp = &saved.activeInterval
 		log.Incomplete = true
-	} else if end > start {
-		log.recordRecoveredInterval(key, turn, activeInterval{Start: start, End: end})
+	} else if saved.End > start {
+		log.recordRecoveredInterval(key, turn, activeInterval{Start: start, End: saved.End})
 	}
-	return true
+}
+
+func (state *State) recordCompletedReviewerTime(project *Project, ticket *finishedReviewTurn, session *Session, nativeID string) {
+	obs := session.activeTime
+	if nativeID == "" || obs.savedTurns == nil || session.ID != ticket.Turn.SessionID {
+		return
+	}
+	saved := (*obs.savedTurns)[nativeID]
+	if saved.completion == "" || !saved.hasWork {
+		return
+	}
+	task, run := state.Tasks[ticket.TaskKey], state.Runs[ticket.Result.RunID]
+	if task == nil || run == nil || task.RunID != run.ID || run.TaskKey != task.Key || task.ProjectID != project.ID ||
+		task.Status == TODO || state.workTimeClosed(run) ||
+		ticket.Turn.Started == 0 || ticket.Turn.Started < run.WorkTimeSince {
+		return
+	}
+	key := sessionKey(CodexAgent, session.ID)
+	log := run.ActiveTime[reviewerTime]
+	if log != nil && log.Session == key && (log.Turn == nativeID || log.NativeTurns[nativeID]) {
+		return
+	}
+	log = run.timeLog(reviewerTime)
+	if log.Open != nil {
+		state.observeActiveTime(run, reviewerTime, session, false)
+		if log.Open != nil {
+			return
+		}
+	}
+	log.rememberNativeTurn(key, nativeID)
+	log.Session, log.Turn, log.Observed = key, nativeID, max(log.Observed, obs.at)
+	// Saved Codex timestamps have second precision. The ticket establishes ownership within that second.
+	since := max(run.WorkTimeSince, ticket.Turn.Started/1000*1000)
+	saved.Start, saved.End = obs.savedNativeStart(nativeID), obs.savedNativeEnd(nativeID)
+	events := session.activityEvents()
+	waited := events.WaitTurns[nativeID] || events.LastWaitTurn == nativeID ||
+		(events.LastWaitTurn == "" && events.LastWaitAt > 0 && events.LastWaitAt >= max(saved.Start, since))
+	if (saved.Start > 0 && saved.Start/1000 < since/1000) || (saved.End > 0 && saved.End/1000 < since/1000) {
+		log.markIncomplete()
+		return
+	}
+	log.recordUnobservedTurn(key, nativeID, saved, since, waited)
 }
 
 func (run *Run) noteUnmeasuredWait(role, key string, session *Session) {
@@ -1051,7 +1112,7 @@ func (state *State) observeActiveTime(run *Run, role string, session *Session, e
 			}
 		case approvalGap:
 			// The saved decline establishes a wait somewhere between confirmations.
-			log.close(log.Open.End)
+			log.close(log.approvalBoundary())
 			if waitingOnTurn {
 				log.Observed = obs.at
 			}
@@ -1067,7 +1128,7 @@ func (state *State) observeActiveTime(run *Run, role string, session *Session, e
 			if obs.hookEvent != "" {
 				log.HookActiveAt, log.HookStartPending = 0, false
 			}
-			if native && status != SessionWaiting {
+			if native && (status != SessionWaiting || log.approvalBoundary() < log.Open.End) {
 				log.closeNativeEstimate(end)
 			} else {
 				log.close(end)
@@ -1088,6 +1149,9 @@ func (state *State) observeActiveTime(run *Run, role string, session *Session, e
 			return
 		}
 		log.Open = &activeInterval{Start: obs.at}
+		if native {
+			log.ApprovalEvidenceAt = obs.at
+		}
 		log.StartAfter = log.Observed
 		if newNativeTurn {
 			// A prior turn's receipt can come after this turn's saved start.
@@ -1129,6 +1193,12 @@ func (state *State) observeActiveTime(run *Run, role string, session *Session, e
 	log.bindTurn(key, session, native)
 	log.Observed = obs.at
 	if native {
+		// A status-only poll confirms current activity without covering a wait since the last transcript.
+		if obs.fromSavedThread && obs.savedTurns != nil {
+			if saved, ok := (*obs.savedTurns)[session.TurnID]; ok && saved.completion == "" {
+				log.ApprovalEvidenceAt = obs.at
+			}
+		}
 		if bounds := log.Native[session.TurnID]; bounds != nil && obs.at >= bounds.WaitAt {
 			bounds.clearWait()
 		}

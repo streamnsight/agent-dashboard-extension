@@ -158,6 +158,7 @@ func (e *Engine) confirmFinishedReview(ctx context.Context, codex *Codex, projec
 			return nil
 		}
 		state.Sessions[key] = observed
+		state.recordCompletedReviewerTime(registered, current, observed, native.ID)
 		task, run := state.Tasks[ticket.TaskKey], state.Runs[result.RunID]
 		var staleReason string
 		if !result.matches(*state, task, run) || !currentTaskDefinition(*state, task, run) {

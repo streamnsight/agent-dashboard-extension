@@ -693,9 +693,11 @@ func (c *Codex) pendingActiveTimeReads(ctx context.Context, observed []Session) 
 		}
 	}
 	addPendingReads := func(log *activeTimeLog) {
-		// thread/list can advance without identifying the new turn.
-		if turn := advanced[log.Session]; log.Open != nil && turn != "" && turn == log.Turn {
-			addSession(log.Session)
+		// A header can miss a turn change or an approval outcome while the transcript read is deferred.
+		if session := live[log.Session]; log.Open != nil && log.Turn != "" && session.TurnID == log.Turn {
+			if advanced[log.Session] == log.Turn || log.approvalBoundary() < log.Open.End {
+				addSession(log.Session)
+			}
 		}
 		for _, bounds := range log.Native {
 			addSession(bounds.Session)

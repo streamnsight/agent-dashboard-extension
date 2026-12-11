@@ -26,6 +26,45 @@ func TestReviewRecoveryResumesPreparedReviewer(t *testing.T) {
 	}
 }
 
+func TestReviewRecoveryRecordsSavedReviewerTime(t *testing.T) {
+	ctx := context.Background()
+	engine, fixture, project, _, run, source := reviewWorkerFixture(t, "auto_review", "pilot")
+	ticket := prepareReviewerForRecovery(t, engine, project, run, source)
+	session := *readState(t, engine.store).Sessions[sessionKey(CodexAgent, ticket.Turn.SessionID)]
+	startedAt := time.Now().Add(-10 * time.Second).Unix()
+	must(t, engine.store.Change(ctx, func(state *State) error {
+		turn := state.Projects[project.ID].reviewCodexTurn()
+		turn.Phase, turn.Started = coordinationSending, startedAt*1_000
+		return nil
+	}))
+	// Codex finishes the review before the runner receives either the receipt or live status.
+	codex := engine.providers[CodexAgent].(*Codex)
+	client, err := codex.connected(ctx)
+	must(t, err)
+	nativeID, err := codex.startTurn(ctx, client, session, Reply{Text: ticket.marker() + "\nCheck the worker result."}, codex.projectApprovals(ctx, client, &project))
+	must(t, err)
+	must(t, client.conn.Close())
+	finishReview(t, fixture, &ticket, verifiedReview(source, "Verified while the runner was disconnected."), 0)
+	fixture.mu.Lock()
+	thread := fixture.threads[session.ID]
+	thread.Turns[0].StartedAt, thread.Turns[0].CompletedAt = startedAt, startedAt+7
+	fixture.mu.Unlock()
+
+	engine = fixture.restart(t, engine)
+	for range 2 {
+		engine.reconcile(ctx)
+		stored := readState(t, engine.store).Runs[run.ID]
+		if result := stored.currentProjectReview(); result == nil || result.NativeTurn != nativeID || result.Report == nil {
+			t.Fatalf("review result was not recovered: %+v", result)
+		}
+		log := stored.ActiveTime[reviewerTime]
+		want := activeInterval{startedAt * 1_000, (startedAt + 7) * 1_000}
+		if log == nil || log.Incomplete || log.Open != nil || len(log.Intervals) != 1 || log.Intervals[0] != want {
+			t.Fatalf("review timing = %+v, want one saved interval %+v", log, want)
+		}
+	}
+}
+
 func prepareReviewerForRecovery(t *testing.T, engine *Engine, project Project, run *Run, source string) finishedReviewTurn {
 	t.Helper()
 	ctx := context.Background()
