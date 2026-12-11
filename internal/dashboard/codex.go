@@ -23,14 +23,13 @@ import (
 
 type codexRequest struct {
 	Request
-	method   string
-	id       json.RawMessage
-	data     json.RawMessage
-	client   *rpcSocket
-	itemID   string
-	turnID   string
-	replied  bool
-	approval bool
+	method  string
+	id      json.RawMessage
+	data    json.RawMessage
+	client  *rpcSocket
+	itemID  string
+	turnID  string
+	replied bool
 }
 
 type codexEvents struct {
@@ -45,8 +44,7 @@ type codexEvents struct {
 	budgetStopTurn string
 	costTurn       string
 
-	approvalNeedsActivity bool
-	projectStopTurn       string
+	projectStopTurn string
 }
 
 type Codex struct {

@@ -849,7 +849,7 @@ func TestActiveTimeMatchesNativeApprovalRequestAfterRestart(t *testing.T) {
 	}
 }
 
-func TestActiveTimeApprovalResolutionRequiresConfirmation(t *testing.T) {
+func TestActiveTimeRequestResolutionRequiresConfirmation(t *testing.T) {
 	for _, scenario := range []struct {
 		name, method              string
 		idle, anotherRequest      bool
@@ -861,6 +861,8 @@ func TestActiveTimeApprovalResolutionRequiresConfirmation(t *testing.T) {
 		{name: "last resolution is for another request", anotherRequest: true},
 		{name: "activity arrives after resolution", activeAfter: true},
 		{name: "activity arrives before resolution", activeBefore: true},
+		{name: "cancelled native question", method: "item/tool/requestUserInput"},
+		{name: "question resumes on working status", method: "item/tool/requestUserInput", activeAfter: true},
 	} {
 		t.Run(scenario.name, func(t *testing.T) {
 			store, newProvider, client := activeTimeCodexFixture(t)
@@ -875,16 +877,16 @@ func TestActiveTimeApprovalResolutionRequiresConfirmation(t *testing.T) {
 				state := readState(t, store)
 				return state.Runs["attempt"].ActiveTime[workerTime], state.Sessions["codex:thread"]
 			}
-			const request = `{"threadId":"thread","turnId":"work","itemId":"approved"}`
-			const resolved = `{"threadId":"thread","requestId":"approval"}`
+			const request = `{"threadId":"thread","turnId":"work","itemId":"pending"}`
+			const resolved = `{"threadId":"thread","requestId":"pending"}`
 			const active = `{"threadId":"thread","status":{"type":"active","activeFlags":[]}}`
 			start := time.Now().Unix() - 3
 			event("turn/started", "", fmt.Sprintf(`{"threadId":"thread","turn":{"id":"work","status":"inProgress","startedAt":%d}}`, start))
 			method := firstNonempty(scenario.method, "item/commandExecution/requestApproval")
-			event(method, `"approval"`, request)
+			event(method, `"pending"`, request)
 			wait, _ := read()
 			if wait == nil || wait.Open != nil || len(wait.Intervals) != 1 {
-				t.Fatalf("approval should close the pre-wait interval: %+v", wait)
+				t.Fatalf("the request should close the pre-wait interval: %+v", wait)
 			}
 			if scenario.anotherRequest {
 				event("item/tool/requestUserInput", `"question"`, `{"threadId":"thread","turnId":"work","itemId":"question"}`)
@@ -894,9 +896,9 @@ func TestActiveTimeApprovalResolutionRequiresConfirmation(t *testing.T) {
 			}
 			if scenario.activeBefore {
 				event("thread/status/changed", "", active)
-				event(method, `"approval"`, request)
+				event(method, `"pending"`, request)
 				if log, session := read(); log.Open != nil || session.taskStatus() != SessionWaiting {
-					t.Fatalf("the pending approval should still exclude wait time: %+v, %s", log, session.Status)
+					t.Fatalf("the pending request should still exclude wait time: %+v, %s", log, session.Status)
 				}
 			}
 			time.Sleep(2 * time.Millisecond)
@@ -928,6 +930,17 @@ func TestActiveTimeApprovalResolutionRequiresConfirmation(t *testing.T) {
 			event("serverRequest/resolved", "", resolved)
 			if replay, _ := read(); !reflect.DeepEqual(replay, log) {
 				t.Fatalf("duplicate resolution changed the timing: before %+v, after %+v", log, replay)
+			}
+			if !scenario.activeBefore && !scenario.activeAfter {
+				event("turn/completed", "", `{"threadId":"thread","turn":{"id":"work","status":"interrupted"}}`)
+				must(t, store.Close())
+				reopened, err := OpenStore(store.dataDir)
+				must(t, err)
+				t.Cleanup(func() { _ = reopened.Close() })
+				after := readState(t, reopened).Runs["attempt"].ActiveTime[workerTime]
+				if after.Open != nil || after.Incomplete || !reflect.DeepEqual(after.Intervals, wait.Intervals) {
+					t.Fatalf("cancellation and restart should keep the measured span: got %+v, want %v", after, wait.Intervals)
+				}
 			}
 		})
 	}
@@ -2152,6 +2165,7 @@ func TestActiveTimeSavedEndCapsEverySpanOfItsTurn(t *testing.T) {
 	event("item/tool/requestUserInput", `"question"`, `{"threadId":"thread","turnId":"work","itemId":"decision","questions":[{"id":"input","question":"Proceed?"}]}`)
 	time.Sleep(2 * time.Millisecond)
 	event("serverRequest/resolved", "", `{"threadId":"thread","requestId":"question"}`)
+	event("thread/status/changed", "", `{"threadId":"thread","status":{"type":"active"}}`)
 	event("turn/completed", "", fmt.Sprintf(`{"threadId":"thread","turn":{"id":"work","status":"completed","completedAt":%d}}`, start+5))
 	log := readState(t, store).Runs["attempt"].ActiveTime[workerTime]
 	if want := (activeInterval{start * 1_000, (start + 5) * 1_000}); log.Open != nil || len(log.Intervals) != 2 ||
@@ -2190,6 +2204,7 @@ func TestActiveTimeUsesSavedStartAfterLaunchReceipt(t *testing.T) {
 			}
 			time.Sleep(2 * time.Millisecond)
 			event("serverRequest/resolved", "", `{"threadId":"thread","requestId":"question"}`)
+			event("thread/status/changed", "", `{"threadId":"thread","status":{"type":"active"}}`)
 			event("turn/completed", "", fmt.Sprintf(`{"threadId":"thread","turn":{"id":"work","status":"completed","startedAt":%d}}`, start))
 			finished := readState(t, store).Runs["attempt"].ActiveTime[workerTime]
 			if len(finished.Intervals) != 2 || finished.Intervals[0] != log.Intervals[0] || finished.Intervals[1].Start <= log.Intervals[0].End {
@@ -2259,13 +2274,19 @@ func TestActiveTimeLateNativeStartPreservesWait(t *testing.T) {
 			if snapshot := codex.threadSession(thread, *session); snapshot.taskStatus() != SessionWaiting {
 				t.Fatalf("the pending request should still block an active inventory result: %+v", snapshot)
 			}
-			answerAt := nowMillis()
 			event("serverRequest/resolved", "", `{"threadId":"thread","requestId":"question"}`)
+			resolved := readState(t, store)
+			if log := resolved.Runs["attempt"].ActiveTime[workerTime]; resolved.Sessions["codex:thread"].taskStatus() == SessionActive ||
+				(log != nil && log.Open != nil) {
+				t.Fatalf("resolving a request after a late start should wait for activity: %+v", log)
+			}
+			resumeAt := nowMillis()
+			event("thread/status/changed", "", `{"threadId":"thread","status":{"type":"active"}}`)
 			resumed := readState(t, store)
 			log := resumed.Runs["attempt"].ActiveTime[workerTime]
 			if resumed.Sessions["codex:thread"].taskStatus() != SessionActive || log == nil || log.Open == nil ||
-				log.Open.Start < answerAt || len(log.Intervals) != 0 {
-				t.Fatalf("the answer should start the first active interval: %+v", log)
+				log.Open.Start < resumeAt || len(log.Intervals) != 0 {
+				t.Fatalf("working status should start the first active interval: %+v", log)
 			}
 		})
 	}
@@ -2329,11 +2350,12 @@ func TestActiveTimeRepairReceiptPreservesNativeWait(t *testing.T) {
 		t.Fatalf("the repair receipt should preserve the active question: session=%+v, run=%+v", session, run)
 	}
 	codex.event(client, rpcMessage{Method: "serverRequest/resolved", Params: json.RawMessage(`{"threadId":"thread","requestId":"question"}`)})
+	codex.event(client, rpcMessage{Method: "thread/status/changed", Params: json.RawMessage(`{"threadId":"thread","status":{"type":"active"}}`)})
 	resumed := readState(t, store).Runs["attempt"]
 	log := resumed.ActiveTime[repairTime]
 	if resumed.Phase != phaseActive || log == nil || !log.Incomplete || log.Open == nil ||
 		log.Turn != "repair" || len(log.Intervals) != 0 || len(resumed.ActiveTimeMissing) != 0 {
-		t.Fatalf("the answer should start the repair interval: run=%+v, timing=%+v", resumed, log)
+		t.Fatalf("working status should start the repair interval: run=%+v, timing=%+v", resumed, log)
 	}
 }
 
@@ -2390,9 +2412,10 @@ func TestActiveTimeIgnoresReplayedNativeEvents(t *testing.T) {
 	// Give the receipt after this wait a different millisecond from its start.
 	time.Sleep(2 * time.Millisecond)
 	event("serverRequest/resolved", "", `{"threadId":"thread","requestId":"question"}`)
+	event("thread/status/changed", "", `{"threadId":"thread","status":{"type":"active"}}`)
 	resumed, session := read()
 	if resumed.Open == nil || session.taskStatus() != SessionActive {
-		t.Fatalf("resolving the native request did not resume timing: %+v, %s", resumed, session.Status)
+		t.Fatalf("working status did not resume timing: %+v, %s", resumed, session.Status)
 	}
 	writeActiveTimeHook(t, store, HookEvent{Event: "PermissionRequest", SessionID: session.ID, Timestamp: resumed.Observed + 1})
 	NewEngine(store, ProviderConfig{}).readHooks(context.Background())

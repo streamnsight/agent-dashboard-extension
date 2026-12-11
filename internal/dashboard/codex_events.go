@@ -171,8 +171,9 @@ func (c *Codex) event(client *rpcSocket, message rpcMessage) {
 		request.itemID = event.ItemID
 		request.turnID = firstNonempty(event.TurnID, entry.turnID)
 		previous, pending := entry.requests[request.ID]
-		if request.approval && (!pending || previous.client != client || previous.itemID != request.itemID) {
-			entry.approvalNeedsActivity = true
+		if !pending || previous.client != client || previous.itemID != request.itemID || previous.turnID != request.turnID {
+			// A new request invalidates activity from before this wait.
+			entry.status, entry.reason = "", ""
 		}
 		if item := request.timingApprovalItem(); item != "" {
 			observed.waitTurn, observed.waitItem = request.turnID, item
@@ -199,9 +200,9 @@ func (c *Codex) event(client *rpcSocket, message rpcMessage) {
 				}
 			}
 			entry.turnID, entry.lastAssistant = turnID, ""
-			entry.status, entry.reason = SessionActive, ""
 			if len(entry.requests) == 0 {
-				entry.approvalNeedsActivity = false
+				// A start that identifies a pending request's turn can precede the wait.
+				entry.status, entry.reason = SessionActive, ""
 			}
 			updateStatus = true
 			updateInput = func(input *codexInput) *codexInput { return inputAfterTurnStart(input, event.Turn.ID) }
@@ -212,7 +213,6 @@ func (c *Codex) event(client *rpcSocket, message rpcMessage) {
 			refreshCost = event.Turn.ID != "" && event.Turn.ID != entry.costTurn
 			entry.costTurn = event.Turn.ID
 			clear(entry.requests)
-			entry.approvalNeedsActivity = false
 			entry.status, entry.reason = SessionDone, ""
 			updateStatus = true
 			turnID, interrupted = event.Turn.ID, event.Turn.Status == "interrupted"
@@ -244,9 +244,6 @@ func (c *Codex) event(client *rpcSocket, message rpcMessage) {
 				observed.waitApproval = slices.Contains(event.Status.Flags, "waitingOnApproval")
 				if observed.waitApproval || slices.Contains(event.Status.Flags, "waitingOnUserInput") {
 					entry.status, entry.reason = SessionWaiting, "Waiting for Codex input"
-					entry.approvalNeedsActivity = entry.approvalNeedsActivity || observed.waitApproval
-				} else {
-					entry.approvalNeedsActivity = false
 				}
 			case "idle":
 				// Keep confirmed idle even if a pending request still controls the card's status.
@@ -263,14 +260,10 @@ func (c *Codex) event(client *rpcSocket, message rpcMessage) {
 			if request, exists := entry.requests[id]; exists && (request.client == client || request.client.closed()) {
 				delete(entry.requests, id)
 				resolvedItem = request.itemID
-				if len(entry.requests) == 0 && entry.status != SessionDone && entry.status != SessionFailed && entry.status != SessionIdle {
-					if entry.approvalNeedsActivity || (request.approval && entry.status != SessionActive) {
-						// An approval can be declined or cancelled. Wait for a working status.
-						entry.status, entry.reason = "", ""
-						observed.status = SessionUnknown
-					} else {
-						entry.status, entry.reason = SessionActive, ""
-					}
+				if len(entry.requests) == 0 && (entry.status == "" || entry.status == SessionWaiting) {
+					// Cleanup can follow cancellation. Wait for Codex to confirm work.
+					entry.status, entry.reason = "", ""
+					observed.status = SessionUnknown
 				}
 				updateStatus = true
 			}
@@ -426,7 +419,8 @@ func (e *codexEvents) requestStatus(keepDisconnected bool) (status, reason strin
 }
 
 func (request codexRequest) timingApprovalItem() string {
-	if request.approval && request.method != "item/permissions/requestApproval" {
+	switch request.method {
+	case "item/commandExecution/requestApproval", "item/fileChange/requestApproval":
 		return request.itemID
 	}
 	return ""
@@ -475,7 +469,6 @@ func requestFrom(message rpcMessage, client *rpcSocket) codexRequest {
 	request := codexRequest{Request: Request{ID: string(message.ID)}, method: message.Method, id: message.ID, client: client}
 	switch message.Method {
 	case "item/commandExecution/requestApproval", "item/fileChange/requestApproval", "item/permissions/requestApproval":
-		request.approval = true
 		request.Type = "approval"
 		request.data = params.Permissions
 		context := nonempty(params.Reason, params.Command)
