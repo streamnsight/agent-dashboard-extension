@@ -1305,6 +1305,38 @@ func (state *State) workTimeFrozen(run *Run) bool {
 	return task != nil && task.Status == Done && task.WorkTimeSince == run.WorkTimeSince
 }
 
+// Work on the board's detached copy so archived attempts can still reconcile saved evidence.
+func (log *activeTimeLog) applyApprovalEvidenceToBoard() {
+	for turn, estimates := range log.NativeEndEstimates {
+		bounds := log.Native[turn]
+		for _, estimate := range estimates {
+			if estimate.ApprovalChecked || estimate.Index <= 0 || estimate.Index > len(log.Intervals) {
+				continue
+			}
+			span := &log.Intervals[estimate.Index-1]
+			if span.End <= estimate.LastActiveAt {
+				continue
+			}
+			log.Incomplete = true
+			// Receipt-based stops retain their recorded estimate. A saved stop alone
+			// cannot confirm activity after the last approval evidence boundary.
+			stopPending := bounds != nil && bounds.Session == estimate.Session &&
+				(bounds.EndInterval == estimate.Index || slices.Contains(bounds.EarlierEnds, estimate.Index))
+			if !stopPending {
+				span.End = max(span.Start, estimate.LastActiveAt)
+			}
+		}
+	}
+	for _, recovered := range log.RecoveredTurns {
+		if recovered.ApprovalChecked || recovered.Index <= 0 || recovered.Index > len(log.Intervals) {
+			continue
+		}
+		log.Incomplete = true
+		span := &log.Intervals[recovered.Index-1]
+		span.End = span.Start
+	}
+}
+
 // Attribute observations in the same transaction that updates the card and
 // session. A reviewer can keep working while the original worker resumes.
 func (state *State) recordActiveTime() {

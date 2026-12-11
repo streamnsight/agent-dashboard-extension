@@ -2373,6 +2373,75 @@ func TestActiveTimePollingChecksSavedApprovalAfterCompletion(t *testing.T) {
 	t.Run("archived attempt after restart", func(t *testing.T) { checkSavedApprovalAfterCompletion(t, true) })
 }
 
+func TestActiveTimeBoardFreezesApprovalEvidence(t *testing.T) {
+	for _, scenario := range []struct {
+		name    string
+		checked bool
+		end     int64
+	}{
+		{name: "approval evidence pending", end: 4},
+		{name: "saved transcript checked", checked: true, end: 19},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			ctx := context.Background()
+			store, base, observe := activeTimeInventoryFixture(t)
+			project := registerTestProject(t, store, filepath.Join(t.TempDir(), "app"), CodexAgent)
+			must(t, store.Change(ctx, func(state *State) error {
+				state.Tasks["task"].ProjectID, state.Tasks["task"].Published = project.ID, true
+				return nil
+			}))
+			engine := NewEngine(store, ProviderConfig{})
+			codex := engine.providers[CodexAgent].(*Codex)
+			at := func(seconds int64) int64 { return (base + seconds) * 1_000 }
+			turn := codexTurn{ID: "work", Status: "inProgress", StartedAt: base + 1}
+			observe(2, "active", turn)
+			observe(4, "active", turn)
+			turn.Status, turn.CompletedAt = "completed", base+19
+			if scenario.checked {
+				observe(20, "idle", turn)
+			} else {
+				must(t, codex.recordWorkerObservation(ctx, "thread", activeTimeObservation{
+					at: at(20), start: at(1), end: at(19), nativeTurn: turn.ID, nativeCompletion: "completed",
+				}, func(session *Session) {
+					session.Status = SessionDone
+					session.rememberActivityEvent(turn.ID, "")
+				}))
+				turn.Items = []json.RawMessage{json.RawMessage(`{"id":"edit","type":"fileChange","status":"declined"}`)}
+			}
+			must(t, engine.accept(ctx, "task", acceptance{Approve: true, RunID: "attempt", Handoff: "Verified fixture"}))
+			check := func() {
+				t.Helper()
+				want := []activeInterval{{at(1), at(scenario.end)}}
+				for _, scope := range []string{"", project.ID} {
+					board, err := engine.Board(ctx, scope)
+					must(t, err)
+					task, log := board.Tasks["task"], board.Runs["attempt"].ActiveTime[workerTime]
+					if task == nil || task.Status != Done || log == nil || log.Open != nil || log.Incomplete == scenario.checked ||
+						!reflect.DeepEqual(log.Intervals, want) {
+						t.Fatalf("board %q timing = %+v; want %v with incomplete=%t", scope, log, want, !scenario.checked)
+					}
+				}
+				stored := readState(t, store).Runs["attempt"].ActiveTime[workerTime]
+				if !reflect.DeepEqual(stored.Intervals, []activeInterval{{at(1), at(19)}}) {
+					t.Fatalf("the board changed the stored estimate: %+v", stored)
+				}
+			}
+			check()
+			timing := activeTimeObservation{at: at(21), timestampsOnly: true, fromSavedThread: true}
+			timing.addSavedTurnTimes([]codexTurn{turn})
+			for range 2 {
+				must(t, codex.recordWorkerObservation(ctx, "thread", timing, nil))
+			}
+			must(t, store.Close())
+			reopened, err := OpenStore(store.dataDir)
+			must(t, err)
+			t.Cleanup(func() { _ = reopened.Close() })
+			store, engine = reopened, NewEngine(reopened, ProviderConfig{})
+			check()
+		})
+	}
+}
+
 func checkSavedApprovalAfterCompletion(t *testing.T, quotaRetry bool) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
