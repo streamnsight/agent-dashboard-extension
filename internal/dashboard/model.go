@@ -73,6 +73,9 @@ type Task struct {
 	Deliverable string   `json:"deliverable,omitempty"`
 	RetryAt     int64    `json:"retryAt,omitempty"`
 	Created     int64    `json:"created"`
+
+	// Zero identifies the first timing cycle, including attempts in older stores.
+	WorkTimeSince int64 `json:"workTimeSince,omitempty"`
 }
 
 type PrerequisiteResult struct {
@@ -120,9 +123,11 @@ type Run struct {
 	// This run was linked or resumed with an explicit task association.
 	ExplicitAssociation bool `json:"explicitAssociation,omitempty"`
 
-	Usage             *RunUsage                 `json:"usage,omitempty"`
-	ActiveTime        map[string]*activeTimeLog `json:"activeTime,omitempty"`
-	ActiveTimeMissing map[string]bool           `json:"activeTimeMissing,omitempty"`
+	Usage             *RunUsage                   `json:"usage,omitempty"`
+	WorkTimeSince     int64                       `json:"workTimeSince,omitempty"`
+	ActiveTime        map[string]*activeTimeLog   `json:"activeTime,omitempty"`
+	ActiveTimeMissing map[string]bool             `json:"activeTimeMissing,omitempty"`
+	ActiveTimeHistory []map[string]*activeTimeLog `json:"activeTimeHistory,omitempty"`
 }
 
 type Session struct {

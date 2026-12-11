@@ -438,6 +438,7 @@ func (e *Engine) LinkImported(ctx context.Context, sourceKey, targetKey string) 
 		}
 		run.TaskKey, run.Spec, run.Revision = target.Key, target.Spec, target.Revision
 		run.ExplicitAssociation = true
+		run.WorkTimeSince = target.WorkTimeSince
 		target.RunID, target.Status, target.ReviewKind, target.Reason = run.ID, source.Status, source.ReviewKind, source.Reason
 		delete(state.Tasks, sourceKey)
 		return nil

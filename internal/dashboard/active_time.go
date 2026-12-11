@@ -524,7 +524,7 @@ func (state *State) observeActiveTime(run *Run, role string, session *Session, e
 		// A thread-status notification can precede the next turn's identity.
 		status = SessionUnknown
 	}
-	if obs.timestampsOnly || (log != nil && obs.at != 0 && obs.at < log.Observed) {
+	if obs.timestampsOnly || (obs.at != 0 && (obs.at < run.WorkTimeSince || (log != nil && obs.at < log.Observed))) {
 		return
 	}
 	if eligible && status == SessionWaiting && obs.at != 0 {
@@ -586,6 +586,7 @@ func (state *State) observeActiveTime(run *Run, role string, session *Session, e
 			// A prior turn's receipt can come after this turn's saved start.
 			log.StartAfter = 0
 		}
+		log.StartAfter = max(log.StartAfter, run.WorkTimeSince-1)
 		events := session.activityEvents()
 		if events.LastWaitAt > 0 && (events.LastWaitTurn == "" || session.TurnID == "" || events.LastWaitTurn == session.TurnID) {
 			log.StartAfter = max(log.StartAfter, events.LastWaitAt)
@@ -654,6 +655,61 @@ func (state *State) latestTimingObservation(key string) int64 {
 	return latest
 }
 
+func (run *Run) closeWorkTime() {
+	for _, log := range run.ActiveTime {
+		if log.Open != nil {
+			log.loseConfirmation()
+		}
+	}
+}
+
+func (run *Run) markUnmeasuredReviewTime() {
+	if run.ActiveTime[repairTime] == nil && slices.ContainsFunc(run.ApprovalRepairs, func(repair approvalRepair) bool {
+		return repair.NativeTurn != "" && repair.ReviewUpdated >= run.WorkTimeSince
+	}) {
+		run.timeLog(repairTime).Incomplete = true
+	}
+	if run.ActiveTime[reviewerTime] == nil && slices.ContainsFunc(run.ProjectReviews, func(review projectReview) bool {
+		return review.NativeTurn != "" && review.RunUpdated >= run.WorkTimeSince
+	}) {
+		run.timeLog(reviewerTime).Incomplete = true
+	}
+}
+
+func (state *State) resetWorkTime(task *Task) {
+	task.WorkTimeSince = max(nowMillis(), task.WorkTimeSince+1)
+	run := state.Runs[task.RunID]
+	if run == nil || run.TaskKey != task.Key {
+		return
+	}
+	// A quota retry can reuse its worktree, run, and Codex thread. Keep the
+	// earlier measurement in the drawer without reusing its timing boundaries.
+	run.closeWorkTime()
+	run.markUnmeasuredReviewTime()
+	if run.WorkTimeSince == 0 && run.TokensUsed > 0 && run.ActiveTime[workerTime] == nil {
+		run.timeLog(workerTime).Incomplete = true
+	}
+	history := make(map[string]*activeTimeLog)
+	for role, missing := range run.ActiveTimeMissing {
+		if missing {
+			history[role] = &activeTimeLog{Incomplete: true}
+		}
+	}
+	for role, log := range run.ActiveTime {
+		history[role] = &activeTimeLog{Intervals: log.Intervals, Incomplete: log.Incomplete || log.AwaitingHook}
+	}
+	if len(history) > 0 {
+		run.ActiveTimeHistory = append(run.ActiveTimeHistory, history)
+	}
+	run.WorkTimeSince = task.WorkTimeSince
+	run.ActiveTime, run.ActiveTimeMissing = nil, nil
+}
+
+func (state *State) workTimeClosed(run *Run) bool {
+	task := state.Tasks[run.TaskKey]
+	return run.Phase == phaseDone || (task != nil && (task.Status == Done || task.WorkTimeSince != run.WorkTimeSince))
+}
+
 // Attribute observations in the same transaction that updates the card and
 // session. A reviewer can keep working while the original worker resumes.
 func (state *State) recordActiveTime() {
@@ -665,7 +721,8 @@ func (state *State) recordActiveTime() {
 				return
 			}
 			task, run := state.Tasks[ticket.TaskKey], state.Runs[ticket.Result.RunID]
-			if task != nil && run != nil && task.ProjectID == project.ID && run.TaskKey == task.Key {
+			if task != nil && task.Status != TODO && run != nil && task.ProjectID == project.ID && run.TaskKey == task.Key &&
+				ticket.Turn.Started >= run.WorkTimeSince {
 				reviewers[run.ID] = sessionKey(CodexAgent, ticket.Turn.SessionID)
 			}
 		}
@@ -681,6 +738,10 @@ func (state *State) recordActiveTime() {
 		}
 	}
 	for _, run := range state.Runs {
+		if state.workTimeClosed(run) {
+			run.closeWorkTime()
+			continue
+		}
 		task := state.Tasks[run.TaskKey]
 		key := sessionKey(run.Agent, run.SessionID)
 		session := state.Sessions[key]
@@ -689,7 +750,8 @@ func (state *State) recordActiveTime() {
 			// Its observation belongs to the attempt selected for this turn.
 			session = nil
 		}
-		owned := task != nil && (task.RunID == run.ID || (!run.Imported && !currentSessions[key] && len(run.ActiveTime) > 0))
+		owned := task != nil && task.Status != TODO &&
+			(task.RunID == run.ID || (!run.Imported && !currentSessions[key] && len(run.ActiveTime) > 0))
 		activeOrWaiting := run.Phase == phaseActive || (run.Phase == phaseWaiting && session != nil && session.taskStatus() == SessionWaiting)
 		repairing := owned && repairTimeEligible(run, session, activeOrWaiting)
 		state.observeActiveTime(run, workerTime, session, owned && activeOrWaiting && !repairing)
@@ -716,6 +778,12 @@ func (state *State) recordActiveTime() {
 		}
 		if hookEnd || hookStart || obs.hasSavedNativeTime() {
 			for _, run := range state.Runs {
+				task := state.Tasks[run.TaskKey]
+				// Keep the total frozen while the card is Done. A saved
+				// boundary can still refine timing outside that total.
+				if obs.at < run.WorkTimeSince || (task != nil && task.Status == Done && task.WorkTimeSince == run.WorkTimeSince) {
+					continue
+				}
 				for role, log := range run.ActiveTime {
 					switch {
 					case hookEnd:
@@ -724,8 +792,8 @@ func (state *State) recordActiveTime() {
 						if obs.taskKey != "" && obs.taskKey != run.TaskKey {
 							continue
 						}
-						task := state.Tasks[run.TaskKey]
-						currentWorker := role == workerTime && run.SessionID == session.ID && task != nil && task.RunID == run.ID
+						currentWorker := role == workerTime && run.SessionID == session.ID && task != nil &&
+							task.RunID == run.ID && !state.workTimeClosed(run)
 						canOpen := currentWorker && log.Observed == latest && session.acceptsCodexHooks() &&
 							session.taskStatus() == SessionActive && run.Phase == phaseActive
 						log.refineHookStart(key, obs.at, canOpen)
@@ -765,6 +833,14 @@ func (log *activeTimeLog) restoreNativeWait(session *Session) {
 }
 
 func (state *State) restoreActiveTime() {
+	for _, run := range state.Runs {
+		// Older stores can already have a requeued card with earlier attempts.
+		task := state.Tasks[run.TaskKey]
+		if task != nil && task.Status == TODO && task.WorkTimeSince == 0 &&
+			(len(run.ActiveTime) > 0 || len(run.ActiveTimeMissing) > 0 || run.TokensUsed > 0 || (task.RunID != run.ID && run.SessionID != "")) {
+			state.resetWorkTime(task)
+		}
+	}
 	for _, session := range state.Sessions {
 		if session.activityEvents().LastWaitAt == 0 && session.taskStatus() == SessionWaiting {
 			// Older state can retain a wait without its receipt time. The
@@ -773,6 +849,10 @@ func (state *State) restoreActiveTime() {
 		}
 	}
 	for _, run := range state.Runs {
+		if state.workTimeClosed(run) {
+			// The board identifies unavailable history for completed attempts.
+			continue
+		}
 		for _, log := range run.ActiveTime {
 			session := state.Sessions[log.Session]
 			log.restoreNativeWait(session)
@@ -796,32 +876,12 @@ func (state *State) restoreActiveTime() {
 				}
 			}
 		}
-		if run.Phase == phaseDone {
-			// The board shows unavailable history for completed attempts
-			// without creating timing records during restore.
-			continue
-		}
 		if run.ActiveTime[workerTime] == nil && run.SessionID != "" {
 			switch run.Phase {
 			case phaseActive, phaseWaiting, phasePaused, phaseReview, phaseRepairStarting, phaseUncertain:
 				run.timeLog(workerTime).Incomplete = true
 			}
 		}
-		if run.ActiveTime[repairTime] == nil {
-			for _, repair := range run.ApprovalRepairs {
-				if repair.NativeTurn != "" {
-					run.timeLog(repairTime).Incomplete = true
-					break
-				}
-			}
-		}
-		if run.ActiveTime[reviewerTime] == nil {
-			for _, review := range run.ProjectReviews {
-				if review.NativeTurn != "" {
-					run.timeLog(reviewerTime).Incomplete = true
-					break
-				}
-			}
-		}
+		run.markUnmeasuredReviewTime()
 	}
 }

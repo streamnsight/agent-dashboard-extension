@@ -118,25 +118,41 @@ function formatActiveTime(milliseconds) {
   return [hours && `${hours}h`, minutes && `${minutes}m`, `${seconds % 60}s`].filter(Boolean).join(' ');
 }
 
-function taskActiveTime(task, attempts) {
-  const intervals = [];
-  let incomplete = attempts.length === 0 && task.status === 'done';
-  const breakdown = attempts.map(run => {
-    const roles = activeTimeRoles.flatMap(([key, label]) => {
-      const log = run.activeTime?.[key];
-      const historyMissing = run.activeTimeMissing?.[key] ||
-        (key === 'worker' && run.sessionId && !['setup', 'preparing', 'starting'].includes(run.phase)) ||
-        (key === 'repair' && run.approvalRepairs?.some(repair => repair.nativeTurn)) ||
-        (key === 'reviewer' && run.projectReviews?.some(review => review.nativeTurn));
-      if (!log && !historyMissing) return [];
-      return [{ label, intervals: [...(log?.intervals || []), ...(log?.open ? [log.open] : [])], incomplete: !log || !!(log.incomplete || log.awaitingHook) }];
-    });
-    const measured = roles.flatMap(role => role.intervals);
-    const missing = roles.some(role => role.incomplete);
-    intervals.push(...measured);
-    incomplete ||= missing;
-    return { roles, total: measured.length || !missing ? activeDuration(measured) : undefined, incomplete: missing };
+function attemptActiveTime(run, history) {
+  const since = history ? 0 : run.workTimeSince || 0;
+  const roles = activeTimeRoles.flatMap(([key, label]) => {
+    const log = (history || run.activeTime)?.[key];
+    const historyMissing = !history && (run.activeTimeMissing?.[key] ||
+      (key === 'worker' && run.sessionId && !['setup', 'preparing', 'starting'].includes(run.phase)) ||
+      (key === 'repair' && run.approvalRepairs?.some(repair => repair.nativeTurn && (repair.reviewUpdated || 0) >= since)) ||
+      (key === 'reviewer' && run.projectReviews?.some(review => review.nativeTurn && (review.runUpdated || 0) >= since)));
+    if (!log && !historyMissing) return [];
+    const intervals = [...(log?.intervals || []), ...(log?.open ? [log.open] : [])]
+      .filter(interval => interval.end >= since)
+      .map(interval => ({ start: Math.max(interval.start, since), end: interval.end }));
+    return [{ label, intervals, incomplete: !log || !!(log.incomplete || log.awaitingHook) }];
   });
+  const intervals = roles.flatMap(role => role.intervals);
+  const incomplete = roles.some(role => role.incomplete);
+  return { agent: run.agent, roles, intervals, total: intervals.length || !incomplete ? activeDuration(intervals) : undefined, incomplete };
+}
+
+function taskActiveTime(task, attempts, includeHistory = false) {
+  const intervals = [];
+  const breakdown = [];
+  let incomplete = task.status === 'done' && (!task.runId || attempts.length === 0);
+  for (const run of attempts) {
+    const current = task.status !== 'todo' && run.workTimeSince === task.workTimeSince;
+    if (includeHistory) {
+      for (const history of run.activeTimeHistory || []) breakdown.push({ ...attemptActiveTime(run, history), previous: true });
+    } else if (!current) continue;
+    const attempt = attemptActiveTime(run);
+    if (current) {
+      intervals.push(...attempt.intervals);
+      incomplete ||= attempt.incomplete;
+    }
+    if (includeHistory && attempt.roles.length) breakdown.push({ ...attempt, previous: !current });
+  }
   return { total: intervals.length || !incomplete ? activeDuration(intervals) : undefined, incomplete, breakdown };
 }
 
@@ -145,18 +161,19 @@ function activeTimeLabel(time) {
 }
 
 function activeTimeDetails(task, attempts) {
-  const time = taskActiveTime(task, attempts);
+  const time = taskActiveTime(task, attempts, true);
   const section = node('section', 'criteria');
-  section.append(node('h3', '', 'Active time'), node('p', '', `Total · ${activeTimeLabel(time)}`));
-  if (time.incomplete) section.append(node('p', 'subtle', 'Some historical activity could not be measured.'));
-  if (time.breakdown.reduce((total, attempt) => total + (attempt.total ?? 0), 0) > time.total ||
+  section.append(node('h3', '', 'Work time'), node('p', '', `Total · ${activeTimeLabel(time)}`));
+  if (time.incomplete || time.breakdown.some(attempt => attempt.incomplete)) {
+    section.append(node('p', 'subtle', 'Some historical activity could not be measured.'));
+  }
+  if (time.breakdown.reduce((total, attempt) => total + (attempt.previous ? 0 : attempt.total ?? 0), 0) > time.total ||
       time.breakdown.some(attempt => attempt.roles.reduce((total, role) => total + activeDuration(role.intervals), 0) > attempt.total)) {
     section.append(node('p', 'subtle', 'Time worked in parallel counts once toward the total.'));
   }
   for (const [index, attempt] of time.breakdown.entries()) {
-    if (attempt.roles.length === 0) continue;
     const item = node('article', 'activity');
-    item.append(node('strong', '', `Attempt ${index + 1} · ${agentName(attempts[index].agent)} · ${activeTimeLabel(attempt)}`));
+    item.append(node('strong', '', `Attempt ${index + 1} · ${agentName(attempt.agent)} · ${activeTimeLabel(attempt)}${attempt.previous ? ' · Previous cycle' : ''}`));
     for (const role of attempt.roles) {
       const total = role.intervals.length || !role.incomplete ? activeDuration(role.intervals) : undefined;
       item.append(node('div', 'subtle', `${role.label} · ${activeTimeLabel({ total, incomplete: role.incomplete })}`));
@@ -472,7 +489,7 @@ function card(task, project) {
   else if (question) meta.append(node('span', 'needs-input', 'Needs input'));
   if (task.source === 'imported') meta.append(node('span', '', 'Discovered'));
   const time = taskActiveTime(task, runsByTask.get(task.key) || []);
-  meta.append(node('span', '', `Active time · ${activeTimeLabel(time)}`));
+  meta.append(node('span', '', `Work time · ${activeTimeLabel(time)}`));
   const usage = usageSummary([task]);
   if (usage.tokens !== undefined) meta.append(node('span', '', `${formatUsageAmount(usage.tokens)} tokens`));
   for (const cost of usage.costs) {
@@ -1087,7 +1104,7 @@ window.addEventListener('message', event => {
       state = msg.state;
       runsByTask.clear();
       for (const run of Object.values(state.runs)) {
-        if (!state.tasks[run.taskKey] || (!run.sessionId && !run.tokensUsed && !run.activeTime)) continue;
+        if (!state.tasks[run.taskKey] || (!run.sessionId && !run.tokensUsed && !run.activeTime && !run.activeTimeMissing && !run.activeTimeHistory)) continue;
         if (!runsByTask.has(run.taskKey)) runsByTask.set(run.taskKey, []);
         runsByTask.get(run.taskKey).push(run);
       }

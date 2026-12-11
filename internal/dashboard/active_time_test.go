@@ -647,6 +647,141 @@ func TestActiveTimeWaitResumeRestartAndProjectScope(t *testing.T) {
 	}
 }
 
+func TestActiveTimeResetsOnPublishedRevision(t *testing.T) {
+	ctx := context.Background()
+	store, root := testStore(t)
+	project := registerTestProject(t, store, filepath.Join(root, "app"), CodexAgent)
+	key := projectTaskKey(project.ID, "APP-01")
+	plan := filepath.Join(project.Path, "PLAN.md")
+	write(t, plan, "## Tasks\n"+taskMarkdown("APP-01", "none", CodexAgent))
+	publishTestPlan(t, store, project)
+	base := nowMillis() - 20_000
+	original := activeInterval{Start: base, End: base + 7_000}
+	must(t, store.Change(ctx, func(state *State) error {
+		task := state.Tasks[key]
+		run := &Run{ID: "old", TaskKey: key, Agent: CodexAgent, SessionID: "old-thread", Spec: task.Spec, Phase: phaseReview,
+			ActiveTime: map[string]*activeTimeLog{workerTime: {
+				Intervals: []activeInterval{original}, Session: "codex:old-thread", Observed: original.End,
+				Native: map[string]*nativeTimeBoundaries{"old-turn": {Session: "codex:old-thread", EndInterval: 1}},
+			}}}
+		state.Runs[run.ID], task.RunID, task.Status = run, run.ID, Review
+		state.Sessions["codex:old-thread"] = &Session{ID: "old-thread", Agent: CodexAgent, Managed: true, Owned: true, Status: SessionDone}
+		recordAcceptedResult(task, run, nil, "", "Verified work", "")
+		return nil
+	}))
+	replay := func() {
+		t.Helper()
+		codex := NewEngine(store, ProviderConfig{}).providers[CodexAgent].(*Codex)
+		must(t, codex.recordWorkerObservation(ctx, "old-thread", activeTimeObservation{
+			at: nowMillis(), nativeTurn: "old-turn", end: base + 4_000, timestampsOnly: true,
+		}, nil))
+	}
+	replay()
+	if state := readState(t, store); state.Tasks[key].Status != Done || state.Runs["old"].ActiveTime[workerTime].Intervals[0] != original {
+		t.Fatal("a late saved stop changed the Done total")
+	}
+	write(t, plan, "## Tasks\n"+taskMarkdown("APP-01", "none", ClaudeAgent))
+	publishTestPlan(t, store, project)
+	queued := readState(t, store).Tasks[key]
+	if queued.Status != TODO || queued.RunID != "" || queued.WorkTimeSince == 0 {
+		t.Fatalf("publishing a new definition did not reset work time: %+v", queued)
+	}
+	writeActiveTimeHook(t, store, HookEvent{Event: "UserPromptSubmit", SessionID: "late-thread", CWD: project.Path,
+		Timestamp: queued.WorkTimeSince - 1, Prompt: "Dashboard task APP-01\nOld work"})
+	NewEngine(store, ProviderConfig{}).readHooks(ctx)
+	if current := readState(t, store).Tasks[key]; current.Status != TODO || current.RunID != "" {
+		t.Fatalf("a delayed task marker claimed the new definition: %+v", current)
+	}
+	must(t, store.Close())
+	reopened, err := OpenStore(store.dataDir)
+	must(t, err)
+	t.Cleanup(func() { _ = reopened.Close() })
+	store = reopened
+	engine := NewEngine(store, ProviderConfig{})
+	start := queued.WorkTimeSince + 1_000
+	must(t, store.Change(ctx, func(state *State) error {
+		task := state.Tasks[key]
+		run, err := engine.prepareClaim(state, task)
+		if err != nil {
+			return err
+		}
+		task.RunID, run.Phase, run.SessionID = run.ID, phaseStarting, "new-thread"
+		return recordObservation(state, Session{ID: run.SessionID, Agent: run.Agent, Status: SessionActive, Updated: start,
+			activeTime: activeTimeObservation{at: start}}, project.ID)
+	}))
+	must(t, engine.applySnapshot(ctx, providerSnapshot{agent: ClaudeAgent, sessions: []Session{
+		{ID: "new-thread", Agent: ClaudeAgent, Status: SessionDone, Updated: start + 3_000,
+			activeTime: activeTimeObservation{at: start + 3_000}},
+	}}))
+	replay()
+	for _, scope := range []string{"", project.ID} {
+		board, err := engine.Board(ctx, scope)
+		must(t, err)
+		task := board.Tasks[key]
+		current, previous := board.Runs[task.RunID], board.Runs["old"]
+		if task.WorkTimeSince != queued.WorkTimeSince || current.WorkTimeSince != task.WorkTimeSince || previous.WorkTimeSince == task.WorkTimeSince {
+			t.Fatalf("board %q lost the timing cycle across restart: %+v", scope, task)
+		}
+		if current.TaskKey != key || !reflect.DeepEqual(current.ActiveTime[workerTime].Intervals, []activeInterval{{start, start + 3_000}}) ||
+			!reflect.DeepEqual(previous.ActiveTime[workerTime].Intervals, []activeInterval{{base, base + 4_000}}) {
+			t.Fatalf("board %q did not keep the two cycles' intervals separate: %+v / %+v", scope, current.ActiveTime, previous.ActiveTime)
+		}
+	}
+}
+
+func TestActiveTimeQuotaRetryReusesRunWithFreshTiming(t *testing.T) {
+	ctx := context.Background()
+	store, createProvider, _ := activeTimeCodexFixture(t)
+	codex := createProvider()
+	observe := func(turn, status, reason string, at, start, end int64) {
+		t.Helper()
+		must(t, codex.recordWorkerObservation(ctx, "thread", activeTimeObservation{at: at, start: start, end: end, nativeTurn: turn}, func(session *Session) {
+			session.TurnID, session.Status, session.Reason = turn, status, reason
+			if end != 0 {
+				session.rememberActivityEvent(turn, "")
+			}
+		}))
+	}
+	base := nowMillis() - 20_000
+	observe("first", SessionActive, "", base+2_000, base+1_000, 0)
+	must(t, store.Change(ctx, func(state *State) error {
+		state.Runs["attempt"].ProjectReviews = []projectReview{{NativeTurn: "earlier-review", RunUpdated: base}}
+		return nil
+	}))
+	observe("first", SessionFailed, "Usage limit reached", base+8_000, base+1_000, base+6_000)
+	state := readState(t, store)
+	queued, run := state.Tasks["task"], state.Runs["attempt"]
+	if queued.Status != TODO || queued.WorkTimeSince == 0 || queued.RunID != run.ID || run.WorkTimeSince != queued.WorkTimeSince ||
+		run.Phase != phaseSetup || len(run.ActiveTime) != 0 || len(run.ActiveTimeHistory) != 1 {
+		t.Fatalf("the quota hold did not reset timing on the reusable run: %+v, %+v", queued, run)
+	}
+	history := run.ActiveTimeHistory[0][workerTime]
+	if !reflect.DeepEqual(history.Intervals, []activeInterval{{base + 1_000, base + 6_000}}) || history.Incomplete ||
+		!run.ActiveTimeHistory[0][reviewerTime].Incomplete {
+		t.Fatalf("the earlier attempt lost its saved timing: %+v", history)
+	}
+	must(t, store.Close())
+	reopened, err := OpenStore(store.dataDir)
+	must(t, err)
+	t.Cleanup(func() { _ = reopened.Close() })
+	codex.store = reopened
+	start := queued.WorkTimeSince + 1_000
+	observe("retry", SessionActive, "", start+1_000, start, 0)
+	for range 2 {
+		must(t, codex.recordWorkerObservation(ctx, "thread", activeTimeObservation{
+			at: start + 2_000, nativeTurn: "first", end: base + 5_000, timestampsOnly: true,
+		}, nil))
+	}
+	observe("retry", SessionDone, "", start+6_000, start, start+4_000)
+	state = readState(t, reopened)
+	run = state.Runs[queued.RunID]
+	if state.Tasks["task"].Status != Review || state.Tasks["task"].WorkTimeSince != queued.WorkTimeSince || run.SessionID != "thread" || run.ActiveTime[reviewerTime] != nil ||
+		!reflect.DeepEqual(run.ActiveTime[workerTime].Intervals, []activeInterval{{start, start + 4_000}}) ||
+		!reflect.DeepEqual(run.ActiveTimeHistory[0][workerTime], history) {
+		t.Fatalf("replayed activity altered the new cycle or archived attempt: %+v", run)
+	}
+}
+
 func TestActiveTimeMarksUnobservedResumeAfterWait(t *testing.T) {
 	const earlierCommand = `{"id":"earlier","type":"commandExecution","status":"completed","exitCode":0}`
 	const pendingCommand = `{"id":"approved","type":"commandExecution","status":"inProgress"}`

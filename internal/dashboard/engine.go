@@ -279,7 +279,8 @@ func (e *Engine) prepareClaim(state *State, task *Task) (*Run, error) {
 	run := &Run{ID: id, TaskKey: task.Key, Spec: task.Spec, Revision: task.Revision,
 		Agent: chosenAgent(state.Projects[task.ProjectID], task), Prerequisites: prerequisiteResults(*state, task),
 		Worktree: filepath.Join(e.store.dataDir, "worktrees", id[:18]),
-		Branch:   "dashboard/" + branchPart(task.Spec.ID) + "-" + id[:12], Token: id, Created: nowMillis(), Updated: nowMillis(), Phase: phaseSetup}
+		Branch:   "dashboard/" + branchPart(task.Spec.ID) + "-" + id[:12], Token: id, Created: nowMillis(), Updated: nowMillis(), Phase: phaseSetup,
+		WorkTimeSince: task.WorkTimeSince}
 	state.Runs[id] = run
 	return run, nil
 }

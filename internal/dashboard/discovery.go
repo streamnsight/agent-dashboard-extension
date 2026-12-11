@@ -268,7 +268,7 @@ func associateDelayedPrompt(state *State, current Session, projectID, taskID str
 	key := sessionKey(current.Agent, current.ID)
 	task := state.Tasks[projectTaskKey(projectID, taskID)]
 	outside := state.Tasks["external:"+key]
-	if task == nil || task.Source != "plan" || outside == nil {
+	if task == nil || task.Source != "plan" || outside == nil || at < task.WorkTimeSince {
 		return false, nil
 	}
 	linked, discovered := state.Runs[task.RunID], state.Runs[outside.RunID]
@@ -388,7 +388,8 @@ func recordObservation(state *State, session Session, projectID string) error {
 	var task *Task
 	if projectID != "" && taskID != "" {
 		candidate := state.Tasks[projectTaskKey(projectID, taskID)]
-		if candidate != nil && candidate.Status == TODO && candidate.RunID == "" && candidate.Published && len(prerequisites(*state, candidate)) == 0 {
+		if candidate != nil && candidate.Status == TODO && candidate.RunID == "" && candidate.Published &&
+			session.activeTime.at >= candidate.WorkTimeSince && len(prerequisites(*state, candidate)) == 0 {
 			task = candidate
 			for _, run := range state.Runs {
 				if run.TaskKey == task.Key && run.Agent == session.Agent && run.SessionID == session.ID {
@@ -411,7 +412,8 @@ func recordObservation(state *State, session Session, projectID string) error {
 		return err
 	}
 	run := &Run{ID: id, TaskKey: task.Key, SessionID: session.ID, Worktree: session.CWD, Agent: session.Agent,
-		Spec: task.Spec, Revision: task.Revision, Imported: true, ExplicitAssociation: explicit, Created: nowMillis(), Updated: nowMillis()}
+		Spec: task.Spec, Revision: task.Revision, Imported: true, ExplicitAssociation: explicit, Created: nowMillis(), Updated: nowMillis(),
+		WorkTimeSince: task.WorkTimeSince}
 	session.activeTime.runID = id
 	state.Runs[id], state.Sessions[key], task.RunID = run, &session, id
 	updateRunFromSession(state, task, run, session)
@@ -424,7 +426,7 @@ func newImportedFollowUp(state *State, task *Task, previous *Run) (*Run, error) 
 		return nil, err
 	}
 	run := &Run{ID: id, TaskKey: task.Key, Spec: task.Spec, Revision: task.Revision, Agent: previous.Agent,
-		SessionID: previous.SessionID, Worktree: previous.Worktree, Imported: true, Created: nowMillis()}
+		SessionID: previous.SessionID, Worktree: previous.Worktree, Imported: true, Created: nowMillis(), WorkTimeSince: task.WorkTimeSince}
 	resetTask(task)
 	state.Runs[id], task.RunID = run, id
 	return run, nil

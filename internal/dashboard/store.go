@@ -129,10 +129,19 @@ func (s *Store) change(ctx context.Context, fn func(*State, *sql.Tx) error) erro
 	if err != nil {
 		return err
 	}
+	previousStatus := make(map[string]string, len(state.Tasks))
+	for key, task := range state.Tasks {
+		previousStatus[key] = task.Status
+	}
 	if err := fn(&state, tx); err != nil {
 		return err
 	}
 	state.recordActiveTime()
+	for key, status := range previousStatus {
+		if task := state.Tasks[key]; task != nil && status != TODO && task.Status == TODO {
+			state.resetWorkTime(task)
+		}
+	}
 	after, err := json.Marshal(state)
 	if err != nil {
 		return err
