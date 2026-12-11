@@ -42,7 +42,8 @@ type activeTimeLog struct {
 	// Keep the turn identity for spans recovered without live observations.
 	RecoveredTurns     map[string]nativeIntervalRef   `json:"recoveredTurns,omitempty"`
 	NativeEndEstimates map[string][]nativeEndEstimate `json:"nativeEndEstimates,omitempty"`
-	ObservedApprovals  map[string]bool                `json:"observedApprovals,omitempty"`
+	// Approval waits that were observed or excluded as gaps in timing.
+	ObservedApprovals map[string]bool `json:"observedApprovals,omitempty"`
 }
 
 type nativeIntervalRef struct {
@@ -505,6 +506,32 @@ func (log *activeTimeLog) markIncomplete() {
 	log.Incomplete, log.UnmeasuredActivity = true, true
 }
 
+func (log *activeTimeLog) rememberApproval(item string) {
+	if log.ObservedApprovals == nil {
+		log.ObservedApprovals = make(map[string]bool)
+	}
+	log.ObservedApprovals[item] = true
+}
+
+func (log *activeTimeLog) recordSavedApprovalGap(key, turn string, saved nativeTurnTiming) bool {
+	if saved.completion != "" {
+		return false
+	}
+	var gap bool
+	for _, raw := range saved.items {
+		item := readCodexTimingItem(raw)
+		if item.ID != "" && item.declinedApproval() && !log.ObservedApprovals[item.ID] {
+			log.rememberApproval(item.ID)
+			gap = true
+		}
+	}
+	if gap {
+		log.trimUnconfirmedEnds(key, turn)
+		log.markIncomplete()
+	}
+	return gap
+}
+
 func (log *activeTimeLog) hasUntimedFollowUps() bool {
 	for _, bounds := range log.Native {
 		if bounds.FollowUp != nil {
@@ -592,30 +619,14 @@ func (log *activeTimeLog) refineNativeTime(key string, obs activeTimeObservation
 	}
 	for turn, estimates := range log.NativeEndEstimates {
 		saved := turns[turn]
-		if !saved.hasDeclinedApproval(log.ObservedApprovals) {
-			if obs.fromSavedThread && saved.completion != "" && saved.End <= obs.at {
-				for i := range estimates {
-					if estimates[i].Session == key {
-						estimates[i].ApprovalChecked = true
-					}
+		if saved.hasDeclinedApproval(log.ObservedApprovals) {
+			log.trimUnconfirmedEnds(key, turn)
+		} else if obs.fromSavedThread && saved.completion != "" && saved.End <= obs.at {
+			for i := range estimates {
+				if estimates[i].Session == key {
+					estimates[i].ApprovalChecked = true
 				}
 			}
-			continue
-		}
-		// A decline with no observed wait cannot establish activity after the last live confirmation.
-		estimates = slices.DeleteFunc(estimates, func(estimate nativeEndEstimate) bool {
-			if estimate.Session != key {
-				return false
-			}
-			interval := &log.Intervals[estimate.Index-1]
-			interval.End = max(interval.Start, min(interval.End, estimate.LastActiveAt))
-			log.markIncomplete()
-			return true
-		})
-		if len(estimates) == 0 {
-			delete(log.NativeEndEstimates, turn)
-		} else {
-			log.NativeEndEstimates[turn] = estimates
 		}
 	}
 	// Look up the turns with pending corrections, even for long transcripts.
@@ -638,6 +649,24 @@ func (log *activeTimeLog) refineNativeTime(key string, obs activeTimeObservation
 			}
 			log.refineNativeTurn(key, turn, obs.at, saved)
 		}
+	}
+}
+
+func (log *activeTimeLog) trimUnconfirmedEnds(key, turn string) {
+	// A decline with no observed wait cannot establish activity after the last live confirmation.
+	estimates := slices.DeleteFunc(log.NativeEndEstimates[turn], func(estimate nativeEndEstimate) bool {
+		if estimate.Session != key {
+			return false
+		}
+		interval := &log.Intervals[estimate.Index-1]
+		interval.End = max(interval.Start, min(interval.End, estimate.LastActiveAt))
+		log.markIncomplete()
+		return true
+	})
+	if len(estimates) == 0 {
+		delete(log.NativeEndEstimates, turn)
+	} else {
+		log.NativeEndEstimates[turn] = estimates
 	}
 }
 
@@ -959,10 +988,7 @@ func (run *Run) noteUnmeasuredWait(role, key string, session *Session) {
 				}
 				bounds.rememberWaitItem(item)
 				if item != "" {
-					if log.ObservedApprovals == nil {
-						log.ObservedApprovals = make(map[string]bool)
-					}
-					log.ObservedApprovals[item] = true
+					log.rememberApproval(item)
 				}
 			}
 		}
@@ -1004,6 +1030,10 @@ func (state *State) observeActiveTime(run *Run, role string, session *Session, e
 		}
 		log = run.timeLog(role)
 	}
+	waitingOnTurn := eligible && status == SessionWaiting && !session.turnFinished(session.TurnID) &&
+		firstNonempty(obs.waitTurn, session.TurnID) == session.TurnID
+	approvalGap := native && (active || waitingOnTurn) && obs.at != 0 && obs.missingBefore == 0 && obs.savedTurns != nil &&
+		log.recordSavedApprovalGap(key, session.TurnID, (*obs.savedTurns)[session.TurnID])
 	if log.Open != nil {
 		staleTurn := log.Turn != "" && session.TurnID != "" && log.Turn != session.TurnID
 		newHookTurn := obs.at > log.Observed && obs.hookEvent == "UserPromptSubmit"
@@ -1018,6 +1048,12 @@ func (state *State) observeActiveTime(run *Run, role string, session *Session, e
 				log.closeNativeEstimate(end)
 			} else {
 				log.loseConfirmation()
+			}
+		case approvalGap:
+			// The saved decline establishes a wait somewhere between confirmations.
+			log.close(log.Open.End)
+			if waitingOnTurn {
+				log.Observed = obs.at
 			}
 		case status != SessionActive && obs.at != 0:
 			log.bindTurn(key, session, native)
@@ -1048,7 +1084,7 @@ func (state *State) observeActiveTime(run *Run, role string, session *Session, e
 		sameSession := log.Session == key
 		sameTurn := sameSession && log.Turn == session.TurnID
 		newNativeTurn := native && sameSession && log.Turn != "" && !sameTurn
-		if obs.at == log.Observed && !newNativeTurn {
+		if obs.at == log.Observed && !newNativeTurn && !approvalGap {
 			return
 		}
 		log.Open = &activeInterval{Start: obs.at}
@@ -1056,6 +1092,9 @@ func (state *State) observeActiveTime(run *Run, role string, session *Session, e
 		if newNativeTurn {
 			// A prior turn's receipt can come after this turn's saved start.
 			log.StartAfter = 0
+		}
+		if approvalGap {
+			log.StartAfter = obs.at
 		}
 		log.StartAfter = max(log.StartAfter, run.WorkTimeSince-1)
 		events := session.activityEvents()

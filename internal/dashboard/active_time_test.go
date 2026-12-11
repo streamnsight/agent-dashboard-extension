@@ -2050,13 +2050,15 @@ func TestActiveTimeLiveStatusDoesNotExtendItsSavedCompletedTurn(t *testing.T) {
 
 func TestActiveTimeReconcilesSavedInventoryWhenLiveWorkCloses(t *testing.T) {
 	for _, scenario := range []struct {
-		name                                    string
-		follow, decline, lateDecline, knownWait bool
+		name                                                           string
+		follow, decline, lateDecline, liveDecline, nextWait, knownWait bool
 	}{
 		{name: "one detailed read includes a follow-up", follow: true},
 		{name: "untimed decline on completion", decline: true},
 		{name: "decline for the preceding turn", decline: true, follow: true},
 		{name: "decline arrives after completion and restart", decline: true, lateDecline: true},
+		{name: "duplicate decline during the same live turn", decline: true, liveDecline: true},
+		{name: "decline discovered during a subsequent approval wait", decline: true, liveDecline: true, nextWait: true},
 		{name: "decline for an observed wait", decline: true, knownWait: true},
 	} {
 		t.Run(scenario.name, func(t *testing.T) {
@@ -2072,6 +2074,22 @@ func TestActiveTimeReconcilesSavedInventoryWhenLiveWorkCloses(t *testing.T) {
 				initial.Items[0] = json.RawMessage(decline)
 			}
 			observe(4, "active", initial)
+			resume := int64(15)
+			if scenario.liveDecline {
+				initial.Items = []json.RawMessage{json.RawMessage(decline)}
+				if scenario.nextWait {
+					initial.Items = append(initial.Items, json.RawMessage(`{"id":"next-edit","type":"fileChange","status":"inProgress"}`))
+					observe(15, "active", initial, "waitingOnApproval")
+					resume = 16
+				}
+				observe(resume, "active", initial)
+				observe(17, "active", initial)
+				log := readState(t, store).Runs["attempt"].ActiveTime[workerTime]
+				want := []activeInterval{{at(1), at(4)}}
+				if !log.Incomplete || !reflect.DeepEqual(log.Intervals, want) || log.Open == nil || *log.Open != (activeInterval{at(resume), at(17)}) {
+					t.Fatalf("expected the saved decline to split live timing once: %+v", log)
+				}
+			}
 			initial.Status, initial.CompletedAt = "completed", base+19
 			if scenario.follow {
 				initial.CompletedAt = base + 5
@@ -2123,6 +2141,9 @@ func TestActiveTimeReconcilesSavedInventoryWhenLiveWorkCloses(t *testing.T) {
 			}
 			if scenario.knownWait {
 				want = []activeInterval{{at(1), at(3)}, {at(4), at(19)}}
+			}
+			if scenario.liveDecline {
+				want = append(want, activeInterval{at(resume), at(19)})
 			}
 			if scenario.follow {
 				want = append(want, activeInterval{at(8), at(11)})
@@ -2339,6 +2360,12 @@ func TestActiveTimeRecoversSavedTranscriptDuringPollingAndDetails(t *testing.T) 
 }
 
 func TestActiveTimePollingChecksSavedApprovalAfterCompletion(t *testing.T) {
+	t.Run("current attempt", func(t *testing.T) { checkSavedApprovalAfterCompletion(t, false) })
+	t.Run("archived attempt after restart", func(t *testing.T) { checkSavedApprovalAfterCompletion(t, true) })
+}
+
+func checkSavedApprovalAfterCompletion(t *testing.T, quotaRetry bool) {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	store, base, observe := activeTimeInventoryFixture(t)
@@ -2349,6 +2376,12 @@ func TestActiveTimePollingChecksSavedApprovalAfterCompletion(t *testing.T) {
 	observe(2, "active", turn)
 	observe(4, "active", turn)
 	turn.Status, turn.CompletedAt = "completed", base+19
+	if quotaRetry {
+		turn.Status = "failed"
+		turn.Error = &struct {
+			Message string `json:"message"`
+		}{Message: "Codex subscription usage limit reached"}
+	}
 	listed := codexThread{ID: "thread", UpdatedAt: base + 19}
 	listed.Status.Type = "idle"
 	saved := listed
@@ -2383,6 +2416,18 @@ func TestActiveTimePollingChecksSavedApprovalAfterCompletion(t *testing.T) {
 	defer client.conn.Close()
 	codex.recordSubscription(client, listed.ID)
 	codex.event(client, rpcMessage{Method: "turn/completed", Params: encode(map[string]any{"threadId": listed.ID, "turn": turn})})
+	if quotaRetry {
+		state := readState(t, store)
+		run := state.Runs["attempt"]
+		if state.Tasks["task"].Status != TODO || len(run.ActiveTimeHistory) != 1 || len(run.ActiveTime) != 0 {
+			t.Fatalf("quota retry did not archive the estimate and reset timing: %+v", run)
+		}
+		must(t, store.Close())
+		reopened, err := OpenStore(store.dataDir)
+		must(t, err)
+		t.Cleanup(func() { _ = reopened.Close() })
+		store, codex.store, engine = reopened, reopened, NewEngine(reopened, ProviderConfig{})
+	}
 
 	for range 2 {
 		sessions, err := codex.Inventory(ctx, []Session{readSession()})
@@ -2392,7 +2437,15 @@ func TestActiveTimePollingChecksSavedApprovalAfterCompletion(t *testing.T) {
 		delete(codex.timingReadAfter, listed.ID)
 		codex.connectMu.Unlock()
 	}
-	log := readState(t, store).Runs["attempt"].ActiveTime[workerTime]
+	state := readState(t, store)
+	run := state.Runs["attempt"]
+	log := run.ActiveTime[workerTime]
+	if quotaRetry {
+		if state.Tasks["task"].Status != TODO || len(run.ActiveTime) != 0 {
+			t.Fatalf("polling the archived turn changed the queued card: %+v", run)
+		}
+		log = run.ActiveTimeHistory[0][workerTime]
+	}
 	want := []activeInterval{{(base + 1) * 1_000, (base + 4) * 1_000}}
 	if fullReads.Load() != 1 || log == nil || !log.Incomplete || log.Open != nil || !reflect.DeepEqual(log.Intervals, want) {
 		t.Fatalf("inventory made %d detailed reads, timing = %+v; want one read and %v marked incomplete", fullReads.Load(), log, want)

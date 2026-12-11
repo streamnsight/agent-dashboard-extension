@@ -393,10 +393,14 @@ func (item codexTimingItem) canRequireApproval() bool {
 	return item.Type == "commandExecution" || item.Type == "fileChange"
 }
 
+func (item codexTimingItem) declinedApproval() bool {
+	return item.canRequireApproval() && item.Status == "declined"
+}
+
 func (saved nativeTurnTiming) hasDeclinedApproval(observed map[string]bool) bool {
 	return slices.ContainsFunc(saved.items, func(raw json.RawMessage) bool {
 		item := readCodexTimingItem(raw)
-		return item.canRequireApproval() && item.Status == "declined" && !observed[item.ID]
+		return item.declinedApproval() && !observed[item.ID]
 	})
 }
 
@@ -696,6 +700,19 @@ func (c *Codex) pendingActiveTimeReads(ctx context.Context, observed []Session) 
 		for _, bounds := range log.Native {
 			addSession(bounds.Session)
 		}
+		// A terminal notification can include timestamps before saved approval outcomes.
+		for _, recovered := range log.RecoveredTurns {
+			if !recovered.ApprovalChecked {
+				addSession(recovered.Session)
+			}
+		}
+		for _, estimates := range log.NativeEndEstimates {
+			for _, estimate := range estimates {
+				if !estimate.ApprovalChecked {
+					addSession(estimate.Session)
+				}
+			}
+		}
 	}
 	for _, run := range state.Runs {
 		if !state.workTimeFrozen(run) {
@@ -707,19 +724,6 @@ func (c *Codex) pendingActiveTimeReads(ctx context.Context, observed []Session) 
 			}
 			for _, log := range run.ActiveTime {
 				addPendingReads(log)
-				// A terminal notification can include timestamps before saved approval outcomes.
-				for _, recovered := range log.RecoveredTurns {
-					if !recovered.ApprovalChecked {
-						addSession(recovered.Session)
-					}
-				}
-				for _, estimates := range log.NativeEndEstimates {
-					for _, estimate := range estimates {
-						if !estimate.ApprovalChecked {
-							addSession(estimate.Session)
-						}
-					}
-				}
 			}
 		}
 		for _, history := range run.ActiveTimeHistory {
