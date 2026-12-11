@@ -5,18 +5,83 @@ package dashboard
 
 import (
 	"context"
+	"encoding/json"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"agentdashboard/test/fixtures/codexinput"
 )
+
+func TestActiveTimeConfirmedAnswerAfterQuotaRetry(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	store, codex, client, _ := quotaTimingFixture(t)
+	start := nowMillis()
+	input := blockingInput("[[dashboard:needs-input]]\nCan I continue?", "retry-work")
+	must(t, codex.recordWorkerObservation(ctx, "thread", activeTimeObservation{at: start, start: start, nativeTurn: input.TurnID}, func(session *Session) {
+		session.TurnID, session.Status = input.TurnID, SessionActive
+	}))
+	finish := nowMillis()
+	must(t, codex.recordWorkerObservation(ctx, "thread", activeTimeObservation{
+		at: finish, end: finish, nativeTurn: input.TurnID, nativeCompletion: "completed",
+	}, func(session *Session) {
+		session.Status, session.Input = SessionDone, input
+		session.rememberActivityEvent(input.TurnID, "")
+	}))
+	before := readState(t, store)
+	beforeLog := before.Runs["attempt"].ActiveTime[workerTime]
+	if before.Tasks["task"].Status != Review || beforeLog == nil || beforeLog.Open != nil {
+		t.Fatal("the retry must wait in Review with timing paused")
+	}
+
+	socketDir, err := socketTestTemp("ade-answer-retry-")
+	must(t, err)
+	t.Cleanup(func() { _ = os.RemoveAll(socketDir) })
+	codex.socket, codex.version = filepath.Join(socketDir, "codex.sock"), "fixture"
+	var starts atomic.Int32
+	serveCodexFixture(t, codex.socket, func(message rpcMessage) string {
+		switch message.Method {
+		case "account/read":
+			return `{"account":{"type":"chatgpt"}}`
+		case "account/rateLimits/read":
+			return `{"rateLimits":{"primary":{"usedPercent":0}}}`
+		case "thread/read", "thread/resume":
+			return `{"thread":{"id":"thread","status":{"type":"idle"},"turns":[{"id":"retry-work","status":"completed","items":[{"type":"agentMessage","text":"[[dashboard:needs-input]]\nCan I continue?"}]}]}}`
+		case "turn/start":
+			starts.Add(1)
+			// A poll refreshed the same pending question before the receipt arrived.
+			if err := store.Change(ctx, func(state *State) error {
+				state.Sessions["codex:thread"].Updated++
+				return nil
+			}); err != nil {
+				t.Error(err)
+			}
+			return `{"turn":{"id":"answer-work","status":"inProgress"}}`
+		}
+		return "{}"
+	})
+	engine := NewEngine(store, ProviderConfig{})
+	engine.providers[CodexAgent] = codex
+	must(t, engine.Reply(ctx, "task", Reply{RequestID: input.requestID("thread"), Text: "Continue."}))
+	codex.event(client, rpcMessage{Method: "turn/started", Params: json.RawMessage(`{"threadId":"thread","turn":{"id":"unconfirmed-turn"}}`)})
+	after := readState(t, store)
+	session, run := after.Sessions["codex:thread"], after.Runs["attempt"]
+	log := run.ActiveTime[workerTime]
+	if starts.Load() != 1 || after.Tasks["task"].Status != InProgress || session.TurnID != "answer-work" || session.Input.pending() ||
+		log == nil || log.Open == nil || log.Open.Start < finish || !reflect.DeepEqual(log.Intervals, beforeLog.Intervals) ||
+		run.WorkTimeSince != before.Runs["attempt"].WorkTimeSince {
+		t.Fatalf("answer receipt left card=%s turn=%q pending=%t timing=%+v", after.Tasks["task"].Status, session.TurnID, session.Input.pending(), log)
+	}
+}
 
 func TestManagedCodexQuestionsStayWithOriginalRun(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)

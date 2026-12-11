@@ -393,6 +393,17 @@ func (item codexTimingItem) canRequireApproval() bool {
 	return item.Type == "commandExecution" || item.Type == "fileChange"
 }
 
+func (item codexTimingItem) declinedApproval() bool {
+	return item.canRequireApproval() && item.Status == "declined"
+}
+
+func (saved nativeTurnTiming) hasDeclinedApproval(observed map[string]bool) bool {
+	return slices.ContainsFunc(saved.items, func(raw json.RawMessage) bool {
+		item := readCodexTimingItem(raw)
+		return item.declinedApproval() && !observed[item.ID]
+	})
+}
+
 func (saved nativeTurnTiming) pendingApprovalItem() string {
 	if saved.completion != "" {
 		return ""
@@ -525,6 +536,7 @@ func (c *Codex) threadSession(thread codexThread, known Session) Session {
 		last := thread.Turns[len(thread.Turns)-1]
 		finished := last.finished()
 		if result.Managed && result.Owned {
+			result.activeTime.fromSavedThread = true
 			result.activeTime.addSavedTurnTimes(thread.Turns)
 		}
 		if finished && result.Managed && result.Owned && thread.Status.Type != "active" && result.taskStatus() != SessionWaiting &&
@@ -660,27 +672,65 @@ func (c *Codex) pendingActiveTimeReads(ctx context.Context, observed []Session) 
 		return nil
 	}
 	pending := make(map[string]bool)
+	live := make(map[string]Session)
 	advanced := make(map[string]string)
 	for _, session := range observed {
 		key := sessionKey(session.Agent, session.ID)
 		previous := state.Sessions[key]
 		waiting := session.Status == SessionWaiting
-		if session.Managed && session.Owned && (session.taskStatus() == SessionActive || waiting) && session.TurnID != "" &&
-			previous != nil && session.TurnID == previous.TurnID &&
+		if !session.Managed || !session.Owned || (session.taskStatus() != SessionActive && !waiting) {
+			continue
+		}
+		live[key] = session
+		if session.TurnID != "" && previous != nil && session.TurnID == previous.TurnID &&
 			(session.Updated > previous.Updated || (waiting && previous.Status != SessionWaiting)) {
 			advanced[key] = session.TurnID
 		}
 	}
-	for _, run := range state.Runs {
-		for _, log := range run.ActiveTime {
-			// thread/list can advance without identifying the new turn.
-			if turn := advanced[log.Session]; log.Open != nil && turn != "" && turn == log.Turn {
-				pending[state.Sessions[log.Session].ID] = true
+	addSession := func(key string) {
+		if session := state.Sessions[key]; session != nil && session.Agent == CodexAgent && session.Managed && session.Owned {
+			pending[session.ID] = true
+		}
+	}
+	addPendingReads := func(log *activeTimeLog) {
+		// A header can miss a turn change or an approval outcome while the transcript read is deferred.
+		if session := live[log.Session]; log.Open != nil && log.Turn != "" && session.TurnID == log.Turn {
+			if advanced[log.Session] == log.Turn || log.approvalBoundary() < log.Open.End {
+				addSession(log.Session)
 			}
-			for _, bounds := range log.Native {
-				if session := state.Sessions[bounds.Session]; session != nil && session.Agent == CodexAgent && session.Managed && session.Owned {
-					pending[session.ID] = true
+		}
+		for _, bounds := range log.Native {
+			addSession(bounds.Session)
+		}
+		// A terminal notification can include timestamps before saved approval outcomes.
+		for _, recovered := range log.RecoveredTurns {
+			if !recovered.ApprovalChecked {
+				addSession(recovered.Session)
+			}
+		}
+		for _, estimates := range log.NativeEndEstimates {
+			for _, estimate := range estimates {
+				if !estimate.ApprovalChecked {
+					addSession(estimate.Session)
 				}
+			}
+		}
+	}
+	for _, run := range state.Runs {
+		if !state.workTimeFrozen(run) {
+			key := sessionKey(run.Agent, run.SessionID)
+			task, session := state.Tasks[run.TaskKey], live[key]
+			if task != nil && task.RunID == run.ID && session.ID != "" && !run.Imported && run.WorkTimeSince > 0 &&
+				run.needsRetryTurnTime(task, state.Sessions[key], firstNonempty(session.activeTime.waitTurn, session.TurnID), session.activeTime) {
+				pending[session.ID] = true
+			}
+			for _, log := range run.ActiveTime {
+				addPendingReads(log)
+			}
+		}
+		for _, history := range run.ActiveTimeHistory {
+			for _, log := range history {
+				addPendingReads(log)
 			}
 		}
 	}
@@ -723,6 +773,7 @@ func (c *Codex) readInventoryTiming(ctx context.Context, client *rpcSocket, sess
 }
 
 func (session *Session) applyInventoryTiming(turns []codexTurn) {
+	session.activeTime.fromSavedThread = true
 	session.activeTime.addSavedTurnTimes(turns)
 	if session.TurnID == "" || (session.taskStatus() != SessionActive && session.Status != SessionWaiting) {
 		return

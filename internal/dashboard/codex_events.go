@@ -20,6 +20,7 @@ type codexActivityEvents struct {
 	FinishedTurns map[string]bool `json:"finishedTurns,omitempty"`
 	ResolvedItems map[string]bool `json:"resolvedItems,omitempty"`
 	ObservedTurns map[string]bool `json:"observedTurns,omitempty"`
+	WaitTurns     map[string]bool `json:"waitTurns,omitempty"`
 	LastWaitAt    int64           `json:"lastWaitAt,omitempty"`
 	LastWaitTurn  string          `json:"lastWaitTurn,omitempty"`
 }
@@ -151,7 +152,7 @@ func (c *Codex) event(client *rpcSocket, message rpcMessage) {
 		}
 	}
 	if (started || completed || (request && (eventTurn != "" || event.ItemID != ""))) &&
-		c.replayedActivityEvent(event.ThreadID, eventTurn, event.ItemID, started, completed || request) {
+		c.replayedActivityEvent(event.ThreadID, eventTurn, event.ItemID, started, completed || request, observed) {
 		if observed.hasSavedNativeTime() {
 			observed.timestampsOnly = true
 			c.persistWorkerObservation(event.ThreadID, observed, nil)
@@ -343,11 +344,7 @@ func (c *Codex) persistWorkerObservation(threadID string, timing activeTimeObser
 	}
 }
 
-func (c *Codex) recordWorkerState(ctx context.Context, threadID string, update func(*Session)) error {
-	return c.recordWorkerObservation(ctx, threadID, activeTimeObservation{at: nowMillis()}, update)
-}
-
-func (c *Codex) replayedActivityEvent(threadID, turnID, itemID string, started, requireCurrentTurn bool) bool {
+func (c *Codex) replayedActivityEvent(threadID, turnID, itemID string, started, requireCurrentTurn bool, timing activeTimeObservation) bool {
 	if c.store == nil {
 		return false
 	}
@@ -362,9 +359,16 @@ func (c *Codex) replayedActivityEvent(threadID, turnID, itemID string, started, 
 		return false
 	}
 	live := session.Status == SessionActive || session.Status == SessionWaiting
-	return session.turnFinished(turnID) || session.supersededTurn(turnID) || session.activityEvents().ResolvedItems[itemID] ||
+	if session.turnFinished(turnID) || session.supersededTurn(turnID) || session.activityEvents().ResolvedItems[itemID] ||
 		(started && turnID != "" && session.TurnID == turnID) ||
-		(requireCurrentTurn && turnID != "" && session.TurnID != "" && session.TurnID != turnID && live && !session.turnFinished(session.TurnID))
+		(requireCurrentTurn && turnID != "" && session.TurnID != "" && session.TurnID != turnID && live && !session.turnFinished(session.TurnID)) {
+		return true
+	}
+	if task, run := state.codexWorkTimeRun(threadID); session.Managed && session.Owned && run != nil {
+		return run.priorWorkTimeTurn(sessionKey(CodexAgent, threadID), turnID, timing) ||
+			(timing.nativeTurn != "" && run.needsRetryTurnTime(task, session, turnID, timing))
+	}
+	return false
 }
 
 func (c *Codex) recordWorkerObservation(ctx context.Context, threadID string, timing activeTimeObservation, update func(*Session)) error {
@@ -377,6 +381,9 @@ func (c *Codex) recordWorkerObservation(ctx context.Context, threadID string, ti
 			return nil
 		}
 		if timing.timestampsOnly {
+			if _, run := state.codexWorkTimeRun(threadID); run != nil && run.priorWorkTimeTurn(sessionKey(CodexAgent, threadID), timing.nativeTurn, timing) {
+				session.rememberObservedTurn(timing.nativeTurn)
+			}
 			session.activeTime = timing
 			return nil
 		}

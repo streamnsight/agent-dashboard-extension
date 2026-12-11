@@ -268,7 +268,7 @@ func associateDelayedPrompt(state *State, current Session, projectID, taskID str
 	key := sessionKey(current.Agent, current.ID)
 	task := state.Tasks[projectTaskKey(projectID, taskID)]
 	outside := state.Tasks["external:"+key]
-	if task == nil || task.Source != "plan" || outside == nil {
+	if task == nil || task.Source != "plan" || outside == nil || at < task.WorkTimeSince {
 		return false, nil
 	}
 	linked, discovered := state.Runs[task.RunID], state.Runs[outside.RunID]
@@ -388,7 +388,8 @@ func recordObservation(state *State, session Session, projectID string) error {
 	var task *Task
 	if projectID != "" && taskID != "" {
 		candidate := state.Tasks[projectTaskKey(projectID, taskID)]
-		if candidate != nil && candidate.Status == TODO && candidate.RunID == "" && candidate.Published && len(prerequisites(*state, candidate)) == 0 {
+		if candidate != nil && candidate.Status == TODO && candidate.RunID == "" && candidate.Published &&
+			session.activeTime.at >= candidate.WorkTimeSince && len(prerequisites(*state, candidate)) == 0 {
 			task = candidate
 			for _, run := range state.Runs {
 				if run.TaskKey == task.Key && run.Agent == session.Agent && run.SessionID == session.ID {
@@ -411,7 +412,8 @@ func recordObservation(state *State, session Session, projectID string) error {
 		return err
 	}
 	run := &Run{ID: id, TaskKey: task.Key, SessionID: session.ID, Worktree: session.CWD, Agent: session.Agent,
-		Spec: task.Spec, Revision: task.Revision, Imported: true, ExplicitAssociation: explicit, Created: nowMillis(), Updated: nowMillis()}
+		Spec: task.Spec, Revision: task.Revision, Imported: true, ExplicitAssociation: explicit, Created: nowMillis(), Updated: nowMillis(),
+		WorkTimeSince: task.WorkTimeSince}
 	session.activeTime.runID = id
 	state.Runs[id], state.Sessions[key], task.RunID = run, &session, id
 	updateRunFromSession(state, task, run, session)
@@ -424,13 +426,46 @@ func newImportedFollowUp(state *State, task *Task, previous *Run) (*Run, error) 
 		return nil, err
 	}
 	run := &Run{ID: id, TaskKey: task.Key, Spec: task.Spec, Revision: task.Revision, Agent: previous.Agent,
-		SessionID: previous.SessionID, Worktree: previous.Worktree, Imported: true, Created: nowMillis()}
+		SessionID: previous.SessionID, Worktree: previous.Worktree, Imported: true, Created: nowMillis(), WorkTimeSince: task.WorkTimeSince}
 	resetTask(task)
 	state.Runs[id], task.RunID = run, id
 	return run, nil
 }
 
 func observeRun(state *State, task *Task, run *Run, session Session, projectID string, explicit bool) error {
+	key := sessionKey(session.Agent, session.ID)
+	previous := state.Sessions[key]
+	if run.Agent == CodexAgent && !run.Imported && run.WorkTimeSince > 0 {
+		timing := session.activeTime
+		turn := firstNonempty(timing.nativeTurn, timing.waitTurn, session.TurnID)
+		status := session.taskStatus()
+		// Inventory can report an active thread before it identifies the new turn.
+		finished := task.Status == TODO && status == SessionActive && session.turnFinished(turn)
+		prior := run.priorWorkTimeTurn(key, turn, timing)
+		// A new retry turn needs a start receipt, a saved boundary, or saved
+		// turn order that ties it to work already recorded in this cycle.
+		unconfirmed := status != SessionUnknown && status != SessionIdle && run.needsRetryTurnTime(task, previous, turn, timing)
+		if finished || prior || unconfirmed {
+			if previous != nil {
+				if finished || prior {
+					previous.rememberObservedTurn(turn)
+				}
+				if unconfirmed && !prior && status == SessionWaiting {
+					// Keep the wait boundary while the turn's cycle is uncertain.
+					previous.rememberWaitBoundary(timing.at, turn)
+				}
+				if timing.hasSavedNativeTime() {
+					timing.timestampsOnly = true
+					previous.activeTime = timing
+				}
+			}
+			return nil
+		}
+	}
+	if run.canRecoverSavedFollowUps(task, previous) || (previous != nil && task.Status == TODO && task.WorkTimeSince == run.WorkTimeSince &&
+		run.Phase == phaseStarting && run.StartRequested) {
+		run.recordCompletedFollowUps(key, previous, &session)
+	}
 	if run.Imported && task.Source == "imported" && task.ProjectID == "" {
 		task.ProjectID = projectID
 	}
@@ -446,7 +481,6 @@ func observeRun(state *State, task *Task, run *Run, session Session, projectID s
 	}
 	session.Managed = !run.Imported
 	session.Owned = !run.Imported && session.Agent == CodexAgent
-	key := sessionKey(session.Agent, session.ID)
 	if run.SessionID != session.ID {
 		previousKey := sessionKey(run.Agent, run.SessionID)
 		if run.Agent == ClaudeAgent && run.SessionID != "" && run.SessionID == session.Token {

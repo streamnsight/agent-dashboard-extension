@@ -4,6 +4,7 @@
 package dashboard
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -647,6 +648,853 @@ func TestActiveTimeWaitResumeRestartAndProjectScope(t *testing.T) {
 	}
 }
 
+func TestActiveTimeResetsOnPublishedRevision(t *testing.T) {
+	ctx := context.Background()
+	store, root := testStore(t)
+	project := registerTestProject(t, store, filepath.Join(root, "app"), CodexAgent)
+	key := projectTaskKey(project.ID, "APP-01")
+	plan := filepath.Join(project.Path, "PLAN.md")
+	write(t, plan, "## Tasks\n"+taskMarkdown("APP-01", "none", CodexAgent))
+	publishTestPlan(t, store, project)
+	base := nowMillis() - 20_000
+	original := activeInterval{Start: base, End: base + 7_000}
+	must(t, store.Change(ctx, func(state *State) error {
+		task := state.Tasks[key]
+		run := &Run{ID: "old", TaskKey: key, Agent: CodexAgent, SessionID: "old-thread", Spec: task.Spec, Phase: phaseReview,
+			ActiveTime: map[string]*activeTimeLog{workerTime: {
+				Intervals: []activeInterval{original}, Session: "codex:old-thread", Observed: original.End,
+				Native: map[string]*nativeTimeBoundaries{"old-turn": {Session: "codex:old-thread", EndInterval: 1}},
+			}}}
+		state.Runs[run.ID], task.RunID, task.Status = run, run.ID, Review
+		state.Sessions["codex:old-thread"] = &Session{ID: "old-thread", Agent: CodexAgent, Managed: true, Owned: true, Status: SessionDone}
+		recordAcceptedResult(task, run, nil, "", "Verified work", "")
+		return nil
+	}))
+	replay := func() {
+		t.Helper()
+		codex := NewEngine(store, ProviderConfig{}).providers[CodexAgent].(*Codex)
+		must(t, codex.recordWorkerObservation(ctx, "old-thread", activeTimeObservation{
+			at: nowMillis(), nativeTurn: "old-turn", end: base + 4_000, timestampsOnly: true,
+		}, nil))
+		state := readState(t, store)
+		observed := []Session{*state.Sessions["codex:old-thread"]}
+		if pending := codex.pendingActiveTimeReads(ctx, observed)["old-thread"]; pending != (state.Tasks[key].Status == TODO) {
+			t.Fatalf("saved read scheduled = %t for card in %s", pending, state.Tasks[key].Status)
+		}
+	}
+	replay()
+	if state := readState(t, store); state.Tasks[key].Status != Done || state.Runs["old"].ActiveTime[workerTime].Intervals[0] != original {
+		t.Fatal("a late saved stop changed the Done total")
+	}
+	write(t, plan, "## Tasks\n"+taskMarkdown("APP-01", "none", ClaudeAgent))
+	publishTestPlan(t, store, project)
+	queued := readState(t, store).Tasks[key]
+	if queued.Status != TODO || queued.RunID != "" || queued.WorkTimeSince == 0 {
+		t.Fatalf("publishing a new definition did not reset work time: %+v", queued)
+	}
+	writeActiveTimeHook(t, store, HookEvent{Event: "UserPromptSubmit", SessionID: "late-thread", CWD: project.Path,
+		Timestamp: queued.WorkTimeSince - 1, Prompt: "Dashboard task APP-01\nOld work"})
+	NewEngine(store, ProviderConfig{}).readHooks(ctx)
+	if current := readState(t, store).Tasks[key]; current.Status != TODO || current.RunID != "" {
+		t.Fatalf("a delayed task marker claimed the new definition: %+v", current)
+	}
+	must(t, store.Close())
+	reopened, err := OpenStore(store.dataDir)
+	must(t, err)
+	t.Cleanup(func() { _ = reopened.Close() })
+	store = reopened
+	engine := NewEngine(store, ProviderConfig{})
+	start := queued.WorkTimeSince + 1_000
+	must(t, store.Change(ctx, func(state *State) error {
+		task := state.Tasks[key]
+		run, err := engine.prepareClaim(state, task)
+		if err != nil {
+			return err
+		}
+		task.RunID, run.Phase, run.SessionID = run.ID, phaseStarting, "new-thread"
+		return recordObservation(state, Session{ID: run.SessionID, Agent: run.Agent, Status: SessionActive, Updated: start,
+			activeTime: activeTimeObservation{at: start}}, project.ID)
+	}))
+	must(t, engine.applySnapshot(ctx, providerSnapshot{agent: ClaudeAgent, sessions: []Session{
+		{ID: "new-thread", Agent: ClaudeAgent, Status: SessionDone, Updated: start + 3_000,
+			activeTime: activeTimeObservation{at: start + 3_000}},
+	}}))
+	replay()
+	for _, scope := range []string{"", project.ID} {
+		board, err := engine.Board(ctx, scope)
+		must(t, err)
+		task := board.Tasks[key]
+		current, previous := board.Runs[task.RunID], board.Runs["old"]
+		if task.WorkTimeSince != queued.WorkTimeSince || current.WorkTimeSince != task.WorkTimeSince || previous.WorkTimeSince == task.WorkTimeSince {
+			t.Fatalf("board %q lost the timing cycle across restart: %+v", scope, task)
+		}
+		if current.TaskKey != key || !reflect.DeepEqual(current.ActiveTime[workerTime].Intervals, []activeInterval{{start, start + 3_000}}) ||
+			!reflect.DeepEqual(previous.ActiveTime[workerTime].Intervals, []activeInterval{{base, base + 4_000}}) {
+			t.Fatalf("board %q did not keep the two cycles' intervals separate: %+v / %+v", scope, current.ActiveTime, previous.ActiveTime)
+		}
+	}
+}
+
+func TestActiveTimeQuotaRetryReusesRunWithFreshTiming(t *testing.T) {
+	ctx := context.Background()
+	store, createProvider, _ := activeTimeCodexFixture(t)
+	codex := createProvider()
+	observe := func(turn, status, reason string, at, start, end int64) {
+		t.Helper()
+		must(t, codex.recordWorkerObservation(ctx, "thread", activeTimeObservation{at: at, start: start, end: end, nativeTurn: turn}, func(session *Session) {
+			session.TurnID, session.Status, session.Reason = turn, status, reason
+			if end != 0 {
+				session.rememberActivityEvent(turn, "")
+			}
+		}))
+	}
+	base := nowMillis() - 20_000
+	observe("first", SessionActive, "", base+2_000, base+1_000, 0)
+	must(t, store.Change(ctx, func(state *State) error {
+		state.Runs["attempt"].ProjectReviews = []projectReview{{NativeTurn: "earlier-review", RunUpdated: base}}
+		return nil
+	}))
+	observe("first", SessionFailed, "Usage limit reached", base+8_000, base+1_000, base+6_000)
+	state := readState(t, store)
+	queued, run := state.Tasks["task"], state.Runs["attempt"]
+	if queued.Status != TODO || queued.WorkTimeSince == 0 || queued.RunID != run.ID || run.WorkTimeSince != queued.WorkTimeSince ||
+		run.Phase != phaseSetup || len(run.ActiveTime) != 0 || len(run.ActiveTimeHistory) != 1 {
+		t.Fatalf("the quota hold did not reset timing on the reusable run: %+v, %+v", queued, run)
+	}
+	history := run.ActiveTimeHistory[0][workerTime]
+	if !reflect.DeepEqual(history.Intervals, []activeInterval{{base + 1_000, base + 6_000}}) || history.Incomplete ||
+		!run.ActiveTimeHistory[0][reviewerTime].Incomplete {
+		t.Fatalf("the earlier attempt lost its saved timing: %+v", history)
+	}
+	must(t, store.Close())
+	reopened, err := OpenStore(store.dataDir)
+	must(t, err)
+	t.Cleanup(func() { _ = reopened.Close() })
+	codex.store = reopened
+	start := queued.WorkTimeSince + 1_000
+	observe("retry", SessionActive, "", start+1_000, start, 0)
+	for range 2 {
+		must(t, codex.recordWorkerObservation(ctx, "thread", activeTimeObservation{
+			at: start + 2_000, nativeTurn: "first", end: base + 5_000, timestampsOnly: true,
+		}, nil))
+	}
+	observe("retry", SessionDone, "", start+6_000, start, start+4_000)
+	state = readState(t, reopened)
+	run = state.Runs[queued.RunID]
+	if state.Tasks["task"].Status != Review || state.Tasks["task"].WorkTimeSince != queued.WorkTimeSince || run.SessionID != "thread" || run.ActiveTime[reviewerTime] != nil ||
+		!reflect.DeepEqual(run.ActiveTime[workerTime].Intervals, []activeInterval{{start, start + 4_000}}) ||
+		!reflect.DeepEqual(run.ActiveTimeHistory[0][workerTime], history) {
+		t.Fatalf("replayed activity altered the new cycle or archived attempt: %+v", run)
+	}
+}
+
+func quotaTimingFixture(t *testing.T) (*Store, *Codex, *rpcSocket, int64) {
+	t.Helper()
+	ctx := context.Background()
+	store, createProvider, client := activeTimeCodexFixture(t)
+	codex := createProvider()
+	base := (time.Now().Unix() - 60) * 1_000
+	must(t, codex.recordWorkerObservation(ctx, "thread", activeTimeObservation{at: base + 2_000}, func(session *Session) {
+		session.TurnID, session.Status = "quota-turn", SessionActive
+	}))
+	must(t, codex.recordWorkerObservation(ctx, "thread", activeTimeObservation{
+		at: base + 20_000, nativeTurn: "quota-turn", nativeCompletion: "failed",
+	}, func(session *Session) {
+		session.Status, session.Reason = SessionFailed, "Usage limit reached"
+		session.rememberActivityEvent("quota-turn", "")
+	}))
+	return store, codex, client, base
+}
+
+func TestActiveTimeQuotaRetryRecognizesOrderedFollowUp(t *testing.T) {
+	ctx := context.Background()
+	store, codex, _, old := quotaTimingFixture(t)
+	engine := NewEngine(store, ProviderConfig{})
+	cycle := readState(t, store).Tasks["task"].WorkTimeSince
+	start := (cycle/1_000 + 1) * 1_000
+	oldTurn := codexTurn{ID: "quota-turn", Status: "failed", StartedAt: old/1_000 + 2, CompletedAt: old/1_000 + 5}
+	poll := func(at int64, status string, turns ...codexTurn) {
+		t.Helper()
+		thread := codexThread{ID: "thread", UpdatedAt: at / 1_000, Turns: turns}
+		thread.Status.Type = status
+		observed := codex.threadSession(thread, *readState(t, store).Sessions["codex:thread"])
+		observed.activeTime.at = at
+		must(t, engine.applySnapshot(ctx, providerSnapshot{agent: CodexAgent, sessions: []Session{observed}}))
+	}
+	poll(start, "active", oldTurn, codexTurn{ID: "unconfirmed", Status: "inProgress"})
+	state := readState(t, store)
+	if state.Tasks["task"].Status != TODO || len(state.Runs["attempt"].ActiveTime) != 0 {
+		t.Fatal("an untimed turn following archived work opened the queued retry")
+	}
+
+	end := start + 4_000
+	retry := codexTurn{ID: "retry", StartedAt: start / 1_000, Status: "inProgress"}
+	poll(start+500, "active", oldTurn, retry)
+	retry.Status, retry.CompletedAt = "completed", end/1_000
+	poll(end+500, "idle", oldTurn, retry)
+	if task := readState(t, store).Tasks["task"]; task.Status != Review {
+		t.Fatalf("the completed retry should be in Review, got %s", task.Status)
+	}
+
+	first := start + 10_000
+	followUp := codexTurn{ID: "follow-up", Status: "inProgress"}
+	poll(first, "active", oldTurn, retry, followUp)
+	poll(first+5_000, "active", oldTurn, retry, followUp)
+	state = readState(t, store)
+	task, log := state.Tasks["task"], state.Runs["attempt"].ActiveTime[workerTime]
+	if task.Status != InProgress || task.WorkTimeSince != cycle || log.Turn != followUp.ID ||
+		!reflect.DeepEqual(log.Open, &activeInterval{first, first + 5_000}) ||
+		!reflect.DeepEqual(log.Intervals, []activeInterval{{start, end}}) {
+		t.Fatalf("the confirmed follow-up should resume the same cycle: card %s, timing %+v", task.Status, log)
+	}
+
+	stop := first + 7_000
+	followUp.Status = "completed"
+	poll(stop, "idle", oldTurn, retry, followUp)
+	must(t, store.Close())
+	reopened, err := OpenStore(store.dataDir)
+	must(t, err)
+	t.Cleanup(func() { _ = reopened.Close() })
+	state = readState(t, reopened)
+	task, log = state.Tasks["task"], state.Runs["attempt"].ActiveTime[workerTime]
+	if task.Status != Review || task.WorkTimeSince != cycle || log.Open != nil ||
+		!reflect.DeepEqual(log.Intervals, []activeInterval{{start, end}, {first, stop}}) {
+		t.Fatalf("completion and restart should preserve 11s in the same cycle: card %s, timing %+v", task.Status, log)
+	}
+}
+
+func TestActiveTimeQuotaRetryRecordsFastFollowUp(t *testing.T) {
+	for _, scenario := range []struct {
+		name                                            string
+		inventory, priorCycle, approvalWait, lateBounds bool
+		firstCycle, multiple, latestSeen, twoWaits      bool
+	}{
+		{name: "completed notification"},
+		{name: "prior cycle notification", priorCycle: true},
+		{name: "approval wait before notification", approvalWait: true},
+		{name: "saved completion after restart", inventory: true},
+		{name: "saved completion from prior cycle", inventory: true, priorCycle: true},
+		{name: "saved completion with persisted wait", inventory: true, approvalWait: true},
+		{name: "saved boundaries arrive after completion", inventory: true, lateBounds: true},
+		{name: "saved completion in first cycle", inventory: true, firstCycle: true},
+		{name: "multiple saved completions", inventory: true, multiple: true},
+		{name: "intermediate completion after latest notification", inventory: true, multiple: true, latestSeen: true},
+		{name: "multiple completions with recorded waits", inventory: true, multiple: true, approvalWait: true, twoWaits: true},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			ctx := context.Background()
+			var store *Store
+			var codex *Codex
+			var client *rpcSocket
+			var cycle, old int64
+			base := (time.Now().Unix() - 30) * 1_000
+			if scenario.firstCycle {
+				var makeProvider func() *Codex
+				store, makeProvider, client = activeTimeCodexFixture(t)
+				codex = makeProvider()
+			} else {
+				store, codex, client, old = quotaTimingFixture(t)
+				cycle = old + 30_000
+				base = cycle
+				must(t, store.Change(ctx, func(state *State) error {
+					state.Tasks["task"].WorkTimeSince = cycle
+					state.Runs["attempt"].WorkTimeSince = cycle
+					return nil
+				}))
+			}
+			start, end := base+1_000, base+5_000
+			must(t, codex.recordWorkerObservation(ctx, "thread", activeTimeObservation{
+				at: start + 500, start: start, nativeTurn: "retry",
+			}, func(session *Session) {
+				session.TurnID, session.Status = "retry", SessionActive
+			}))
+			must(t, codex.recordWorkerObservation(ctx, "thread", activeTimeObservation{
+				at: end + 500, end: end, nativeTurn: "retry", nativeCompletion: "completed",
+			}, func(session *Session) {
+				session.Status = SessionDone
+				session.rememberActivityEvent("retry", "")
+			}))
+
+			notify := func(method string, turn codexTurn) {
+				t.Helper()
+				params, err := json.Marshal(map[string]any{"threadId": "thread", "turn": turn})
+				must(t, err)
+				codex.event(client, rpcMessage{Method: method, Params: params})
+			}
+			follow := codexTurn{ID: "follow-up", Status: "inProgress"}
+			state := readState(t, store)
+			if !scenario.firstCycle {
+				notify("turn/started", follow)
+				state = readState(t, store)
+				if state.Tasks["task"].Status != Review || state.Sessions["codex:thread"].TurnID != "retry" {
+					t.Fatal("the untimed start should wait for evidence of its cycle")
+				}
+			}
+			followStart := end + 3_000
+			if scenario.priorCycle {
+				followStart = old + 6_000
+			}
+			if scenario.approvalWait {
+				codex.event(client, rpcMessage{Method: "item/commandExecution/requestApproval", ID: json.RawMessage(`1`),
+					Params: json.RawMessage(`{"threadId":"thread","turnId":"follow-up","itemId":"command","command":"pwd"}`)})
+			}
+			follow.Status, follow.StartedAt, follow.CompletedAt = "completed", followStart/1_000, followStart/1_000+2
+			later := codexTurn{ID: "later", Status: "completed", StartedAt: follow.CompletedAt + 2, CompletedAt: follow.CompletedAt + 5}
+			if scenario.latestSeen {
+				notify("turn/completed", later)
+			}
+			if scenario.twoWaits {
+				codex.event(client, rpcMessage{Method: "item/commandExecution/requestApproval", ID: json.RawMessage(`2`),
+					Params: json.RawMessage(`{"threadId":"thread","turnId":"later","itemId":"later-command","command":"pwd"}`)})
+				if got := readState(t, store).Sessions["codex:thread"].activityEvents().LastWaitTurn; got != later.ID {
+					t.Fatalf("the latest wait should identify %q, got %q", later.ID, got)
+				}
+			}
+			if !scenario.inventory {
+				notify("turn/completed", follow)
+				notify("turn/completed", follow)
+			}
+
+			must(t, store.Close())
+			reopened, err := OpenStore(store.dataDir)
+			must(t, err)
+			t.Cleanup(func() { _ = reopened.Close() })
+			engine := NewEngine(reopened, ProviderConfig{})
+			codex = engine.providers[CodexAgent].(*Codex)
+			if scenario.inventory {
+				retry := codexTurn{ID: "retry", Status: "completed", StartedAt: start / 1_000, CompletedAt: end / 1_000}
+				poll := func(followUps ...codexTurn) {
+					t.Helper()
+					known := *readState(t, reopened).Sessions["codex:thread"]
+					thread := codexThread{ID: known.ID, UpdatedAt: later.CompletedAt + 1, Turns: append([]codexTurn{retry}, followUps...)}
+					thread.Status.Type = "idle"
+					session := codex.threadSession(thread, known)
+					must(t, engine.applySnapshot(ctx, providerSnapshot{agent: CodexAgent, sessions: []Session{session}}))
+				}
+				if scenario.lateBounds {
+					poll(codexTurn{ID: follow.ID, Status: follow.Status})
+					if got := readState(t, reopened).Sessions["codex:thread"].TurnID; got != follow.ID {
+						t.Fatalf("inventory should identify the finished turn before its timestamps, got %q", got)
+					}
+				}
+				followUps := []codexTurn{follow}
+				if scenario.multiple {
+					followUps = append(followUps, later)
+				}
+				poll(followUps...)
+				poll(followUps...)
+				if scenario.multiple && !scenario.approvalWait {
+					delayed := follow
+					delayed.Status = "inProgress"
+					notify("turn/started", delayed)
+					notify("turn/completed", follow)
+				}
+			} else {
+				notify("turn/completed", follow)
+			}
+			state = readState(t, reopened)
+			task, log := state.Tasks["task"], state.Runs["attempt"].ActiveTime[workerTime]
+			want := []activeInterval{{start, end}}
+			if !scenario.priorCycle && !scenario.approvalWait {
+				want = append(want, activeInterval{followStart, followStart + 2_000})
+			}
+			if scenario.multiple && !scenario.twoWaits {
+				want = append(want, activeInterval{later.StartedAt * 1_000, later.CompletedAt * 1_000})
+			}
+			intervals := slices.Clone(log.Intervals)
+			slices.SortFunc(intervals, func(a, b activeInterval) int { return cmp.Compare(a.Start, b.Start) })
+			if task.Status != Review || task.WorkTimeSince != cycle || log.Open != nil ||
+				log.Incomplete != scenario.approvalWait || !reflect.DeepEqual(intervals, want) {
+				t.Fatalf("after duplicate completion and restart: card %s, timing %+v, want intervals %v", task.Status, log, want)
+			}
+		})
+	}
+}
+
+func TestActiveTimeQualifiesIncompleteSavedFollowUps(t *testing.T) {
+	for _, scenario := range []struct {
+		name, status                       string
+		noStart, noEnd, unmeasured, noWork bool
+	}{
+		{name: "failed with saved work", status: "failed"},
+		{name: "interrupted with saved work", status: "interrupted"},
+		{name: "failed without saved work", status: "failed", noWork: true},
+		{name: "missing start", noStart: true},
+		{name: "missing end", noEnd: true},
+		{name: "boundaries delivered separately across restart", noStart: true, noEnd: true},
+		{name: "other unmeasured activity remains incomplete", noStart: true, noEnd: true, unmeasured: true},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			ctx := context.Background()
+			store, base, poll := activeTimeInventoryFixture(t)
+			initial := codexTurn{ID: "initial", Status: "inProgress", StartedAt: base + 1}
+			poll(2, "active", initial)
+			initial.Status, initial.CompletedAt = "completed", base+5
+			poll(6, "idle", initial)
+			if scenario.unmeasured {
+				must(t, store.Change(ctx, func(state *State) error {
+					// Old stores may only have the aggregate incomplete flag.
+					state.Runs["attempt"].ActiveTime[workerTime].Incomplete = true
+					return nil
+				}))
+			}
+
+			follow := codexTurn{ID: "follow-up", Status: firstNonempty(scenario.status, "completed"), StartedAt: base + 8, CompletedAt: base + 10}
+			if !scenario.noWork {
+				follow.Items = []json.RawMessage{json.RawMessage(`{"id":"progress","type":"agentMessage","phase":"commentary","text":"Inspected the test results."}`)}
+			}
+			if scenario.noStart {
+				follow.StartedAt = 0
+			}
+			if scenario.noEnd {
+				follow.CompletedAt = 0
+			}
+			later := codexTurn{ID: "later", Status: "completed", StartedAt: base + 12, CompletedAt: base + 15}
+			engine := NewEngine(store, ProviderConfig{})
+			codex := engine.providers[CodexAgent].(*Codex)
+			thread := codexThread{ID: "thread", UpdatedAt: base + 16, Turns: []codexTurn{initial, follow, later}}
+			thread.Status.Type = "idle"
+			for range 2 {
+				known := readState(t, store).Sessions["codex:thread"]
+				session := codex.threadSession(thread, *known)
+				session.activeTime.at = thread.UpdatedAt * 1_000
+				must(t, engine.applySnapshot(ctx, providerSnapshot{agent: CodexAgent, sessions: []Session{session}}))
+			}
+
+			check := func(current *Store, want int64, incomplete bool) {
+				t.Helper()
+				state := readState(t, current)
+				log := state.Runs["attempt"].ActiveTime[workerTime]
+				var total int64
+				for _, span := range log.Intervals {
+					total += span.End - span.Start
+				}
+				if state.Tasks["task"].Status != Review || total != want || log.Incomplete != incomplete {
+					t.Fatalf("got %dms, incomplete=%t; want %dms, incomplete=%t", total, log.Incomplete, want, incomplete)
+				}
+			}
+			if !scenario.noStart && !scenario.noEnd {
+				want := int64(9_000)
+				if scenario.noWork {
+					want = 7_000
+				}
+				check(store, want, false)
+				return
+			}
+
+			check(store, 7_000, true)
+			deliver := func(current *Store, start, end int64) {
+				t.Helper()
+				codex := NewEngine(current, ProviderConfig{}).providers[CodexAgent].(*Codex)
+				must(t, codex.recordWorkerObservation(ctx, "thread", activeTimeObservation{
+					at: (base + 17) * 1_000, nativeTurn: follow.ID, start: start, end: end, timestampsOnly: true,
+				}, nil))
+			}
+			var start, end int64
+			if scenario.noStart {
+				start = (base + 8) * 1_000
+			}
+			if scenario.noEnd {
+				end = (base + 10) * 1_000
+			}
+			if scenario.noStart && scenario.noEnd {
+				deliver(store, 0, end)
+				check(store, 7_000, true)
+				end = 0
+			}
+			must(t, store.Close())
+			reopened, err := OpenStore(store.dataDir)
+			must(t, err)
+			t.Cleanup(func() { _ = reopened.Close() })
+			check(reopened, 7_000, true)
+			deliver(reopened, start, end)
+			deliver(reopened, start, end)
+			check(reopened, 9_000, scenario.unmeasured)
+		})
+	}
+}
+
+func TestActiveTimeRecoversSavedWorkAfterTerminalNotification(t *testing.T) {
+	for _, scenario := range []struct {
+		name, status               string
+		replay, missingEnd, noWork bool
+	}{
+		{name: "failed then inventory", status: "failed"},
+		{name: "interrupted then inventory", status: "interrupted"},
+		{name: "failed then native replay", status: "failed", replay: true},
+		{name: "interrupted with missing end", status: "interrupted", missingEnd: true},
+		{name: "failed without saved work", status: "failed", noWork: true},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			ctx := context.Background()
+			store, base, poll := activeTimeInventoryFixture(t)
+			initial := codexTurn{ID: "initial", Status: "inProgress", StartedAt: base + 1}
+			poll(2, "active", initial)
+			initial.Status, initial.CompletedAt = "completed", base+5
+			poll(6, "idle", initial)
+
+			client := &rpcSocket{done: make(chan struct{})}
+			notify := func(codex *Codex, turn codexTurn) {
+				t.Helper()
+				params, err := json.Marshal(map[string]any{"threadId": "thread", "turn": turn})
+				must(t, err)
+				codex.event(client, rpcMessage{Method: "turn/completed", Params: params})
+			}
+			follow := codexTurn{ID: "follow-up", Status: scenario.status}
+			notify(NewEngine(store, ProviderConfig{}).providers[CodexAgent].(*Codex), follow)
+			state := readState(t, store)
+			if state.Runs["attempt"].Phase != phaseUncertain || !state.Sessions["codex:thread"].turnFinished(follow.ID) {
+				t.Fatal("the terminal notification should leave the current attempt in Review")
+			}
+			must(t, store.Close())
+			reopened, err := OpenStore(store.dataDir)
+			must(t, err)
+			t.Cleanup(func() { _ = reopened.Close() })
+
+			if !scenario.noWork {
+				follow.Items = []json.RawMessage{json.RawMessage(`{"id":"progress","type":"agentMessage","phase":"commentary","text":"Inspected the timing boundaries."}`)}
+			}
+			follow.StartedAt = base + 8
+			if !scenario.missingEnd && !scenario.noWork {
+				follow.CompletedAt = base + 10
+			}
+			engine := NewEngine(reopened, ProviderConfig{})
+			codex := engine.providers[CodexAgent].(*Codex)
+			for range 2 {
+				if scenario.replay {
+					notify(codex, follow)
+					continue
+				}
+				known := readState(t, reopened).Sessions["codex:thread"]
+				thread := codexThread{ID: known.ID, UpdatedAt: base + 11, Turns: []codexTurn{initial, follow}}
+				thread.Status.Type = "idle"
+				session := codex.threadSession(thread, *known)
+				must(t, engine.applySnapshot(ctx, providerSnapshot{agent: CodexAgent, sessions: []Session{session}}))
+			}
+			state = readState(t, reopened)
+			run := state.Runs["attempt"]
+			log := run.ActiveTime[workerTime]
+			want := []activeInterval{{(base + 1) * 1_000, (base + 5) * 1_000}}
+			if !scenario.missingEnd && !scenario.noWork {
+				want = append(want, activeInterval{(base + 8) * 1_000, (base + 10) * 1_000})
+			}
+			if state.Tasks["task"].Status != Review || run.Phase != phaseUncertain || log.Incomplete != scenario.missingEnd ||
+				!reflect.DeepEqual(log.Intervals, want) {
+				t.Fatalf("saved evidence should update timing within the same review: phase=%s timing=%+v, want %v", run.Phase, log, want)
+			}
+		})
+	}
+}
+
+func TestActiveTimeRecoversFirstQuotaRetryAfterRestart(t *testing.T) {
+	for _, scenario := range []struct {
+		name, declinedItem              string
+		unmarked, unauthorized, earlier bool
+		later, missingEnd               bool
+		terminalFirst, lateDecline      bool
+		knownWait                       bool
+	}{
+		{name: "authorized saved launch"},
+		{name: "launch and follow-up completed offline", later: true},
+		{name: "authorized launch missing end", missingEnd: true},
+		{name: "terminal receipt before restart", terminalFirst: true},
+		{name: "saved declined command", declinedItem: "commandExecution"},
+		{name: "declined edit arrives after recovery", declinedItem: "fileChange", lateDecline: true, later: true},
+		{name: "declined command arrives with missing boundary", declinedItem: "commandExecution", lateDecline: true, missingEnd: true},
+		{name: "known wait without an initial timing log", knownWait: true},
+		{name: "unmarked turn", unmarked: true},
+		{name: "unauthorized launch", unauthorized: true},
+		{name: "late marker from the prior cycle", earlier: true},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			ctx := context.Background()
+			store, live, client, old := quotaTimingFixture(t)
+			queued := readState(t, store)
+			since := queued.Tasks["task"].WorkTimeSince
+			if scenario.terminalFirst {
+				// Use past timestamps for the notification, which takes a live receipt time.
+				since = old + 30_000
+			}
+			history := queued.Runs["attempt"].ActiveTimeHistory
+			must(t, store.Change(ctx, func(state *State) error {
+				run := state.Runs["attempt"]
+				run.Phase, run.StartRequested = phaseStarting, !scenario.unauthorized
+				state.Tasks["task"].WorkTimeSince, run.WorkTimeSince = since, since
+				if scenario.knownWait {
+					run.ActiveTimeMissing = map[string]bool{workerTime: true}
+				}
+				return nil
+			}))
+			start := (since/1_000 + 1) * 1_000
+			if scenario.earlier {
+				start = old + 2_000
+			}
+			end := start + 4_000
+			retry := codexTurn{ID: "retry", Status: "completed", StartedAt: start / 1_000, CompletedAt: end / 1_000}
+			if scenario.terminalFirst {
+				params, err := json.Marshal(map[string]any{"threadId": "thread", "turn": retry})
+				must(t, err)
+				live.event(client, rpcMessage{Method: "turn/completed", Params: params})
+				if state := readState(t, store); state.Tasks["task"].Status != Review || state.Runs["attempt"].ActiveTime[workerTime] != nil {
+					t.Fatal("the terminal receipt should reach Review before the launch marker arrives")
+				}
+			}
+			must(t, store.Close())
+			reopened, err := OpenStore(store.dataDir)
+			must(t, err)
+			t.Cleanup(func() { _ = reopened.Close() })
+			engine := NewEngine(reopened, ProviderConfig{})
+			engine.restoreWorkerStarts(ctx)
+			codex := engine.providers[CodexAgent].(*Codex)
+
+			if scenario.terminalFirst {
+				log := readState(t, reopened).Runs["attempt"].ActiveTime[workerTime]
+				if log == nil || !log.Incomplete || log.hasTimingEvidence() {
+					t.Fatalf("restart should leave a placeholder before saved work arrives: %+v", log)
+				}
+			}
+			if !scenario.unmarked {
+				marker := workerTurnMarker(queued.Runs["attempt"])
+				prompt, err := json.Marshal(map[string]any{"type": "userMessage",
+					"content": []map[string]string{{"type": "text", "text": marker + "\n\nRetry the task."}}})
+				must(t, err)
+				retry.Items = []json.RawMessage{prompt}
+			}
+			if scenario.missingEnd {
+				retry.CompletedAt = 0
+			}
+			var decline json.RawMessage
+			if scenario.declinedItem != "" {
+				decline = json.RawMessage(fmt.Sprintf(`{"id":"approval","type":%q,"status":"declined"}`, scenario.declinedItem))
+				if !scenario.lateDecline {
+					retry.Items = append(retry.Items, decline)
+				}
+			}
+			thread := codexThread{ID: "thread", UpdatedAt: end / 1_000, Turns: []codexTurn{retry}}
+			thread.Status.Type = "idle"
+			want := []activeInterval{{start, end}}
+			if scenario.later {
+				thread.Turns = append(thread.Turns, codexTurn{ID: "follow-up", Status: "completed", StartedAt: end/1_000 + 2, CompletedAt: end/1_000 + 5})
+				want = append(want, activeInterval{end + 2_000, end + 5_000})
+				thread.UpdatedAt += 5
+			}
+			poll := func(at int64) {
+				t.Helper()
+				known := readState(t, reopened).Sessions["codex:thread"]
+				observed := codex.threadSession(thread, *known)
+				observed.activeTime.at = at
+				must(t, engine.applySnapshot(ctx, providerSnapshot{agent: CodexAgent, sessions: []Session{observed}}))
+			}
+			at := thread.UpdatedAt * 1_000
+			poll(at + 1_000)
+			poll(at + 2_000)
+			if scenario.lateDecline {
+				log := readState(t, reopened).Runs["attempt"].ActiveTime[workerTime]
+				if log == nil || log.Incomplete != scenario.missingEnd {
+					t.Fatalf("unexpected timing before the approval outcome arrived: %+v", log)
+				}
+				must(t, reopened.Close())
+				reopened, err = OpenStore(store.dataDir)
+				must(t, err)
+				t.Cleanup(func() { _ = reopened.Close() })
+				engine = NewEngine(reopened, ProviderConfig{})
+				codex = engine.providers[CodexAgent].(*Codex)
+				thread.Turns[0].Items = append(thread.Turns[0].Items, decline)
+				thread.Turns[0].CompletedAt = end / 1_000
+				poll(at + 3_000)
+				poll(at + 4_000)
+			}
+			state := readState(t, reopened)
+			task, run := state.Tasks["task"], state.Runs["attempt"]
+			if task.WorkTimeSince != since || !reflect.DeepEqual(run.ActiveTimeHistory, history) {
+				t.Fatal("inventory changed the timing cycle or its archived history")
+			}
+			log := run.ActiveTime[workerTime]
+			if scenario.earlier || scenario.unauthorized || scenario.unmarked {
+				if log != nil || ((scenario.earlier || scenario.unauthorized) && task.Status != TODO) {
+					t.Fatalf("the saved turn cannot seed timing: card %s, timing %+v", task.Status, log)
+				}
+				return
+			}
+			if scenario.declinedItem != "" || scenario.knownWait {
+				var measured int64
+				if log != nil {
+					for _, span := range log.Intervals {
+						measured += span.End - span.Start
+					}
+				}
+				var expected int64
+				if scenario.later {
+					expected = 3_000
+				}
+				if task.Status != Review || log == nil || !log.Incomplete || measured != expected {
+					t.Fatalf("an unmeasured wait should retain %dms with incomplete timing, got card %s and timing %+v", expected, task.Status, log)
+				}
+				return
+			}
+			if scenario.missingEnd {
+				if log == nil || !log.Incomplete || len(log.Intervals) != 0 {
+					t.Fatalf("a missing end should leave recoverable incomplete timing: %+v", log)
+				}
+				must(t, codex.recordWorkerObservation(ctx, "thread", activeTimeObservation{
+					at: end + 3_000, nativeTurn: retry.ID, end: end, timestampsOnly: true,
+				}, nil))
+				log = readState(t, reopened).Runs["attempt"].ActiveTime[workerTime]
+			}
+			if task.Status != Review || log == nil || log.Open != nil || log.Incomplete || !reflect.DeepEqual(log.Intervals, want) {
+				t.Fatalf("saved retry should finish in Review with %v, got card %s and timing %+v", want, task.Status, log)
+			}
+		})
+	}
+}
+
+func TestActiveTimeQuotaRetryRejectsPriorCycleActivity(t *testing.T) {
+	for _, source := range []string{"start notification", "inventory", "completion during launch", "start with delayed timestamp"} {
+		t.Run(source, func(t *testing.T) {
+			ctx := context.Background()
+			store, codex, client, base := quotaTimingFixture(t)
+			engine := NewEngine(store, ProviderConfig{})
+			poll := func(turns ...codexTurn) {
+				t.Helper()
+				session := *readState(t, store).Sessions["codex:thread"]
+				thread := codexThread{ID: session.ID, Turns: turns}
+				thread.Status.Type = "active"
+				observed := codex.threadSession(thread, session)
+				must(t, engine.applySnapshot(ctx, providerSnapshot{agent: CodexAgent, sessions: []Session{observed}}))
+			}
+			start := func(turn string, seconds int64) {
+				t.Helper()
+				codex.event(client, rpcMessage{Method: "turn/started", Params: json.RawMessage(fmt.Sprintf(
+					`{"threadId":"thread","turn":{"id":%q,"startedAt":%d}}`, turn, seconds,
+				))})
+			}
+			wantPhase := phaseSetup
+			switch source {
+			case "start notification":
+				start("earlier-turn", base/1_000)
+			case "inventory":
+				poll(codexTurn{ID: "earlier-turn", Status: "inProgress", StartedAt: base / 1_000})
+			case "completion during launch":
+				wantPhase = phaseStarting
+				must(t, store.Change(ctx, func(state *State) error {
+					run := state.Runs["attempt"]
+					run.Phase, run.StartRequested = phaseStarting, true
+					return nil
+				}))
+				codex.event(client, rpcMessage{Method: "turn/completed", Params: json.RawMessage(fmt.Sprintf(
+					`{"threadId":"thread","turn":{"id":"earlier-turn","status":"completed","completedAt":%d}}`, base/1_000+6,
+				))})
+			case "start with delayed timestamp":
+				start("earlier-turn", 0)
+				poll()
+				state := readState(t, store)
+				if state.Tasks["task"].Status != TODO || len(state.Runs["attempt"].ActiveTime) != 0 {
+					t.Fatal("an unconfirmed turn opened the retry before its saved timestamp arrived")
+				}
+				codex.event(client, rpcMessage{Method: "turn/completed", Params: json.RawMessage(fmt.Sprintf(
+					`{"threadId":"thread","turn":{"id":"earlier-turn","status":"completed","startedAt":%d,"completedAt":%d}}`, base/1_000, base/1_000+6,
+				))})
+			}
+			start("earlier-turn", 0) // Replay without timing data.
+			poll()                   // Active inventory may carry the last known turn ID.
+			state := readState(t, store)
+			queued, run := state.Tasks["task"], state.Runs["attempt"]
+			if queued.Status != TODO || run.Phase != wantPhase || len(run.ActiveTime) != 0 || state.Sessions["codex:thread"].TurnID != "quota-turn" {
+				t.Fatalf("old activity changed the queued retry: card %s, phase %s, timing %+v", queued.Status, run.Phase, run.ActiveTime)
+			}
+			if source == "start with delayed timestamp" {
+				start("retry-turn", 0)
+				poll(codexTurn{ID: "retry-turn", Status: "inProgress", StartedAt: queued.WorkTimeSince / 1_000})
+			} else {
+				start("retry-turn", queued.WorkTimeSince/1_000)
+			}
+			start("unconfirmed-turn", 0)
+			state = readState(t, store)
+			log := state.Runs["attempt"].ActiveTime[workerTime]
+			if state.Tasks["task"].Status != InProgress || log == nil || log.Turn != "retry-turn" || log.Open == nil ||
+				log.Open.Start < queued.WorkTimeSince || len(log.Intervals) != 0 {
+				t.Fatalf("a valid retry in the reset's second did not start a new interval: %+v", log)
+			}
+		})
+	}
+}
+
+func TestActiveTimeQuotaHistoryUsesLateSavedBoundaries(t *testing.T) {
+	ctx := context.Background()
+	store, codex, _, base := quotaTimingFixture(t)
+	before := readState(t, store).Runs["attempt"].ActiveTimeHistory[0][workerTime]
+	if !reflect.DeepEqual(before.Intervals, []activeInterval{{base + 2_000, base + 20_000}}) || before.Native["quota-turn"] == nil {
+		t.Fatalf("quota reset lost the pending correction: %+v", before)
+	}
+	must(t, store.Close())
+	reopened, err := OpenStore(store.dataDir)
+	must(t, err)
+	t.Cleanup(func() { _ = reopened.Close() })
+	codex.store = reopened
+	// Delivery can be split or repeated. Reconcile both bounds on the archived turn.
+	for _, boundary := range []activeInterval{{End: base + 6_000}, {Start: base + 1_000}, {base + 1_000, base + 6_000}} {
+		must(t, codex.recordWorkerObservation(ctx, "thread", activeTimeObservation{
+			at: nowMillis(), nativeTurn: "quota-turn", start: boundary.Start, end: boundary.End, timestampsOnly: true,
+		}, nil))
+	}
+	state := readState(t, reopened)
+	run := state.Runs["attempt"]
+	history := run.ActiveTimeHistory[0][workerTime]
+	if state.Tasks["task"].Status != TODO || len(run.ActiveTime) != 0 || history.Incomplete || len(history.Native) != 0 ||
+		!reflect.DeepEqual(history.Intervals, []activeInterval{{base + 1_000, base + 6_000}}) {
+		t.Fatalf("saved boundaries did not resolve the archived interval: %+v; current = %+v", history, run.ActiveTime)
+	}
+}
+
+func TestActiveTimeQuotaHistoryUsesSavedInventory(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	store, codex, _, base := quotaTimingFixture(t)
+	must(t, store.Close())
+	reopened, err := OpenStore(store.dataDir)
+	must(t, err)
+	t.Cleanup(func() { _ = reopened.Close() })
+	codex.store = reopened
+	known := *readState(t, reopened).Sessions["codex:thread"]
+	listed := codexThread{ID: known.ID}
+	listed.Status.Type = "systemError"
+	saved := listed
+	saved.Turns = []codexTurn{{ID: "quota-turn", Status: "failed", StartedAt: base/1000 + 1, CompletedAt: base/1000 + 6}}
+	reply, err := json.Marshal(map[string]any{"thread": saved})
+	must(t, err)
+	socketDir, err := socketTestTemp("ade-quota-time-")
+	must(t, err)
+	t.Cleanup(func() { _ = os.RemoveAll(socketDir) })
+	codex.socket, codex.version = filepath.Join(socketDir, "codex.sock"), "fixture"
+	var reads atomic.Int32
+	serveCodexFixture(t, codex.socket, func(message rpcMessage) string {
+		if message.Method == "thread/read" {
+			reads.Add(1)
+			return string(reply)
+		}
+		return "{}"
+	})
+	client, err := codex.connected(ctx)
+	must(t, err)
+	defer client.conn.Close()
+	sessions := []Session{codex.threadSession(listed, known)}
+	pending := codex.pendingActiveTimeReads(ctx, sessions)
+	codex.readInventoryTiming(ctx, client, sessions, pending, map[string]Session{known.ID: known})
+	engine := NewEngine(reopened, ProviderConfig{})
+	must(t, engine.applySnapshot(ctx, providerSnapshot{agent: CodexAgent, sessions: sessions}))
+	state := readState(t, reopened)
+	run := state.Runs["attempt"]
+	archived := run.ActiveTimeHistory[0][workerTime]
+	if reads.Load() != 1 || len(archived.Native) != 0 || !reflect.DeepEqual(archived.Intervals, []activeInterval{{base + 1_000, base + 6_000}}) ||
+		state.Tasks["task"].Status != TODO || len(run.ActiveTime) != 0 {
+		t.Fatalf("inventory made %d saved reads; previous timing = %+v, current timing = %+v, card = %s",
+			reads.Load(), archived, run.ActiveTime, state.Tasks["task"].Status)
+	}
+	if codex.pendingActiveTimeReads(ctx, sessions)[known.ID] {
+		t.Fatal("confirmed archived boundaries still require a saved-thread read")
+	}
+}
+
 func TestActiveTimeMarksUnobservedResumeAfterWait(t *testing.T) {
 	const earlierCommand = `{"id":"earlier","type":"commandExecution","status":"completed","exitCode":0}`
 	const pendingCommand = `{"id":"approved","type":"commandExecution","status":"inProgress"}`
@@ -1200,6 +2048,122 @@ func TestActiveTimeLiveStatusDoesNotExtendItsSavedCompletedTurn(t *testing.T) {
 	}
 }
 
+func TestActiveTimeReconcilesSavedInventoryWhenLiveWorkCloses(t *testing.T) {
+	for _, scenario := range []struct {
+		name                                                                     string
+		follow, decline, lateDecline, liveDecline, nextWait, knownWait, thinPoll bool
+	}{
+		{name: "one detailed read includes a follow-up", follow: true},
+		{name: "untimed decline on completion", decline: true},
+		{name: "decline for the preceding turn", decline: true, follow: true},
+		{name: "decline arrives after thin poll, completion and restart", decline: true, lateDecline: true, thinPoll: true},
+		{name: "duplicate decline during the same live turn", decline: true, liveDecline: true},
+		{name: "live decline after metadata-only poll", decline: true, liveDecline: true, thinPoll: true},
+		{name: "decline discovered during a subsequent approval wait", decline: true, liveDecline: true, nextWait: true},
+		{name: "decline for an observed wait", decline: true, knownWait: true},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			ctx := context.Background()
+			store, base, observe := activeTimeInventoryFixture(t)
+			at := func(offset int64) int64 { return (base + offset) * 1_000 }
+			poll := func(seconds int64, status string, turns ...codexTurn) {
+				t.Helper()
+				engine := NewEngine(store, ProviderConfig{})
+				codex := engine.providers[CodexAgent].(*Codex)
+				known := readState(t, store).Sessions["codex:thread"]
+				thread := codexThread{ID: known.ID, UpdatedAt: base + seconds, Turns: turns}
+				thread.Status.Type = status
+				session := codex.threadSession(thread, *known)
+				session.activeTime.at = at(seconds)
+				must(t, engine.applySnapshot(ctx, providerSnapshot{agent: CodexAgent, sessions: []Session{session}}))
+			}
+			const decline = `{"id":"edit","type":"fileChange","status":"declined"}`
+			initial := codexTurn{ID: "initial", Status: "inProgress", StartedAt: base + 1}
+			observe(2, "active", initial)
+			if scenario.knownWait {
+				initial.Items = []json.RawMessage{json.RawMessage(`{"id":"edit","type":"fileChange","status":"inProgress"}`)}
+				observe(3, "active", initial, "waitingOnApproval")
+				initial.Items[0] = json.RawMessage(decline)
+			}
+			observe(4, "active", initial)
+			if scenario.thinPoll {
+				poll(10, "active")
+				codex := NewEngine(store, ProviderConfig{}).providers[CodexAgent].(*Codex)
+				session := *readState(t, store).Sessions["codex:thread"]
+				if !codex.pendingActiveTimeReads(ctx, []Session{session})[session.ID] {
+					t.Fatal("missing approval evidence should still request a detailed read when thread metadata stops advancing")
+				}
+			}
+			resume := int64(15)
+			if scenario.liveDecline {
+				initial.Items = []json.RawMessage{json.RawMessage(decline)}
+				if scenario.nextWait {
+					initial.Items = append(initial.Items, json.RawMessage(`{"id":"next-edit","type":"fileChange","status":"inProgress"}`))
+					observe(15, "active", initial, "waitingOnApproval")
+					resume = 16
+				}
+				observe(resume, "active", initial)
+				observe(17, "active", initial)
+				log := readState(t, store).Runs["attempt"].ActiveTime[workerTime]
+				want := []activeInterval{{at(1), at(4)}}
+				if !log.Incomplete || !reflect.DeepEqual(log.Intervals, want) || log.Open == nil || *log.Open != (activeInterval{at(resume), at(17)}) {
+					t.Fatalf("expected the saved decline to split live timing once: %+v", log)
+				}
+			}
+			initial.Status, initial.CompletedAt = "completed", base+19
+			if scenario.follow {
+				initial.CompletedAt = base + 5
+			}
+			if scenario.decline && !scenario.lateDecline {
+				initial.Items = []json.RawMessage{json.RawMessage(decline)}
+			}
+			turns := []codexTurn{initial}
+			if scenario.follow {
+				turns = append(turns, codexTurn{ID: "follow", Status: "completed", StartedAt: base + 8, CompletedAt: base + 11})
+			}
+			check := func(want []activeInterval, incomplete bool) {
+				t.Helper()
+				state := readState(t, store)
+				log := state.Runs["attempt"].ActiveTime[workerTime]
+				if state.Tasks["task"].Status != Review || log == nil || log.Open != nil || log.Incomplete != incomplete ||
+					!reflect.DeepEqual(log.Intervals, want) {
+					t.Fatalf("got timing %+v, want %v with incomplete=%t in Review", log, want, incomplete)
+				}
+			}
+
+			poll(20, "idle", turns...)
+			if scenario.lateDecline {
+				check([]activeInterval{{at(1), at(19)}}, false)
+				must(t, store.Close())
+				reopened, err := OpenStore(store.dataDir)
+				must(t, err)
+				t.Cleanup(func() { _ = reopened.Close() })
+				store = reopened
+				turns[0].Items = []json.RawMessage{json.RawMessage(decline)}
+				poll(21, "idle", turns...)
+				poll(22, "idle", turns...)
+			}
+			want := []activeInterval{{at(1), initial.CompletedAt * 1_000}}
+			incomplete := scenario.decline && !scenario.knownWait
+			if incomplete {
+				want[0].End = at(4)
+			}
+			if scenario.knownWait {
+				want = []activeInterval{{at(1), at(3)}, {at(4), at(19)}}
+			}
+			if scenario.liveDecline {
+				want = append(want, activeInterval{at(resume), at(19)})
+			}
+			if scenario.follow {
+				want = append(want, activeInterval{at(8), at(11)})
+			}
+			check(want, incomplete)
+			poll(23, "idle") // The next inventory read can omit the transcript.
+			check(want, incomplete)
+		})
+	}
+}
+
 func TestActiveTimeRefinesEarlierTurnsInSavedTranscript(t *testing.T) {
 	for _, scenario := range []string{"live transcript", "after restart", "stale status"} {
 		t.Run(scenario, func(t *testing.T) {
@@ -1404,16 +2368,183 @@ func TestActiveTimeRecoversSavedTranscriptDuringPollingAndDetails(t *testing.T) 
 	}
 }
 
+func TestActiveTimePollingChecksSavedApprovalAfterCompletion(t *testing.T) {
+	t.Run("current attempt", func(t *testing.T) { checkSavedApprovalAfterCompletion(t, false) })
+	t.Run("archived attempt after restart", func(t *testing.T) { checkSavedApprovalAfterCompletion(t, true) })
+}
+
+func TestActiveTimeBoardFreezesApprovalEvidence(t *testing.T) {
+	for _, scenario := range []struct {
+		name    string
+		checked bool
+		end     int64
+	}{
+		{name: "approval evidence pending", end: 4},
+		{name: "saved transcript checked", checked: true, end: 19},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			ctx := context.Background()
+			store, base, observe := activeTimeInventoryFixture(t)
+			project := registerTestProject(t, store, filepath.Join(t.TempDir(), "app"), CodexAgent)
+			must(t, store.Change(ctx, func(state *State) error {
+				state.Tasks["task"].ProjectID, state.Tasks["task"].Published = project.ID, true
+				return nil
+			}))
+			engine := NewEngine(store, ProviderConfig{})
+			codex := engine.providers[CodexAgent].(*Codex)
+			at := func(seconds int64) int64 { return (base + seconds) * 1_000 }
+			turn := codexTurn{ID: "work", Status: "inProgress", StartedAt: base + 1}
+			observe(2, "active", turn)
+			observe(4, "active", turn)
+			turn.Status, turn.CompletedAt = "completed", base+19
+			must(t, codex.recordWorkerObservation(ctx, "thread", activeTimeObservation{
+				at: at(20), start: at(1), end: at(19), nativeTurn: turn.ID, nativeCompletion: "completed",
+			}, func(session *Session) {
+				session.Status = SessionDone
+				session.rememberActivityEvent(turn.ID, "")
+			}))
+			check := func(status string, end int64, incomplete bool) {
+				t.Helper()
+				want := []activeInterval{{at(1), at(end)}}
+				for _, scope := range []string{"", project.ID} {
+					board, err := engine.Board(ctx, scope)
+					must(t, err)
+					task, log := board.Tasks["task"], board.Runs["attempt"].ActiveTime[workerTime]
+					if task == nil || task.Status != status || log == nil || log.Open != nil || log.Incomplete != incomplete ||
+						!reflect.DeepEqual(log.Intervals, want) {
+						t.Fatalf("board %q timing in %s = %+v; want %v with incomplete=%t", scope, status, log, want, incomplete)
+					}
+				}
+				stored := readState(t, store).Runs["attempt"].ActiveTime[workerTime]
+				if !reflect.DeepEqual(stored.Intervals, []activeInterval{{at(1), at(19)}}) {
+					t.Fatalf("the board changed the stored estimate: %+v", stored)
+				}
+			}
+			check(Review, 4, true)
+			if scenario.checked {
+				observe(21, "idle", turn)
+				check(Review, 19, false)
+			} else {
+				turn.Items = []json.RawMessage{json.RawMessage(`{"id":"edit","type":"fileChange","status":"declined"}`)}
+			}
+			must(t, engine.accept(ctx, "task", acceptance{Approve: true, RunID: "attempt", Handoff: "Verified fixture"}))
+			check(Done, scenario.end, !scenario.checked)
+			timing := activeTimeObservation{at: at(22), timestampsOnly: true, fromSavedThread: true}
+			timing.addSavedTurnTimes([]codexTurn{turn})
+			for range 2 {
+				must(t, codex.recordWorkerObservation(ctx, "thread", timing, nil))
+			}
+			must(t, store.Close())
+			reopened, err := OpenStore(store.dataDir)
+			must(t, err)
+			t.Cleanup(func() { _ = reopened.Close() })
+			store, engine = reopened, NewEngine(reopened, ProviderConfig{})
+			check(Done, scenario.end, !scenario.checked)
+		})
+	}
+}
+
+func checkSavedApprovalAfterCompletion(t *testing.T, quotaRetry bool) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	store, base, observe := activeTimeInventoryFixture(t)
+	engine := NewEngine(store, ProviderConfig{})
+	codex := engine.providers[CodexAgent].(*Codex)
+	readSession := func() Session { return *readState(t, store).Sessions["codex:thread"] }
+	turn := codexTurn{ID: "work", Status: "inProgress", StartedAt: base + 1}
+	observe(2, "active", turn)
+	observe(4, "active", turn)
+	turn.Status, turn.CompletedAt = "completed", base+19
+	if quotaRetry {
+		turn.Status = "failed"
+		turn.Error = &struct {
+			Message string `json:"message"`
+		}{Message: "Codex subscription usage limit reached"}
+	}
+	listed := codexThread{ID: "thread", UpdatedAt: base + 19}
+	listed.Status.Type = "idle"
+	saved := listed
+	saved.Turns = []codexTurn{turn}
+	saved.Turns[0].Items = []json.RawMessage{json.RawMessage(`{"id":"edit","type":"fileChange","status":"declined"}`)}
+	encode := func(value any) []byte {
+		t.Helper()
+		raw, err := json.Marshal(value)
+		must(t, err)
+		return raw
+	}
+	listReply := encode(map[string]any{"data": []codexThread{listed}})
+	historyReply := encode(map[string]any{"thread": saved})
+	socketDir, err := socketTestTemp("ade-time-approval-")
+	must(t, err)
+	t.Cleanup(func() { _ = os.RemoveAll(socketDir) })
+	t.Setenv("CODEX_HOME", socketDir)
+	codex.socket, codex.version = filepath.Join(socketDir, "codex.sock"), "fixture"
+	var fullReads atomic.Int32
+	serveCodexFixture(t, codex.socket, func(message rpcMessage) string {
+		switch message.Method {
+		case "thread/list":
+			return string(listReply)
+		case "thread/read":
+			fullReads.Add(1)
+			return string(historyReply)
+		}
+		return "{}"
+	})
+	client, err := codex.connected(ctx)
+	must(t, err)
+	defer client.conn.Close()
+	codex.recordSubscription(client, listed.ID)
+	codex.event(client, rpcMessage{Method: "turn/completed", Params: encode(map[string]any{"threadId": listed.ID, "turn": turn})})
+	if quotaRetry {
+		state := readState(t, store)
+		run := state.Runs["attempt"]
+		if state.Tasks["task"].Status != TODO || len(run.ActiveTimeHistory) != 1 || len(run.ActiveTime) != 0 {
+			t.Fatalf("quota retry did not archive the estimate and reset timing: %+v", run)
+		}
+		must(t, store.Close())
+		reopened, err := OpenStore(store.dataDir)
+		must(t, err)
+		t.Cleanup(func() { _ = reopened.Close() })
+		store, codex.store, engine = reopened, reopened, NewEngine(reopened, ProviderConfig{})
+	}
+
+	for range 2 {
+		sessions, err := codex.Inventory(ctx, []Session{readSession()})
+		must(t, err)
+		must(t, engine.applySnapshot(ctx, providerSnapshot{agent: CodexAgent, sessions: sessions}))
+		codex.connectMu.Lock()
+		delete(codex.timingReadAfter, listed.ID)
+		codex.connectMu.Unlock()
+	}
+	state := readState(t, store)
+	run := state.Runs["attempt"]
+	log := run.ActiveTime[workerTime]
+	if quotaRetry {
+		if state.Tasks["task"].Status != TODO || len(run.ActiveTime) != 0 {
+			t.Fatalf("polling the archived turn changed the queued card: %+v", run)
+		}
+		log = run.ActiveTimeHistory[0][workerTime]
+	}
+	want := []activeInterval{{(base + 1) * 1_000, (base + 4) * 1_000}}
+	if fullReads.Load() != 1 || log == nil || !log.Incomplete || log.Open != nil || !reflect.DeepEqual(log.Intervals, want) {
+		t.Fatalf("inventory made %d detailed reads, timing = %+v; want one read and %v marked incomplete", fullReads.Load(), log, want)
+	}
+}
+
 func TestActiveTimePollingMovesToSavedLiveTurn(t *testing.T) {
 	for _, scenario := range []struct {
-		name             string
-		waitFlag         string
-		savedStart       bool
-		missingEnd       bool
-		unidentifiedWait bool
+		name              string
+		waitFlag          string
+		savedStart        bool
+		missingEnd        bool
+		unidentifiedWait  bool
+		completedFollowUp bool
 	}{
 		{name: "provisional first start"},
 		{name: "saved first start", savedStart: true},
+		{name: "completed follow-up before live turn", savedStart: true, completedFollowUp: true},
+		{name: "completed follow-up before waiting turn", waitFlag: "waitingOnApproval", savedStart: true, completedFollowUp: true},
 		{name: "missing completion time", savedStart: true, missingEnd: true},
 		{name: "input wait during read cooldown", waitFlag: "waitingOnUserInput", savedStart: true},
 		{name: "approval wait with missing completion time", waitFlag: "waitingOnApproval", savedStart: true, missingEnd: true},
@@ -1461,6 +2592,9 @@ func TestActiveTimePollingMovesToSavedLiveTurn(t *testing.T) {
 			}
 			next := codexTurn{ID: "second", Status: "inProgress", StartedAt: base + 12}
 			history.Turns = []codexTurn{first}
+			if scenario.completedFollowUp {
+				history.Turns = append(history.Turns, codexTurn{ID: "follow-up", Status: "completed", StartedAt: base + 8, CompletedAt: base + 11})
+			}
 			if !scenario.unidentifiedWait {
 				history.Turns = append(history.Turns, next)
 			}
@@ -1509,6 +2643,9 @@ func TestActiveTimePollingMovesToSavedLiveTurn(t *testing.T) {
 			state := readState(t, store)
 			log := state.Runs["attempt"].ActiveTime[workerTime]
 			want := []activeInterval{{at(1), firstEnd}}
+			if scenario.completedFollowUp {
+				want = append(want, activeInterval{at(8), at(11)})
+			}
 			var wantOpen *activeInterval
 			wantIncomplete := scenario.missingEnd || scenario.waitFlag != ""
 			if wantStatus == SessionActive {
