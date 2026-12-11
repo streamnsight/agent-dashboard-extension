@@ -109,17 +109,10 @@ func (run *Run) priorWorkTimeTurn(key, turn string, obs activeTimeObservation) b
 	if run.WorkTimeSince == 0 || turn == "" {
 		return false
 	}
-	var start int64
-	if obs.nativeTurn == turn {
-		start = obs.start
-	}
-	if obs.savedTurns != nil && (*obs.savedTurns)[turn].Start > 0 {
-		start = (*obs.savedTurns)[turn].Start
-	}
 	// Codex timestamps have second precision. A retry can start in the
 	// same second as the reset, so use the known turn identity in that case.
 	cutoff := run.WorkTimeSince / 1000
-	end := obs.savedNativeEnd(turn)
+	start, end := obs.savedNativeStart(turn), obs.savedNativeEnd(turn)
 	if (start > 0 && start/1000 < cutoff) || (end > 0 && end/1000 < cutoff) {
 		return true
 	}
@@ -131,18 +124,45 @@ func (run *Run) priorWorkTimeTurn(key, turn string, obs activeTimeObservation) b
 	return false
 }
 
-func (state *State) priorCodexWorkTimeTurn(threadID, turn string, obs activeTimeObservation) bool {
-	if turn == "" {
-		return false
-	}
-	key := sessionKey(CodexAgent, threadID)
+func (state *State) codexWorkTimeRun(threadID string) (*Task, *Run) {
 	for _, task := range state.Tasks {
 		if run := state.Runs[task.RunID]; run != nil && run.Agent == CodexAgent && run.SessionID == threadID && !run.Imported &&
-			run.priorWorkTimeTurn(key, turn, obs) {
-			return true
+			run.WorkTimeSince > 0 {
+			return task, run
 		}
 	}
-	return false
+	return nil, nil
+}
+
+func (run *Run) needsRetryTurnTime(task *Task, previous *Session, turn string, obs activeTimeObservation) bool {
+	if run.WorkTimeSince <= run.Created && len(run.ActiveTimeHistory) == 0 {
+		return false
+	}
+	if task.Status != TODO && previous != nil && (turn == "" || turn == previous.TurnID) {
+		return false
+	}
+	cutoff := run.WorkTimeSince / 1000
+	start, end := obs.savedNativeStart(turn), obs.savedNativeEnd(turn)
+	return (start == 0 || start/1000 < cutoff) && (end == 0 || end/1000 < cutoff)
+}
+
+func (obs activeTimeObservation) savedNativeStart(turn string) int64 {
+	if turn == "" {
+		return 0
+	}
+	var start int64
+	if obs.nativeTurn == turn {
+		start = obs.start
+	}
+	if obs.savedTurns != nil {
+		if saved := (*obs.savedTurns)[turn].Start; saved > 0 {
+			start = saved
+		}
+	}
+	if start <= obs.at {
+		return start
+	}
+	return 0
 }
 
 func (obs activeTimeObservation) savedNativeEnd(turn string) int64 {
@@ -746,6 +766,11 @@ func (state *State) workTimeClosed(run *Run) bool {
 	return run.Phase == phaseDone || (task != nil && (task.Status == Done || task.WorkTimeSince != run.WorkTimeSince))
 }
 
+func (state *State) workTimeFrozen(run *Run) bool {
+	task := state.Tasks[run.TaskKey]
+	return task != nil && task.Status == Done && task.WorkTimeSince == run.WorkTimeSince
+}
+
 // Attribute observations in the same transaction that updates the card and
 // session. A reviewer can keep working while the original worker resumes.
 func (state *State) recordActiveTime() {
@@ -825,7 +850,7 @@ func (state *State) recordActiveTime() {
 				task := state.Tasks[run.TaskKey]
 				// Keep the total frozen while the card is Done. A saved
 				// boundary can still refine timing outside that total.
-				if obs.at < run.WorkTimeSince || (task != nil && task.Status == Done && task.WorkTimeSince == run.WorkTimeSince) {
+				if obs.at < run.WorkTimeSince || state.workTimeFrozen(run) {
 					continue
 				}
 				for role, log := range run.ActiveTime {

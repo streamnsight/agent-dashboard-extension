@@ -118,7 +118,7 @@ function formatActiveTime(milliseconds) {
   return [hours && `${hours}h`, minutes && `${minutes}m`, `${seconds % 60}s`].filter(Boolean).join(' ');
 }
 
-function attemptActiveTime(run, previous, history) {
+function attemptActiveTime(task, run, previous, history) {
   const since = history ? 0 : run.workTimeSince || 0;
   const roles = activeTimeRoles.flatMap(([key, label]) => {
     const log = (history || run.activeTime)?.[key];
@@ -130,7 +130,7 @@ function attemptActiveTime(run, previous, history) {
     const intervals = [...(log?.intervals || []), ...(log?.open ? [log.open] : [])]
       .filter(interval => interval.end >= since)
       .map(interval => ({ start: Math.max(interval.start, since), end: interval.end }));
-    const unverifiedHistory = previous && log && ((history && !log.session && intervals.length > 0) ||
+    const unverifiedHistory = (previous || task.status === 'done') && log && ((history && !log.session && intervals.length > 0) ||
       Object.values(log.native || {}).some(bounds => bounds.startInterval || bounds.endInterval));
     return [{ label, intervals, incomplete: !log || !!(log.incomplete || log.awaitingHook || unverifiedHistory) }];
   });
@@ -146,9 +146,9 @@ function taskActiveTime(task, attempts, includeHistory = false) {
   for (const run of attempts) {
     const current = task.status !== 'todo' && run.workTimeSince === task.workTimeSince;
     if (includeHistory) {
-      for (const history of run.activeTimeHistory || []) breakdown.push(attemptActiveTime(run, true, history));
+      for (const history of run.activeTimeHistory || []) breakdown.push(attemptActiveTime(task, run, true, history));
     } else if (!current) continue;
-    const attempt = attemptActiveTime(run, !current);
+    const attempt = attemptActiveTime(task, run, !current);
     if (current) {
       intervals.push(...attempt.intervals);
       incomplete ||= attempt.incomplete;

@@ -362,10 +362,16 @@ func (c *Codex) replayedActivityEvent(threadID, turnID, itemID string, started, 
 		return false
 	}
 	live := session.Status == SessionActive || session.Status == SessionWaiting
-	return session.turnFinished(turnID) || session.supersededTurn(turnID) || session.activityEvents().ResolvedItems[itemID] ||
+	if session.turnFinished(turnID) || session.supersededTurn(turnID) || session.activityEvents().ResolvedItems[itemID] ||
 		(started && turnID != "" && session.TurnID == turnID) ||
-		(requireCurrentTurn && turnID != "" && session.TurnID != "" && session.TurnID != turnID && live && !session.turnFinished(session.TurnID)) ||
-		(session.Managed && session.Owned && state.priorCodexWorkTimeTurn(threadID, turnID, timing))
+		(requireCurrentTurn && turnID != "" && session.TurnID != "" && session.TurnID != turnID && live && !session.turnFinished(session.TurnID)) {
+		return true
+	}
+	if task, run := state.codexWorkTimeRun(threadID); session.Managed && session.Owned && run != nil {
+		return run.priorWorkTimeTurn(sessionKey(CodexAgent, threadID), turnID, timing) ||
+			(timing.nativeTurn != "" && run.needsRetryTurnTime(task, session, turnID, timing))
+	}
+	return false
 }
 
 func (c *Codex) recordWorkerObservation(ctx context.Context, threadID string, timing activeTimeObservation, update func(*Session)) error {
@@ -378,7 +384,7 @@ func (c *Codex) recordWorkerObservation(ctx context.Context, threadID string, ti
 			return nil
 		}
 		if timing.timestampsOnly {
-			if state.priorCodexWorkTimeTurn(threadID, timing.nativeTurn, timing) {
+			if _, run := state.codexWorkTimeRun(threadID); run != nil && run.priorWorkTimeTurn(sessionKey(CodexAgent, threadID), timing.nativeTurn, timing) {
 				session.rememberObservedTurn(timing.nativeTurn)
 			}
 			session.activeTime = timing

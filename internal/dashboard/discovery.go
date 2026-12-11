@@ -437,11 +437,19 @@ func observeRun(state *State, task *Task, run *Run, session Session, projectID s
 	if run.Agent == CodexAgent && !run.Imported && run.WorkTimeSince > 0 {
 		timing := session.activeTime
 		turn := firstNonempty(timing.nativeTurn, timing.waitTurn, session.TurnID)
+		previous := state.Sessions[key]
+		status := session.taskStatus()
 		// Inventory can report an active thread before it identifies the new turn.
-		finished := task.Status == TODO && session.taskStatus() == SessionActive && session.turnFinished(turn)
-		if finished || run.priorWorkTimeTurn(key, turn, timing) {
-			if previous := state.Sessions[key]; previous != nil {
-				previous.rememberObservedTurn(turn)
+		finished := task.Status == TODO && status == SessionActive && session.turnFinished(turn)
+		prior := run.priorWorkTimeTurn(key, turn, timing)
+		// A new turn on a reused thread needs a saved boundary. The launch
+		// receipt can bind the new turn directly before those times are saved.
+		unconfirmed := status != SessionUnknown && status != SessionIdle && run.needsRetryTurnTime(task, previous, turn, timing)
+		if finished || prior || unconfirmed {
+			if previous != nil {
+				if finished || prior {
+					previous.rememberObservedTurn(turn)
+				}
 				if timing.hasSavedNativeTime() {
 					timing.timestampsOnly = true
 					previous.activeTime = timing

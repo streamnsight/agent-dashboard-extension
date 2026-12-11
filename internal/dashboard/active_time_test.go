@@ -675,6 +675,11 @@ func TestActiveTimeResetsOnPublishedRevision(t *testing.T) {
 		must(t, codex.recordWorkerObservation(ctx, "old-thread", activeTimeObservation{
 			at: nowMillis(), nativeTurn: "old-turn", end: base + 4_000, timestampsOnly: true,
 		}, nil))
+		state := readState(t, store)
+		observed := []Session{*state.Sessions["codex:old-thread"]}
+		if pending := codex.pendingActiveTimeReads(ctx, observed)["old-thread"]; pending != (state.Tasks[key].Status == TODO) {
+			t.Fatalf("saved read scheduled = %t for card in %s", pending, state.Tasks[key].Status)
+		}
 	}
 	replay()
 	if state := readState(t, store); state.Tasks[key].Status != Done || state.Runs["old"].ActiveTime[workerTime].Intervals[0] != original {
@@ -801,7 +806,7 @@ func quotaTimingFixture(t *testing.T) (*Store, *Codex, *rpcSocket, int64) {
 }
 
 func TestActiveTimeQuotaRetryRejectsPriorCycleActivity(t *testing.T) {
-	for _, source := range []string{"start notification", "inventory", "completion during launch"} {
+	for _, source := range []string{"start notification", "inventory", "completion during launch", "start with delayed timestamp"} {
 		t.Run(source, func(t *testing.T) {
 			ctx := context.Background()
 			store, codex, client, base := quotaTimingFixture(t)
@@ -836,6 +841,16 @@ func TestActiveTimeQuotaRetryRejectsPriorCycleActivity(t *testing.T) {
 				codex.event(client, rpcMessage{Method: "turn/completed", Params: json.RawMessage(fmt.Sprintf(
 					`{"threadId":"thread","turn":{"id":"earlier-turn","status":"completed","completedAt":%d}}`, base/1_000+6,
 				))})
+			case "start with delayed timestamp":
+				start("earlier-turn", 0)
+				poll()
+				state := readState(t, store)
+				if state.Tasks["task"].Status != TODO || len(state.Runs["attempt"].ActiveTime) != 0 {
+					t.Fatal("an unconfirmed turn opened the retry before its saved timestamp arrived")
+				}
+				codex.event(client, rpcMessage{Method: "turn/completed", Params: json.RawMessage(fmt.Sprintf(
+					`{"threadId":"thread","turn":{"id":"earlier-turn","status":"completed","startedAt":%d,"completedAt":%d}}`, base/1_000, base/1_000+6,
+				))})
 			}
 			start("earlier-turn", 0) // Replay without timing data.
 			poll()                   // Active inventory may carry the last known turn ID.
@@ -844,10 +859,17 @@ func TestActiveTimeQuotaRetryRejectsPriorCycleActivity(t *testing.T) {
 			if queued.Status != TODO || run.Phase != wantPhase || len(run.ActiveTime) != 0 || state.Sessions["codex:thread"].TurnID != "quota-turn" {
 				t.Fatalf("old activity changed the queued retry: card %s, phase %s, timing %+v", queued.Status, run.Phase, run.ActiveTime)
 			}
-			start("retry-turn", queued.WorkTimeSince/1_000)
+			if source == "start with delayed timestamp" {
+				start("retry-turn", 0)
+				poll(codexTurn{ID: "retry-turn", Status: "inProgress", StartedAt: queued.WorkTimeSince / 1_000})
+			} else {
+				start("retry-turn", queued.WorkTimeSince/1_000)
+			}
+			start("unconfirmed-turn", 0)
 			state = readState(t, store)
 			log := state.Runs["attempt"].ActiveTime[workerTime]
-			if state.Tasks["task"].Status != InProgress || log == nil || log.Turn != "retry-turn" || log.Open == nil || log.Open.Start < queued.WorkTimeSince {
+			if state.Tasks["task"].Status != InProgress || log == nil || log.Turn != "retry-turn" || log.Open == nil ||
+				log.Open.Start < queued.WorkTimeSince || len(log.Intervals) != 0 {
 				t.Fatalf("a valid retry in the reset's second did not start a new interval: %+v", log)
 			}
 		})

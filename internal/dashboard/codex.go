@@ -660,13 +660,17 @@ func (c *Codex) pendingActiveTimeReads(ctx context.Context, observed []Session) 
 		return nil
 	}
 	pending := make(map[string]bool)
+	live := make(map[string]Session)
 	advanced := make(map[string]string)
 	for _, session := range observed {
 		key := sessionKey(session.Agent, session.ID)
 		previous := state.Sessions[key]
 		waiting := session.Status == SessionWaiting
-		if session.Managed && session.Owned && (session.taskStatus() == SessionActive || waiting) && session.TurnID != "" &&
-			previous != nil && session.TurnID == previous.TurnID &&
+		if !session.Managed || !session.Owned || (session.taskStatus() != SessionActive && !waiting) {
+			continue
+		}
+		live[key] = session
+		if session.TurnID != "" && previous != nil && session.TurnID == previous.TurnID &&
 			(session.Updated > previous.Updated || (waiting && previous.Status != SessionWaiting)) {
 			advanced[key] = session.TurnID
 		}
@@ -683,8 +687,16 @@ func (c *Codex) pendingActiveTimeReads(ctx context.Context, observed []Session) 
 		}
 	}
 	for _, run := range state.Runs {
-		for _, log := range run.ActiveTime {
-			addPendingReads(log)
+		if !state.workTimeFrozen(run) {
+			key := sessionKey(run.Agent, run.SessionID)
+			task, session := state.Tasks[run.TaskKey], live[key]
+			if task != nil && task.RunID == run.ID && session.ID != "" && !run.Imported && run.WorkTimeSince > 0 &&
+				run.needsRetryTurnTime(task, state.Sessions[key], firstNonempty(session.activeTime.waitTurn, session.TurnID), session.activeTime) {
+				pending[session.ID] = true
+			}
+			for _, log := range run.ActiveTime {
+				addPendingReads(log)
+			}
 		}
 		for _, history := range run.ActiveTimeHistory {
 			for _, log := range history {
