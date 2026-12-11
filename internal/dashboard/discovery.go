@@ -392,11 +392,20 @@ func observeRun(state *State, task *Task, run *Run, session Session, projectID s
 	}
 	session.Managed = !run.Imported
 	session.Owned = !run.Imported && session.Agent == CodexAgent
+	key := sessionKey(session.Agent, session.ID)
 	if run.SessionID != session.ID {
-		delete(state.Sessions, sessionKey(run.Agent, run.SessionID))
+		previousKey := sessionKey(run.Agent, run.SessionID)
+		if run.Agent == ClaudeAgent && run.SessionID != "" && run.SessionID == session.Token {
+			// Agent View now supplies the full ID for the job already timed.
+			for _, log := range run.ActiveTime {
+				if log.Session == previousKey {
+					log.Session = key
+				}
+			}
+		}
+		delete(state.Sessions, previousKey)
 		run.SessionID = session.ID
 	}
-	key := sessionKey(session.Agent, session.ID)
 	if run.ProjectPauseTurn != "" && (run.Phase == phasePaused || run.Phase == phaseStarting) &&
 		(session.TurnID == run.ProjectPauseTurn || session.TurnID == "") && session.Status == SessionActive {
 		// A poll that began before the interruption can race its completion.

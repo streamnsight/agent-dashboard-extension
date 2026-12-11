@@ -1752,6 +1752,62 @@ func TestActiveTimeTracksFirstWaitForClaudeAndDiscoveredCodex(t *testing.T) {
 	})
 }
 
+func TestActiveTimePreservesClaudeJobAcrossSessionIDUpgrade(t *testing.T) {
+	ctx := context.Background()
+	store, root := testStore(t)
+	project := registerTestProject(t, store, filepath.Join(root, "app"), ClaudeAgent)
+	taskKey := projectTaskKey(project.ID, "APP-01")
+	const attempt, token, nativeID = "attempt", "f0f95163", "f0f95163-c4e9-4d9d-96c6-9de763817689"
+	must(t, store.Change(ctx, func(state *State) error {
+		state.Tasks[taskKey] = &Task{Key: taskKey, RunID: attempt, ProjectID: project.ID, Published: true, Status: TODO}
+		state.Runs[attempt] = &Run{ID: attempt, TaskKey: taskKey, Agent: ClaudeAgent, SessionID: token,
+			Worktree: project.Path, Phase: phaseStarting, StartRequested: true}
+		return nil
+	}))
+	engine := NewEngine(store, ProviderConfig{})
+	base := nowMillis() - 60_000
+	observe := func(offset int64, state, id string) {
+		t.Helper()
+		at := base + offset
+		session := claudeSession{ID: token, SessionID: id, Kind: "background", CWD: project.Path, PID: 1234,
+			Name: claudeRunNamePrefix(attempt) + "fixture", State: state, UpdatedAt: at}.session()
+		session.activeTime.at = at
+		must(t, engine.applySnapshot(ctx, providerSnapshot{agent: ClaudeAgent, started: at, sessions: []Session{session}}))
+	}
+	observe(1_000, "working", "")
+	observe(3_000, "working", "")
+	observe(7_000, "blocked", nativeID)
+	waiting := readState(t, store)
+	run := waiting.Runs[attempt]
+	preWait := activeInterval{Start: base + 1_000, End: base + 7_000}
+	if log := run.ActiveTime[workerTime]; run.SessionID != nativeID || waiting.Tasks[taskKey].ReviewKind != "input" ||
+		log == nil || log.Open != nil || log.Incomplete || !slices.Equal(log.Intervals, []activeInterval{preWait}) {
+		t.Fatalf("the full ID should close the original job's wait interval: session=%s timing=%+v", run.SessionID, log)
+	}
+	must(t, store.Close())
+	reopened, err := OpenStore(store.dataDir)
+	must(t, err)
+	t.Cleanup(func() { _ = reopened.Close() })
+	engine = NewEngine(reopened, ProviderConfig{})
+
+	observe(12_000, "working", nativeID)
+	observe(12_000, "working", nativeID)
+	observe(14_000, "working", nativeID)
+	observe(17_000, "done", nativeID)
+	want := []activeInterval{preWait, {Start: base + 12_000, End: base + 17_000}}
+	for _, scope := range []string{"", project.ID} {
+		board, err := engine.Board(ctx, scope)
+		must(t, err)
+		card, run := board.Tasks[taskKey], board.Runs[attempt]
+		if card == nil || card.RunID != attempt || run == nil || run.SessionID != nativeID || len(board.Tasks) != 1 {
+			t.Fatalf("replay should keep the original card and full ID in scope %q: card=%+v run=%+v", scope, card, run)
+		}
+		if log := run.ActiveTime[workerTime]; log == nil || log.Open != nil || log.Incomplete || !slices.Equal(log.Intervals, want) {
+			t.Errorf("scope %q timing after replay = %+v, want %v", scope, log, want)
+		}
+	}
+}
+
 func TestActiveTimeBindsUnidentifiedRepairWaitAtReceipt(t *testing.T) {
 	store, base, observe := activeTimeInventoryFixture(t)
 	engine := NewEngine(store, ProviderConfig{})
