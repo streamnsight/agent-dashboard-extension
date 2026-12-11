@@ -393,6 +393,13 @@ func (item codexTimingItem) canRequireApproval() bool {
 	return item.Type == "commandExecution" || item.Type == "fileChange"
 }
 
+func (saved nativeTurnTiming) hasDeclinedApproval() bool {
+	return slices.ContainsFunc(saved.items, func(raw json.RawMessage) bool {
+		item := readCodexTimingItem(raw)
+		return item.canRequireApproval() && item.Status == "declined"
+	})
+}
+
 func (saved nativeTurnTiming) pendingApprovalItem() string {
 	if saved.completion != "" {
 		return ""

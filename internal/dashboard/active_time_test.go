@@ -1188,28 +1188,57 @@ func TestActiveTimeRecoversSavedWorkAfterTerminalNotification(t *testing.T) {
 
 func TestActiveTimeRecoversFirstQuotaRetryAfterRestart(t *testing.T) {
 	for _, scenario := range []struct {
-		name                            string
+		name, declinedItem              string
 		unmarked, unauthorized, earlier bool
 		later, missingEnd               bool
+		terminalFirst, lateDecline      bool
+		knownWait                       bool
 	}{
 		{name: "authorized saved launch"},
 		{name: "launch and follow-up completed offline", later: true},
 		{name: "authorized launch missing end", missingEnd: true},
+		{name: "terminal receipt before restart", terminalFirst: true},
+		{name: "saved declined command", declinedItem: "commandExecution"},
+		{name: "declined edit arrives after recovery", declinedItem: "fileChange", lateDecline: true, later: true},
+		{name: "declined command arrives with missing boundary", declinedItem: "commandExecution", lateDecline: true, missingEnd: true},
+		{name: "known wait without an initial timing log", knownWait: true},
 		{name: "unmarked turn", unmarked: true},
 		{name: "unauthorized launch", unauthorized: true},
 		{name: "late marker from the prior cycle", earlier: true},
 	} {
 		t.Run(scenario.name, func(t *testing.T) {
 			ctx := context.Background()
-			store, _, _, old := quotaTimingFixture(t)
+			store, live, client, old := quotaTimingFixture(t)
 			queued := readState(t, store)
 			since := queued.Tasks["task"].WorkTimeSince
+			if scenario.terminalFirst {
+				// Use past timestamps for the notification, which takes a live receipt time.
+				since = old + 30_000
+			}
 			history := queued.Runs["attempt"].ActiveTimeHistory
 			must(t, store.Change(ctx, func(state *State) error {
 				run := state.Runs["attempt"]
 				run.Phase, run.StartRequested = phaseStarting, !scenario.unauthorized
+				state.Tasks["task"].WorkTimeSince, run.WorkTimeSince = since, since
+				if scenario.knownWait {
+					run.ActiveTimeMissing = map[string]bool{workerTime: true}
+				}
 				return nil
 			}))
+			start := (since/1_000 + 1) * 1_000
+			if scenario.earlier {
+				start = old + 2_000
+			}
+			end := start + 4_000
+			retry := codexTurn{ID: "retry", Status: "completed", StartedAt: start / 1_000, CompletedAt: end / 1_000}
+			if scenario.terminalFirst {
+				params, err := json.Marshal(map[string]any{"threadId": "thread", "turn": retry})
+				must(t, err)
+				live.event(client, rpcMessage{Method: "turn/completed", Params: params})
+				if state := readState(t, store); state.Tasks["task"].Status != Review || state.Runs["attempt"].ActiveTime[workerTime] != nil {
+					t.Fatal("the terminal receipt should reach Review before the launch marker arrives")
+				}
+			}
 			must(t, store.Close())
 			reopened, err := OpenStore(store.dataDir)
 			must(t, err)
@@ -1218,12 +1247,12 @@ func TestActiveTimeRecoversFirstQuotaRetryAfterRestart(t *testing.T) {
 			engine.restoreWorkerStarts(ctx)
 			codex := engine.providers[CodexAgent].(*Codex)
 
-			start := (since/1_000 + 1) * 1_000
-			if scenario.earlier {
-				start = old + 2_000
+			if scenario.terminalFirst {
+				log := readState(t, reopened).Runs["attempt"].ActiveTime[workerTime]
+				if log == nil || !log.Incomplete || log.hasTimingEvidence() {
+					t.Fatalf("restart should leave a placeholder before saved work arrives: %+v", log)
+				}
 			}
-			end := start + 4_000
-			retry := codexTurn{ID: "retry", Status: "completed", StartedAt: start / 1_000, CompletedAt: end / 1_000}
 			if !scenario.unmarked {
 				marker := workerTurnMarker(queued.Runs["attempt"])
 				prompt, err := json.Marshal(map[string]any{"type": "userMessage",
@@ -1234,6 +1263,13 @@ func TestActiveTimeRecoversFirstQuotaRetryAfterRestart(t *testing.T) {
 			if scenario.missingEnd {
 				retry.CompletedAt = 0
 			}
+			var decline json.RawMessage
+			if scenario.declinedItem != "" {
+				decline = json.RawMessage(fmt.Sprintf(`{"id":"approval","type":%q,"status":"declined"}`, scenario.declinedItem))
+				if !scenario.lateDecline {
+					retry.Items = append(retry.Items, decline)
+				}
+			}
 			thread := codexThread{ID: "thread", UpdatedAt: end / 1_000, Turns: []codexTurn{retry}}
 			thread.Status.Type = "idle"
 			want := []activeInterval{{start, end}}
@@ -1242,11 +1278,31 @@ func TestActiveTimeRecoversFirstQuotaRetryAfterRestart(t *testing.T) {
 				want = append(want, activeInterval{end + 2_000, end + 5_000})
 				thread.UpdatedAt += 5
 			}
-			for i := range 2 {
+			poll := func(at int64) {
+				t.Helper()
 				known := readState(t, reopened).Sessions["codex:thread"]
 				observed := codex.threadSession(thread, *known)
-				observed.activeTime.at = thread.UpdatedAt*1_000 + int64(i+1)*1_000
+				observed.activeTime.at = at
 				must(t, engine.applySnapshot(ctx, providerSnapshot{agent: CodexAgent, sessions: []Session{observed}}))
+			}
+			at := thread.UpdatedAt * 1_000
+			poll(at + 1_000)
+			poll(at + 2_000)
+			if scenario.lateDecline {
+				log := readState(t, reopened).Runs["attempt"].ActiveTime[workerTime]
+				if log == nil || log.Incomplete != scenario.missingEnd {
+					t.Fatalf("unexpected timing before the approval outcome arrived: %+v", log)
+				}
+				must(t, reopened.Close())
+				reopened, err = OpenStore(store.dataDir)
+				must(t, err)
+				t.Cleanup(func() { _ = reopened.Close() })
+				engine = NewEngine(reopened, ProviderConfig{})
+				codex = engine.providers[CodexAgent].(*Codex)
+				thread.Turns[0].Items = append(thread.Turns[0].Items, decline)
+				thread.Turns[0].CompletedAt = end / 1_000
+				poll(at + 3_000)
+				poll(at + 4_000)
 			}
 			state := readState(t, reopened)
 			task, run := state.Tasks["task"], state.Runs["attempt"]
@@ -1257,6 +1313,22 @@ func TestActiveTimeRecoversFirstQuotaRetryAfterRestart(t *testing.T) {
 			if scenario.earlier || scenario.unauthorized || scenario.unmarked {
 				if log != nil || ((scenario.earlier || scenario.unauthorized) && task.Status != TODO) {
 					t.Fatalf("the saved turn cannot seed timing: card %s, timing %+v", task.Status, log)
+				}
+				return
+			}
+			if scenario.declinedItem != "" || scenario.knownWait {
+				var measured int64
+				if log != nil {
+					for _, span := range log.Intervals {
+						measured += span.End - span.Start
+					}
+				}
+				var expected int64
+				if scenario.later {
+					expected = 3_000
+				}
+				if task.Status != Review || log == nil || !log.Incomplete || measured != expected {
+					t.Fatalf("an unmeasured wait should retain %dms with incomplete timing, got card %s and timing %+v", expected, task.Status, log)
 				}
 				return
 			}
