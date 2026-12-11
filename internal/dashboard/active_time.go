@@ -61,6 +61,7 @@ type nativeTurnTiming struct {
 	activeInterval
 	completion string
 	nextTurn   string
+	hasWork    bool
 }
 
 // An observation belongs to a single store update. Updated on a Session can
@@ -370,10 +371,11 @@ func (log *activeTimeLog) refineNativeTime(key string, obs activeTimeObservation
 		if saved, ok := (*obs.savedTurns)[turn]; ok {
 			if bounds.Session == key && bounds.AnswerWaitAt > 0 && saved.nextTurn != "" {
 				followUp := (*obs.savedTurns)[saved.nextTurn]
-				if followUp.completion != "" && obs.at > bounds.AnswerWaitAt && followUp.End <= obs.at {
+				observed := bounds.ObservedFollowUp == saved.nextTurn
+				// A terminal status can arrive before the saved items that confirm work.
+				if (observed || followUp.hasWork) && followUp.completion != "" && obs.at > bounds.AnswerWaitAt && followUp.End <= obs.at {
 					// The answer is a separate turn. Its bounds alone cannot account for waits within it.
-					if followUp.completion == "completed" && (followUp.End == 0 || followUp.End > bounds.AnswerWaitAt) &&
-						bounds.ObservedFollowUp != saved.nextTurn {
+					if !observed && (followUp.End == 0 || followUp.End > bounds.AnswerWaitAt) {
 						log.Incomplete = true
 					}
 					bounds.AnswerWaitAt, bounds.ObservedFollowUp = 0, ""

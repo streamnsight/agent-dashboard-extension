@@ -358,6 +358,29 @@ func (turn codexTurn) finished() bool {
 	return turn.Status == "completed" || turn.Status == "failed" || turn.Status == "interrupted"
 }
 
+func (turn codexTurn) hasSavedWork() bool {
+	return slices.ContainsFunc(turn.Items, func(raw json.RawMessage) bool {
+		var item struct {
+			Type     string `json:"type"`
+			Text     string `json:"text"`
+			Status   string `json:"status"`
+			ExitCode *int   `json:"exitCode"`
+		}
+		if json.Unmarshal(raw, &item) != nil {
+			return false
+		}
+		switch item.Type {
+		case "agentMessage", "plan":
+			return strings.TrimSpace(item.Text) != ""
+		case "commandExecution", "fileChange", "mcpToolCall", "dynamicToolCall":
+			return item.ExitCode != nil || item.Status == "completed" || item.Status == "failed"
+		case "webSearch":
+			return true
+		}
+		return false
+	})
+}
+
 func (obs *activeTimeObservation) addSavedTurnTimes(turns []codexTurn) {
 	for i, turn := range turns {
 		if turn.ID == "" || (turn.StartedAt <= 0 && turn.CompletedAt <= 0 && !turn.finished()) {
@@ -375,6 +398,7 @@ func (obs *activeTimeObservation) addSavedTurnTimes(turns []codexTurn) {
 		}
 		if turn.finished() {
 			saved.completion = turn.Status
+			saved.hasWork = saved.hasWork || turn.Status == "completed" || turn.hasSavedWork()
 		}
 		if i+1 < len(turns) && turns[i+1].ID != "" {
 			saved.nextTurn = turns[i+1].ID

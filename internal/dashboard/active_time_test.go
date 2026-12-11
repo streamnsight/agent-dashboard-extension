@@ -1421,15 +1421,25 @@ func TestActiveTimeRecognizesSavedBlockingQuestion(t *testing.T) {
 }
 
 func TestActiveTimeMarksAnUnobservedAnswerTurn(t *testing.T) {
+	const progress = `{"id":"progress","type":"agentMessage","phase":"commentary","text":"I made the first edit."}`
+	const finishedCommand = `{"id":"command","type":"commandExecution","status":"completed","exitCode":0}`
+	const declinedCommand = `{"id":"command","type":"commandExecution","status":"declined"}`
 	for _, scenario := range []struct {
-		name                                    string
+		name, status, item                      string
 		observed, legacyWait, legacyDone, later bool
+		statusBeforeItems, incomplete           bool
 	}{
-		{name: "answer completed offline"},
+		{name: "answer completed offline", incomplete: true},
 		{name: "observed answer", observed: true},
-		{name: "wait saved by an earlier runner", legacyWait: true},
-		{name: "answer saved by an earlier runner", legacyDone: true},
-		{name: "a later turn was observed first", later: true},
+		{name: "wait saved by an earlier runner", legacyWait: true, incomplete: true},
+		{name: "answer saved by an earlier runner", legacyDone: true, incomplete: true},
+		{name: "a later turn was observed first", later: true, incomplete: true},
+		{name: "failed answer with saved progress", status: "failed", item: progress, incomplete: true},
+		{name: "interrupted answer with a finished command", status: "interrupted", item: finishedCommand, incomplete: true},
+		{name: "failure arrives before saved progress", status: "failed", item: progress, statusBeforeItems: true, incomplete: true},
+		{name: "failed answer with only a user message", status: "failed"},
+		{name: "interrupted answer with a declined command", status: "interrupted", item: declinedCommand},
+		{name: "observed answer that failed", status: "failed", item: progress, observed: true},
 	} {
 		t.Run(scenario.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -1478,28 +1488,35 @@ func TestActiveTimeMarksAnUnobservedAnswerTurn(t *testing.T) {
 			if !scenario.legacyDone {
 				restart()
 			}
-			answer := codexTurn{ID: "answer", Status: "inProgress", StartedAt: base + 12}
+			answer := codexTurn{ID: "answer", Status: "inProgress", StartedAt: base + 12,
+				Items: []json.RawMessage{json.RawMessage(`{"id":"answer","type":"userMessage","content":[{"type":"text","text":"Proceed."}]}`)}}
 			if scenario.observed {
 				poll(13, "active", question, answer)
 				want = append(want, activeInterval{at(12), at(15)})
 			}
-			answer.Status, answer.CompletedAt = "completed", base+15
+			answer.Status, answer.CompletedAt = firstNonempty(scenario.status, "completed"), base+15
 			if scenario.later {
 				later := codexTurn{ID: "later", Status: "inProgress", StartedAt: base + 20}
 				poll(21, "active", later)
 				later.Status, later.CompletedAt = "completed", base+23
 				poll(24, "idle", question, answer, later)
 				want = append(want, activeInterval{at(20), at(23)})
-				check(want, true)
+				check(want, scenario.incomplete)
 				return
 			}
-			poll(16, "idle", question, answer)
-			if scenario.legacyDone {
+			if scenario.statusBeforeItems {
+				poll(16, "idle", question, answer)
 				check(want, false)
+				restart()
 			}
+			if scenario.item != "" {
+				answer.Items = append(answer.Items, json.RawMessage(scenario.item))
+			}
+			poll(16, "idle", question, answer)
+			check(want, scenario.incomplete && !scenario.legacyDone)
 			restart()
 			poll(16, "idle", question, answer)
-			check(want, !scenario.observed)
+			check(want, scenario.incomplete)
 		})
 	}
 }
