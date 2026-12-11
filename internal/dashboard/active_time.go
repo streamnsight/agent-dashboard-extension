@@ -220,15 +220,20 @@ func (session *Session) rememberObservedWait(at int64, turnID string) {
 		return
 	}
 	events := session.activityEvents()
-	if at == 0 || at < events.LastWaitAt {
-		return
-	}
 	turnID = firstNonempty(turnID, session.TurnID)
 	if turnID == "" || session.turnFinished(turnID) {
 		turnID = events.LastWaitTurn
 		if session.turnFinished(turnID) {
 			turnID = ""
 		}
+	}
+	session.rememberWaitBoundary(at, turnID)
+}
+
+func (session *Session) rememberWaitBoundary(at int64, turnID string) {
+	events := session.activityEvents()
+	if at == 0 || at < events.LastWaitAt {
+		return
 	}
 	events.LastWaitAt, events.LastWaitTurn = at, turnID
 	session.ActivityEvents = &events
@@ -546,6 +551,34 @@ func (run *Run) timeLog(role string) *activeTimeLog {
 	return run.ActiveTime[role]
 }
 
+func (run *Run) recordCompletedFollowUp(key string, previous *Session, session Session) {
+	obs := session.activeTime
+	turn := obs.nativeTurn
+	start := max(obs.start, run.WorkTimeSince)
+	if turn == "" || turn != session.TurnID || turn == previous.TurnID || previous.supersededTurn(turn) ||
+		!previous.turnFinished(previous.TurnID) || obs.nativeCompletion != "completed" ||
+		obs.start <= 0 || obs.end <= start || obs.end > obs.at {
+		return
+	}
+	role := workerTime
+	if repairTimeEligible(run, &session, true) {
+		role = repairTime
+	}
+	log := run.ActiveTime[role]
+	if log == nil || log.Session != key || log.Turn != previous.TurnID || log.Open != nil {
+		return
+	}
+	// A turn that finished between polls can have both saved boundaries
+	// even though its untimed start could not identify the retry cycle.
+	events := previous.activityEvents()
+	if events.LastWaitTurn == turn || (events.LastWaitTurn == "" && events.LastWaitAt >= start) {
+		log.Incomplete = true
+		return
+	}
+	log.Intervals = append(log.Intervals, activeInterval{Start: start, End: obs.end})
+	log.Turn, log.Observed = turn, obs.at
+}
+
 func (run *Run) noteUnmeasuredWait(role, key string, session *Session) {
 	waitTurn := firstNonempty(session.activeTime.waitTurn, session.TurnID)
 	input := session.Input
@@ -669,6 +702,7 @@ func (state *State) observeActiveTime(run *Run, role string, session *Session, e
 		if events.LastWaitAt > 0 && (events.LastWaitTurn == "" || session.TurnID == "" || events.LastWaitTurn == session.TurnID) {
 			log.StartAfter = max(log.StartAfter, events.LastWaitAt)
 			if events.LastWaitTurn != "" && session.TurnID == events.LastWaitTurn {
+				log.Incomplete = log.Incomplete || (native && !sameTurn)
 				log.StartAfter = max(log.StartAfter, obs.at)
 			}
 		}

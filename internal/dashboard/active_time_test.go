@@ -862,6 +862,75 @@ func TestActiveTimeQuotaRetryRecognizesOrderedFollowUp(t *testing.T) {
 	}
 }
 
+func TestActiveTimeQuotaRetryRecordsFastFollowUp(t *testing.T) {
+	for _, scenario := range []string{"completed", "prior cycle", "approval wait"} {
+		t.Run(scenario, func(t *testing.T) {
+			ctx := context.Background()
+			store, codex, client, old := quotaTimingFixture(t)
+			cycle := old + 30_000
+			must(t, store.Change(ctx, func(state *State) error {
+				state.Tasks["task"].WorkTimeSince = cycle
+				state.Runs["attempt"].WorkTimeSince = cycle
+				return nil
+			}))
+			start, end := cycle+1_000, cycle+5_000
+			must(t, codex.recordWorkerObservation(ctx, "thread", activeTimeObservation{
+				at: start + 500, start: start, nativeTurn: "retry",
+			}, func(session *Session) {
+				session.TurnID, session.Status = "retry", SessionActive
+			}))
+			must(t, codex.recordWorkerObservation(ctx, "thread", activeTimeObservation{
+				at: end + 500, end: end, nativeTurn: "retry", nativeCompletion: "completed",
+			}, func(session *Session) {
+				session.Status = SessionDone
+				session.rememberActivityEvent("retry", "")
+			}))
+
+			notify := func(method string, turn codexTurn) {
+				t.Helper()
+				params, err := json.Marshal(map[string]any{"threadId": "thread", "turn": turn})
+				must(t, err)
+				codex.event(client, rpcMessage{Method: method, Params: params})
+			}
+			follow := codexTurn{ID: "follow-up", Status: "inProgress"}
+			notify("turn/started", follow)
+			state := readState(t, store)
+			if state.Tasks["task"].Status != Review || state.Sessions["codex:thread"].TurnID != "retry" {
+				t.Fatal("the untimed start should wait for evidence of its cycle")
+			}
+			followStart := end + 3_000
+			if scenario == "prior cycle" {
+				followStart = old + 6_000
+			}
+			if scenario == "approval wait" {
+				codex.event(client, rpcMessage{Method: "item/commandExecution/requestApproval", ID: json.RawMessage(`1`),
+					Params: json.RawMessage(`{"threadId":"thread","turnId":"follow-up","itemId":"command","command":"pwd"}`)})
+			}
+			follow.Status, follow.StartedAt, follow.CompletedAt = "completed", followStart/1_000, followStart/1_000+2
+			notify("turn/completed", follow)
+			notify("turn/completed", follow)
+
+			must(t, store.Close())
+			reopened, err := OpenStore(store.dataDir)
+			must(t, err)
+			t.Cleanup(func() { _ = reopened.Close() })
+			codex = newCodex(ProviderConfig{})
+			codex.store = reopened
+			notify("turn/completed", follow)
+			state = readState(t, reopened)
+			task, log := state.Tasks["task"], state.Runs["attempt"].ActiveTime[workerTime]
+			want := []activeInterval{{start, end}}
+			if scenario == "completed" {
+				want = append(want, activeInterval{followStart, followStart + 2_000})
+			}
+			if task.Status != Review || task.WorkTimeSince != cycle || log.Open != nil ||
+				log.Incomplete != (scenario == "approval wait") || !reflect.DeepEqual(log.Intervals, want) {
+				t.Fatalf("after duplicate completion and restart: card %s, timing %+v, want intervals %v", task.Status, log, want)
+			}
+		})
+	}
+}
+
 func TestActiveTimeQuotaRetryRejectsPriorCycleActivity(t *testing.T) {
 	for _, source := range []string{"start notification", "inventory", "completion during launch", "start with delayed timestamp"} {
 		t.Run(source, func(t *testing.T) {

@@ -450,12 +450,19 @@ func observeRun(state *State, task *Task, run *Run, session Session, projectID s
 				if finished || prior {
 					previous.rememberObservedTurn(turn)
 				}
+				if unconfirmed && !prior && status == SessionWaiting {
+					// Keep the wait boundary while the turn's cycle is uncertain.
+					previous.rememberWaitBoundary(timing.at, turn)
+				}
 				if timing.hasSavedNativeTime() {
 					timing.timestampsOnly = true
 					previous.activeTime = timing
 				}
 			}
 			return nil
+		}
+		if task.Status == Review && run.Phase == phaseReview && previous != nil {
+			run.recordCompletedFollowUp(key, previous, session)
 		}
 	}
 	if run.Imported && task.Source == "imported" && task.ProjectID == "" {
