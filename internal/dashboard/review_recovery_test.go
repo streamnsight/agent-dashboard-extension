@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -27,41 +28,72 @@ func TestReviewRecoveryResumesPreparedReviewer(t *testing.T) {
 }
 
 func TestReviewRecoveryRecordsSavedReviewerTime(t *testing.T) {
-	ctx := context.Background()
-	engine, fixture, project, _, run, source := reviewWorkerFixture(t, "auto_review", "pilot")
-	ticket := prepareReviewerForRecovery(t, engine, project, run, source)
-	session := *readState(t, engine.store).Sessions[sessionKey(CodexAgent, ticket.Turn.SessionID)]
-	startedAt := time.Now().Add(-10 * time.Second).Unix()
-	must(t, engine.store.Change(ctx, func(state *State) error {
-		turn := state.Projects[project.ID].reviewCodexTurn()
-		turn.Phase, turn.Started = coordinationSending, startedAt*1_000
-		return nil
-	}))
-	// Codex finishes the review before the runner receives either the receipt or live status.
-	codex := engine.providers[CodexAgent].(*Codex)
-	client, err := codex.connected(ctx)
-	must(t, err)
-	nativeID, err := codex.startTurn(ctx, client, session, Reply{Text: ticket.marker() + "\nCheck the worker result."}, codex.projectApprovals(ctx, client, &project))
-	must(t, err)
-	must(t, client.conn.Close())
-	finishReview(t, fixture, &ticket, verifiedReview(source, "Verified while the runner was disconnected."), 0)
-	fixture.mu.Lock()
-	thread := fixture.threads[session.ID]
-	thread.Turns[0].StartedAt, thread.Turns[0].CompletedAt = startedAt, startedAt+7
-	fixture.mu.Unlock()
+	for _, scenario := range []struct {
+		name          string
+		turns         []activeInterval // In seconds from the first saved start.
+		lastTurnBound bool
+	}{
+		{name: "single completed turn", turns: []activeInterval{{0, 7}}},
+		{name: "two offline answers with the last receipt saved", turns: []activeInterval{{0, 7}, {40, 44}, {50, 53}}, lastTurnBound: true},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			ctx := context.Background()
+			engine, fixture, project, _, run, source := reviewWorkerFixture(t, "auto_review", "pilot")
+			ticket := prepareReviewerForRecovery(t, engine, project, run, source)
+			session := *readState(t, engine.store).Sessions[sessionKey(CodexAgent, ticket.Turn.SessionID)]
+			startedAt := time.Now().Add(-time.Minute).Unix()
+			must(t, engine.store.Change(ctx, func(state *State) error {
+				turn := state.Projects[project.ID].reviewCodexTurn()
+				turn.Phase, turn.Started = coordinationSending, startedAt*1_000
+				return nil
+			}))
+			codex := engine.providers[CodexAgent].(*Codex)
+			client, err := codex.connected(ctx)
+			must(t, err)
+			approvals := codex.projectApprovals(ctx, client, &project)
+			prompt := ticket.marker() + "\nCheck the worker result."
+			var nativeID string
+			for i := range scenario.turns {
+				nativeID, err = codex.startTurn(ctx, client, session, Reply{Text: prompt}, approvals)
+				must(t, err)
+				if i < len(scenario.turns)-1 {
+					fixture.finish(t, session.ID, blockingInputMarker+"\nWhich input should the fixture use?", 0)
+					prompt = "Use the small fixture."
+				}
+			}
+			must(t, client.conn.Close())
+			finishReview(t, fixture, &ticket, verifiedReview(source, "Verified while the runner was disconnected."), 0)
+			want := make([]activeInterval, len(scenario.turns))
+			fixture.mu.Lock()
+			thread := fixture.threads[session.ID]
+			for i, interval := range scenario.turns {
+				start, end := startedAt+interval.Start, startedAt+interval.End
+				thread.Turns[i].StartedAt, thread.Turns[i].CompletedAt = start, end
+				want[i] = activeInterval{start * 1_000, end * 1_000}
+			}
+			fixture.mu.Unlock()
+			if scenario.lastTurnBound {
+				must(t, engine.store.Change(ctx, func(state *State) error {
+					turn := state.Projects[project.ID].reviewCodexTurn()
+					turn.NativeID, turn.Phase = nativeID, coordinationSubmitted
+					state.Sessions[sessionKey(CodexAgent, session.ID)].rememberWaitBoundary((startedAt+20)*1_000, "")
+					return nil
+				}))
+			}
 
-	engine = fixture.restart(t, engine)
-	for range 2 {
-		engine.reconcile(ctx)
-		stored := readState(t, engine.store).Runs[run.ID]
-		if result := stored.currentProjectReview(); result == nil || result.NativeTurn != nativeID || result.Report == nil {
-			t.Fatalf("review result was not recovered: %+v", result)
-		}
-		log := stored.ActiveTime[reviewerTime]
-		want := activeInterval{startedAt * 1_000, (startedAt + 7) * 1_000}
-		if log == nil || log.Incomplete || log.Open != nil || len(log.Intervals) != 1 || log.Intervals[0] != want {
-			t.Fatalf("review timing = %+v, want one saved interval %+v", log, want)
-		}
+			engine = fixture.restart(t, engine)
+			for range 2 {
+				engine.reconcile(ctx)
+				stored := readState(t, engine.store).Runs[run.ID]
+				if result := stored.currentProjectReview(); result == nil || result.NativeTurn != nativeID || result.Report == nil {
+					t.Fatalf("review result was not recovered: %+v", result)
+				}
+				log := stored.ActiveTime[reviewerTime]
+				if log == nil || log.Incomplete || log.Open != nil || !slices.Equal(log.Intervals, want) {
+					t.Fatalf("review timing = %+v, want saved intervals %v", log, want)
+				}
+			}
+		})
 	}
 }
 

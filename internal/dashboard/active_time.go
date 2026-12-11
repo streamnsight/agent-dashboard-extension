@@ -975,13 +975,9 @@ func (log *activeTimeLog) recordUnobservedTurn(key, turn string, saved nativeTur
 	}
 }
 
-func (state *State) recordCompletedReviewerTime(project *Project, ticket *finishedReviewTurn, session *Session, nativeID string) {
+func (state *State) recordCompletedReviewerTime(project *Project, ticket *finishedReviewTurn, session *Session, turns []codexTurn) {
 	obs := session.activeTime
-	if nativeID == "" || obs.savedTurns == nil || session.ID != ticket.Turn.SessionID {
-		return
-	}
-	saved := (*obs.savedTurns)[nativeID]
-	if saved.completion == "" || !saved.hasWork {
+	if len(turns) == 0 || obs.savedTurns == nil || session.ID != ticket.Turn.SessionID {
 		return
 	}
 	task, run := state.Tasks[ticket.TaskKey], state.Runs[ticket.Result.RunID]
@@ -992,29 +988,44 @@ func (state *State) recordCompletedReviewerTime(project *Project, ticket *finish
 	}
 	key := sessionKey(CodexAgent, session.ID)
 	log := run.ActiveTime[reviewerTime]
-	if log != nil && log.Session == key && (log.Turn == nativeID || log.NativeTurns[nativeID]) {
-		return
-	}
-	log = run.timeLog(reviewerTime)
-	if log.Open != nil {
-		state.observeActiveTime(run, reviewerTime, session, false)
-		if log.Open != nil {
-			return
-		}
-	}
-	log.rememberNativeTurn(key, nativeID)
-	log.Session, log.Turn, log.Observed = key, nativeID, max(log.Observed, obs.at)
 	// Saved Codex timestamps have second precision. The ticket establishes ownership within that second.
 	since := max(run.WorkTimeSince, ticket.Turn.Started/1000*1000)
-	saved.Start, saved.End = obs.savedNativeStart(nativeID), obs.savedNativeEnd(nativeID)
 	events := session.activityEvents()
-	waited := events.WaitTurns[nativeID] || events.LastWaitTurn == nativeID ||
-		(events.LastWaitTurn == "" && events.LastWaitAt > 0 && events.LastWaitAt >= max(saved.Start, since))
-	if (saved.Start > 0 && saved.Start/1000 < since/1000) || (saved.End > 0 && saved.End/1000 < since/1000) {
-		log.markIncomplete()
-		return
+	for index, turn := range turns {
+		nativeID := turn.ID
+		saved := (*obs.savedTurns)[nativeID]
+		if saved.completion == "" || !saved.hasWork ||
+			(log != nil && log.Session == key && (log.Turn == nativeID || log.NativeTurns[nativeID])) {
+			continue
+		}
+		log = run.timeLog(reviewerTime)
+		if log.Open != nil && (log.Session != key || log.Turn != session.TurnID || session.taskStatus() != SessionActive) {
+			state.observeActiveTime(run, reviewerTime, session, false)
+			if log.Open != nil {
+				return
+			}
+		}
+		log.rememberNativeTurn(key, nativeID)
+		if log.Session != key || (log.Open == nil && index == len(turns)-1) {
+			log.Session, log.Turn, log.Observed = key, nativeID, max(log.Observed, obs.at)
+		}
+		saved.Start, saved.End = obs.savedNativeStart(nativeID), obs.savedNativeEnd(nativeID)
+		if (saved.Start > 0 && saved.Start/1000 < since/1000) || (saved.End > 0 && saved.End/1000 < since/1000) {
+			log.markIncomplete()
+			continue
+		}
+		// A wait between two turns is outside both saved intervals.
+		waited := events.WaitTurns[nativeID] || events.LastWaitTurn == nativeID ||
+			(events.LastWaitTurn == "" && events.LastWaitAt > 0 && events.LastWaitAt >= max(saved.Start, since) &&
+				(saved.End == 0 || events.LastWaitAt < saved.End))
+		log.recordUnobservedTurn(key, nativeID, saved, since, waited)
+		if index > 0 {
+			if bounds := log.Native[turns[index-1].ID]; bounds != nil && bounds.Session == key && bounds.AnswerWaitAt > 0 {
+				// The continuation's own boundaries now carry any uncertainty about its timing.
+				bounds.ObservedFollowUp = nativeID
+			}
+		}
 	}
-	log.recordUnobservedTurn(key, nativeID, saved, since, waited)
 }
 
 func (run *Run) noteUnmeasuredWait(role, key string, session *Session) {

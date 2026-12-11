@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"slices"
 	"strings"
 	"time"
 )
@@ -85,22 +86,33 @@ func (e *Engine) confirmFinishedReview(ctx context.Context, codex *Codex, projec
 		observed = &copy
 	}
 	threadFound := err == nil
-	var native codexTurn
-	for _, turn := range thread.Turns {
-		if turn.ID == ticket.Turn.NativeID || (ticket.Turn.NativeID == "" && turnHasPrompt(turn, ticket.marker())) {
-			native = turn
-			break
+	nativeIndex := slices.IndexFunc(thread.Turns, func(turn codexTurn) bool {
+		if ticket.Turn.NativeID != "" {
+			return turn.ID == ticket.Turn.NativeID
 		}
-	}
+		return turnHasPrompt(turn, ticket.marker())
+	})
+	var native codexTurn
+	var reviewTurns []codexTurn
 	var total int64
 	last := codexTurn{}
 	if len(thread.Turns) > 0 {
 		last = thread.Turns[len(thread.Turns)-1]
 	}
-	if native.ID != "" {
+	if nativeIndex >= 0 && thread.Turns[nativeIndex].ID != "" {
+		native = thread.Turns[nativeIndex]
+		first := nativeIndex
+		// The persisted native ID can already point to an answer turn.
+		if start := slices.IndexFunc(thread.Turns[:nativeIndex], func(turn codexTurn) bool {
+			return turnHasPrompt(turn, ticket.marker())
+		}); start >= 0 {
+			first = start
+		}
 		if turnNeedsInput(native) || project.WaitingReviews[ticket.TaskKey] != nil {
 			native = last // The user can continue a reviewer that asked a question.
+			nativeIndex = len(thread.Turns) - 1
 		}
+		reviewTurns = thread.Turns[first : nativeIndex+1]
 		total, err = rolloutTokenTotal(thread, native.ID)
 		if err != nil {
 			return err
@@ -158,7 +170,7 @@ func (e *Engine) confirmFinishedReview(ctx context.Context, codex *Codex, projec
 			return nil
 		}
 		state.Sessions[key] = observed
-		state.recordCompletedReviewerTime(registered, current, observed, native.ID)
+		state.recordCompletedReviewerTime(registered, current, observed, reviewTurns)
 		task, run := state.Tasks[ticket.TaskKey], state.Runs[result.RunID]
 		var staleReason string
 		if !result.matches(*state, task, run) || !currentTaskDefinition(*state, task, run) {
