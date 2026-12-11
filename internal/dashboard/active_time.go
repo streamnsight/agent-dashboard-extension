@@ -4,6 +4,7 @@
 package dashboard
 
 import (
+	"encoding/json"
 	"slices"
 	"strings"
 )
@@ -53,6 +54,7 @@ type nativeTimeBoundaries struct {
 	EarlierEnds      []int  `json:"earlierEnds,omitempty"`
 	EndAt            int64  `json:"endAt,omitempty"`
 	WaitAt           int64  `json:"waitAt,omitempty"` // First wait since activity was last confirmed for this turn.
+	WaitItem         string `json:"waitItem,omitempty"`
 	AnswerWaitAt     int64  `json:"answerWaitAt,omitempty"`
 	ObservedFollowUp string `json:"observedFollowUp,omitempty"`
 }
@@ -62,6 +64,7 @@ type nativeTurnTiming struct {
 	completion string
 	nextTurn   string
 	hasWork    bool
+	items      []json.RawMessage
 }
 
 // An observation belongs to a single store update. Updated on a Session can
@@ -76,6 +79,8 @@ type activeTimeObservation struct {
 	nativeTurn       string
 	nativeCompletion string
 	waitTurn         string
+	waitItem         string
+	waitApproval     bool
 	timestampsOnly   bool
 	savedTurns       *map[string]nativeTurnTiming // Keep Session comparable.
 }
@@ -392,11 +397,16 @@ func (log *activeTimeLog) refineNativeTurn(key, turn string, at int64, saved nat
 		return
 	}
 	if bounds.WaitAt > 0 && saved.completion != "" && at > bounds.WaitAt && saved.End <= at {
-		// A successful turn can finish after a wait without a measured resume.
-		if saved.completion == "completed" && (saved.End == 0 || saved.End > bounds.WaitAt) {
+		// A failed or interrupted turn can still have executed the approved item.
+		executed, resolved := saved.approvalResult(bounds.WaitItem)
+		afterWait := saved.End == 0 || saved.End > bounds.WaitAt
+		if afterWait && (saved.completion == "completed" || executed) {
 			log.Incomplete = true
 		}
-		bounds.WaitAt = 0
+		// The terminal status can arrive before the saved approval outcome.
+		if bounds.WaitItem == "" || resolved || saved.completion == "completed" || !afterWait {
+			bounds.WaitAt, bounds.WaitItem = 0, ""
+		}
 	}
 	if bounds.StartInterval > 0 && saved.Start > bounds.StartAfter && saved.Start <= at {
 		var interval *activeInterval
@@ -464,6 +474,13 @@ func (run *Run) noteUnmeasuredWait(role, key string, session *Session) {
 				bounds := log.nativeBoundaries(key, waitTurn)
 				if bounds.WaitAt == 0 {
 					bounds.WaitAt = session.activeTime.at
+				}
+				if bounds.WaitItem == "" {
+					obs := session.activeTime
+					bounds.WaitItem = obs.waitItem
+					if bounds.WaitItem == "" && obs.waitApproval && obs.savedTurns != nil {
+						bounds.WaitItem = (*obs.savedTurns)[waitTurn].pendingApprovalItem()
+					}
 				}
 			}
 		}
@@ -584,7 +601,7 @@ func (state *State) observeActiveTime(run *Run, role string, session *Session, e
 	log.Observed = obs.at
 	if native {
 		if bounds := log.Native[session.TurnID]; bounds != nil && obs.at >= bounds.WaitAt {
-			bounds.WaitAt = 0
+			bounds.WaitAt, bounds.WaitItem = 0, ""
 		}
 	}
 	if obs.hookEvent != "" {

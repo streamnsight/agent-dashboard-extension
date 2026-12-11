@@ -145,6 +145,9 @@ func (c *Codex) event(client *rpcSocket, message rpcMessage) {
 		if completed {
 			observed.end = event.Turn.CompletedAt * 1000
 			observed.nativeCompletion = event.Turn.Status
+			if len(event.Turn.Items) != 0 {
+				observed.addSavedTurnTimes([]codexTurn{event.Turn})
+			}
 		}
 	}
 	if (started || completed || (request && (eventTurn != "" || event.ItemID != ""))) &&
@@ -227,10 +230,9 @@ func (c *Codex) event(client *rpcSocket, message rpcMessage) {
 			case "active":
 				entry.status, entry.reason = SessionActive, ""
 				updateStatus = true
-				for _, flag := range event.Status.Flags {
-					if flag == "waitingOnApproval" || flag == "waitingOnUserInput" {
-						entry.status, entry.reason = SessionWaiting, "Waiting for Codex input"
-					}
+				observed.waitApproval = slices.Contains(event.Status.Flags, "waitingOnApproval")
+				if observed.waitApproval || slices.Contains(event.Status.Flags, "waitingOnUserInput") {
+					entry.status, entry.reason = SessionWaiting, "Waiting for Codex input"
 				}
 			case "idle":
 				// Another client can own the turn and receive its completion.
@@ -285,9 +287,9 @@ func (c *Codex) event(client *rpcSocket, message rpcMessage) {
 		if observed.status == SessionIdle && status == "" {
 			status = SessionIdle
 		}
-		if requestStatus, requestReason, requestTurn := entry.requestStatus(true); observed.status != SessionFailed && requestStatus != "" {
+		if requestStatus, requestReason, request := entry.requestStatus(true); observed.status != SessionFailed && requestStatus != "" {
 			status, reason = requestStatus, requestReason
-			observed.waitTurn = requestTurn
+			observed.waitTurn, observed.waitItem = request.turnID, request.timingApprovalItem()
 		}
 	}
 	c.eventsMu.Unlock()
@@ -368,7 +370,8 @@ func (c *Codex) recordWorkerObservation(ctx context.Context, threadID string, ti
 		observation := *session
 		update(&observation)
 		newWaitTurn := timing.waitTurn != "" && timing.waitTurn != session.activityEvents().LastWaitTurn
-		if observation.TurnID != session.TurnID || observation.taskStatus() != session.taskStatus() || timing.hasSavedNativeTime() || newWaitTurn {
+		if observation.TurnID != session.TurnID || observation.taskStatus() != session.taskStatus() ||
+			timing.hasSavedNativeTime() || newWaitTurn || timing.waitItem != "" {
 			observation.activeTime = timing
 		}
 		observation.Updated = max(timing.at, session.Updated+1)
@@ -378,7 +381,7 @@ func (c *Codex) recordWorkerObservation(ctx context.Context, threadID string, ti
 
 // A disconnected client can still have a request that will be replayed on resume.
 // Prefer the live connection when both clients have reported a question.
-func (e *codexEvents) requestStatus(keepDisconnected bool) (status, reason, turnID string) {
+func (e *codexEvents) requestStatus(keepDisconnected bool) (status, reason string, pending codexRequest) {
 	var first, disconnected codexRequest
 	for id, request := range e.requests {
 		if request.client.closed() {
@@ -397,9 +400,17 @@ func (e *codexEvents) requestStatus(keepDisconnected bool) (status, reason, turn
 		if len(first.Questions) != 0 {
 			reason += " · " + first.Questions[0].Text
 		}
-		return SessionWaiting, firstNonempty(bounded(reason, 650), "Waiting for Codex input"), first.turnID
+		return SessionWaiting, firstNonempty(bounded(reason, 650), "Waiting for Codex input"), first
 	}
-	return "", "", ""
+	return "", "", codexRequest{}
+}
+
+func (request codexRequest) timingApprovalItem() string {
+	switch request.method {
+	case "item/commandExecution/requestApproval", "item/fileChange/requestApproval":
+		return request.itemID
+	}
+	return ""
 }
 
 // The caller holds eventsMu.

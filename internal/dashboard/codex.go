@@ -358,17 +358,25 @@ func (turn codexTurn) finished() bool {
 	return turn.Status == "completed" || turn.Status == "failed" || turn.Status == "interrupted"
 }
 
+type codexTimingItem struct {
+	ID       string `json:"id"`
+	Type     string `json:"type"`
+	Text     string `json:"text"`
+	Status   string `json:"status"`
+	ExitCode *int   `json:"exitCode"`
+}
+
+func readCodexTimingItem(raw json.RawMessage) codexTimingItem {
+	var item codexTimingItem
+	if json.Unmarshal(raw, &item) != nil {
+		return codexTimingItem{}
+	}
+	return item
+}
+
 func (turn codexTurn) hasSavedWork() bool {
 	return slices.ContainsFunc(turn.Items, func(raw json.RawMessage) bool {
-		var item struct {
-			Type     string `json:"type"`
-			Text     string `json:"text"`
-			Status   string `json:"status"`
-			ExitCode *int   `json:"exitCode"`
-		}
-		if json.Unmarshal(raw, &item) != nil {
-			return false
-		}
+		item := readCodexTimingItem(raw)
 		switch item.Type {
 		case "agentMessage", "plan":
 			return strings.TrimSpace(item.Text) != ""
@@ -381,9 +389,50 @@ func (turn codexTurn) hasSavedWork() bool {
 	})
 }
 
+func (item codexTimingItem) canRequireApproval() bool {
+	return item.Type == "commandExecution" || item.Type == "fileChange"
+}
+
+func (saved nativeTurnTiming) pendingApprovalItem() string {
+	if saved.completion != "" {
+		return ""
+	}
+	// The live approval flag can accompany a transcript without a request ID.
+	// Only a single pending command or edit identifies the item in that case.
+	var pending string
+	for _, raw := range saved.items {
+		item := readCodexTimingItem(raw)
+		if item.ID == "" || !item.canRequireApproval() || item.Status != "inProgress" || item.ExitCode != nil {
+			continue
+		}
+		if pending != "" && pending != item.ID {
+			return ""
+		}
+		pending = item.ID
+	}
+	return pending
+}
+
+func (saved nativeTurnTiming) approvalResult(id string) (executed, resolved bool) {
+	if id == "" {
+		return false, false
+	}
+	for _, raw := range saved.items {
+		item := readCodexTimingItem(raw)
+		if item.ID == id && item.canRequireApproval() {
+			if item.Status == "declined" {
+				return false, true
+			}
+			executed = item.ExitCode != nil || item.Status == "completed"
+			return executed, executed
+		}
+	}
+	return false, false
+}
+
 func (obs *activeTimeObservation) addSavedTurnTimes(turns []codexTurn) {
 	for i, turn := range turns {
-		if turn.ID == "" || (turn.StartedAt <= 0 && turn.CompletedAt <= 0 && !turn.finished()) {
+		if turn.ID == "" || (turn.StartedAt <= 0 && turn.CompletedAt <= 0 && !turn.finished() && len(turn.Items) == 0) {
 			continue
 		}
 		if obs.savedTurns == nil {
@@ -399,6 +448,9 @@ func (obs *activeTimeObservation) addSavedTurnTimes(turns []codexTurn) {
 		if turn.finished() {
 			saved.completion = turn.Status
 			saved.hasWork = saved.hasWork || turn.Status == "completed" || turn.hasSavedWork()
+		}
+		if len(turn.Items) != 0 {
+			saved.items = turn.Items
 		}
 		if i+1 < len(turns) && turns[i+1].ID != "" {
 			saved.nextTurn = turns[i+1].ID
@@ -430,11 +482,9 @@ func (c *Codex) threadSession(thread codexThread, known Session) Session {
 	switch thread.Status.Type {
 	case "active":
 		result.Status = SessionActive
-		for _, flag := range thread.Status.Flags {
-			if flag == "waitingOnApproval" || flag == "waitingOnUserInput" {
-				result.Status = SessionWaiting
-				result.Reason = "Waiting for Codex input"
-			}
+		result.activeTime.waitApproval = slices.Contains(thread.Status.Flags, "waitingOnApproval")
+		if result.activeTime.waitApproval || slices.Contains(thread.Status.Flags, "waitingOnUserInput") {
+			result.Status, result.Reason = SessionWaiting, "Waiting for Codex input"
 		}
 	case "idle":
 		result.Status = SessionIdle
@@ -455,9 +505,9 @@ func (c *Codex) threadSession(thread codexThread, known Session) Session {
 			(result.Status != SessionActive || event.status == SessionWaiting) {
 			result.Status, result.Reason = event.status, event.reason
 		}
-		if status, reason, turnID := event.requestStatus(liveWaiting); status != "" {
+		if status, reason, request := event.requestStatus(liveWaiting); status != "" {
 			result.Status, result.Reason = status, reason
-			result.activeTime.waitTurn = turnID
+			result.activeTime.waitTurn, result.activeTime.waitItem = request.turnID, request.timingApprovalItem()
 		}
 	}
 	c.eventsMu.Unlock()

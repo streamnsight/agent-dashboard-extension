@@ -648,17 +648,28 @@ func TestActiveTimeWaitResumeRestartAndProjectScope(t *testing.T) {
 }
 
 func TestActiveTimeMarksUnobservedResumeAfterWait(t *testing.T) {
+	const earlierCommand = `{"id":"earlier","type":"commandExecution","status":"completed","exitCode":0}`
+	const pendingCommand = `{"id":"approved","type":"commandExecution","status":"inProgress"}`
+	const executedCommand = `{"id":"approved","type":"commandExecution","status":"failed","exitCode":1}`
+	const declinedCommand = `{"id":"approved","type":"commandExecution","status":"declined"}`
+	const executedEdit = `{"id":"approved","type":"fileChange","status":"completed"}`
+	const pendingEdit = `{"id":"approved","type":"fileChange","status":"inProgress"}`
 	for _, scenario := range []struct {
-		name                                    string
+		name, terminal, pending, result         string
 		resume, legacy, notification, laterWait bool
-		interrupted                             bool
+		resultDelayed, incomplete               bool
 	}{
 		{name: "observed resume", resume: true},
-		{name: "completion while offline"},
-		{name: "wait recorded by an earlier runner", legacy: true},
-		{name: "completion notification without timestamps", notification: true},
-		{name: "earlier completion arrives during another turn's wait", laterWait: true},
-		{name: "interrupted while waiting", interrupted: true},
+		{name: "completion while offline", incomplete: true},
+		{name: "wait recorded by an earlier runner", legacy: true, incomplete: true},
+		{name: "completion notification without timestamps", notification: true, incomplete: true},
+		{name: "earlier completion arrives during another turn's wait", laterWait: true, incomplete: true},
+		{name: "interrupted while waiting", terminal: "interrupted"},
+		{name: "offline approval executes before failure", terminal: "failed", pending: pendingCommand, result: executedCommand, incomplete: true},
+		{name: "offline approval applies an edit before interruption", terminal: "interrupted", pending: pendingEdit, result: executedEdit, incomplete: true},
+		{name: "failure notification precedes approval result", terminal: "failed", pending: pendingCommand, result: executedCommand, resultDelayed: true, incomplete: true},
+		{name: "prior work and declined approval", terminal: "interrupted", pending: pendingCommand, result: declinedCommand},
+		{name: "observed approval resume before failure", terminal: "failed", pending: pendingCommand, result: executedCommand, resume: true},
 	} {
 		t.Run(scenario.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -696,6 +707,9 @@ func TestActiveTimeMarksUnobservedResumeAfterWait(t *testing.T) {
 			}
 			work := codexTurn{ID: "work", Status: "inProgress", StartedAt: base + 1}
 			poll(2, "active", nil, work)
+			if scenario.pending != "" {
+				work.Items = []json.RawMessage{json.RawMessage(earlierCommand), json.RawMessage(scenario.pending)}
+			}
 			poll(4, "active", []string{"waitingOnApproval"}, work)
 			poll(6, "active", []string{"waitingOnApproval"}, work)
 			want := []activeInterval{span(1, 4)}
@@ -714,9 +728,25 @@ func TestActiveTimeMarksUnobservedResumeAfterWait(t *testing.T) {
 				poll(12, "active", nil, work)
 				want = append(want, span(12, 15))
 			}
-			work.Status, work.CompletedAt = "completed", base+15
-			if scenario.interrupted {
-				work.Status = "interrupted"
+			work.Status, work.CompletedAt = firstNonempty(scenario.terminal, "completed"), base+15
+			notifyCompletion := func(status string) {
+				t.Helper()
+				codex := NewEngine(store, ProviderConfig{}).providers[CodexAgent].(*Codex)
+				codex.threadEvents(threadID).costTurn = work.ID
+				params, err := json.Marshal(map[string]any{"threadId": threadID, "turn": codexTurn{ID: work.ID, Status: status}})
+				must(t, err)
+				codex.event(&rpcSocket{done: make(chan struct{})}, rpcMessage{Method: "turn/completed", Params: params})
+			}
+			if scenario.resultDelayed {
+				notifyCompletion(work.Status)
+				during := readState(t, store).Runs[attempt].ActiveTime[workerTime]
+				if during.Incomplete || during.Native[work.ID] == nil || during.Native[work.ID].WaitItem != "approved" {
+					t.Fatalf("failure without saved items should retain the approval: %+v", during)
+				}
+				restart()
+			}
+			if scenario.result != "" {
+				work.Items[1] = json.RawMessage(scenario.result)
 			}
 			turns := []codexTurn{work}
 			if scenario.laterWait {
@@ -734,10 +764,7 @@ func TestActiveTimeMarksUnobservedResumeAfterWait(t *testing.T) {
 			}
 			finish := func() {
 				if scenario.notification {
-					codex := NewEngine(store, ProviderConfig{}).providers[CodexAgent].(*Codex)
-					codex.threadEvents(threadID).costTurn = work.ID
-					codex.event(&rpcSocket{done: make(chan struct{})}, rpcMessage{Method: "turn/completed",
-						Params: json.RawMessage(`{"threadId":"thread","turn":{"id":"work","status":"completed"}}`)})
+					notifyCompletion(work.Status)
 					return
 				}
 				poll(26, "idle", nil, turns...)
@@ -753,12 +780,44 @@ func TestActiveTimeMarksUnobservedResumeAfterWait(t *testing.T) {
 					t.Fatalf("board %q should retain the attempt in review: %+v", scope, card)
 				}
 				log := board.Runs[attempt].ActiveTime[workerTime]
-				incomplete := !scenario.resume && !scenario.interrupted
-				if log == nil || log.Open != nil || log.Incomplete != incomplete || !reflect.DeepEqual(log.Intervals, want) {
-					t.Fatalf("board %q timing = %+v, want %v with incomplete=%v", scope, log, want, incomplete)
+				if log == nil || log.Open != nil || log.Incomplete != scenario.incomplete || !reflect.DeepEqual(log.Intervals, want) {
+					t.Fatalf("board %q timing = %+v, want %v with incomplete=%v", scope, log, want, scenario.incomplete)
 				}
 			}
 		})
+	}
+}
+
+func TestActiveTimeMatchesNativeApprovalRequestAfterRestart(t *testing.T) {
+	store, newProvider, client := activeTimeCodexFixture(t)
+	codex := newProvider()
+	event := func(method, id, params string) {
+		t.Helper()
+		codex.event(client, rpcMessage{Method: method, ID: json.RawMessage(id), Params: json.RawMessage(params)})
+	}
+	start := time.Now().Unix() - 10
+	event("turn/started", "", fmt.Sprintf(`{"threadId":"thread","turn":{"id":"work","status":"inProgress","startedAt":%d}}`, start))
+	event("thread/status/changed", "", `{"threadId":"thread","status":{"type":"active","activeFlags":["waitingOnApproval"]}}`)
+	event("item/commandExecution/requestApproval", `"permission"`, `{"threadId":"thread","turnId":"work","itemId":"approved"}`)
+	before := readState(t, store).Runs["attempt"].ActiveTime[workerTime]
+	if before == nil || before.Open != nil || len(before.Intervals) != 1 || before.Native["work"] == nil ||
+		before.Native["work"].WaitItem != "approved" {
+		t.Fatalf("approval request should identify the item even without a waiting transcript: %+v", before)
+	}
+	must(t, store.Close())
+	reopened, err := OpenStore(store.dataDir)
+	must(t, err)
+	t.Cleanup(func() { _ = reopened.Close() })
+	codex = newProvider()
+	codex.store = reopened
+	codex.threadEvents("thread").costTurn = "work"
+
+	const finished = `{"threadId":"thread","turn":{"id":"work","status":"failed","items":[{"id":"approved","type":"commandExecution","status":"completed","exitCode":0}]}}`
+	event("turn/completed", "", finished)
+	event("turn/completed", "", finished)
+	after := readState(t, reopened).Runs["attempt"].ActiveTime[workerTime]
+	if after.Open != nil || !after.Incomplete || !reflect.DeepEqual(after.Intervals, before.Intervals) {
+		t.Fatalf("replayed completion should qualify the measured interval: got %+v, want %v", after, before.Intervals)
 	}
 }
 
