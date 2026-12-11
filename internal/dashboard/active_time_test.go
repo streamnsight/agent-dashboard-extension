@@ -805,6 +805,63 @@ func quotaTimingFixture(t *testing.T) (*Store, *Codex, *rpcSocket, int64) {
 	return store, codex, client, base
 }
 
+func TestActiveTimeQuotaRetryRecognizesOrderedFollowUp(t *testing.T) {
+	ctx := context.Background()
+	store, codex, _, old := quotaTimingFixture(t)
+	engine := NewEngine(store, ProviderConfig{})
+	cycle := readState(t, store).Tasks["task"].WorkTimeSince
+	start := (cycle/1_000 + 1) * 1_000
+	oldTurn := codexTurn{ID: "quota-turn", Status: "failed", StartedAt: old/1_000 + 2, CompletedAt: old/1_000 + 5}
+	poll := func(at int64, status string, turns ...codexTurn) {
+		t.Helper()
+		thread := codexThread{ID: "thread", UpdatedAt: at / 1_000, Turns: turns}
+		thread.Status.Type = status
+		observed := codex.threadSession(thread, *readState(t, store).Sessions["codex:thread"])
+		observed.activeTime.at = at
+		must(t, engine.applySnapshot(ctx, providerSnapshot{agent: CodexAgent, sessions: []Session{observed}}))
+	}
+	poll(start, "active", oldTurn, codexTurn{ID: "unconfirmed", Status: "inProgress"})
+	state := readState(t, store)
+	if state.Tasks["task"].Status != TODO || len(state.Runs["attempt"].ActiveTime) != 0 {
+		t.Fatal("an untimed turn following archived work opened the queued retry")
+	}
+
+	end := start + 4_000
+	retry := codexTurn{ID: "retry", StartedAt: start / 1_000, Status: "inProgress"}
+	poll(start+500, "active", oldTurn, retry)
+	retry.Status, retry.CompletedAt = "completed", end/1_000
+	poll(end+500, "idle", oldTurn, retry)
+	if task := readState(t, store).Tasks["task"]; task.Status != Review {
+		t.Fatalf("the completed retry should be in Review, got %s", task.Status)
+	}
+
+	first := start + 10_000
+	followUp := codexTurn{ID: "follow-up", Status: "inProgress"}
+	poll(first, "active", oldTurn, retry, followUp)
+	poll(first+5_000, "active", oldTurn, retry, followUp)
+	state = readState(t, store)
+	task, log := state.Tasks["task"], state.Runs["attempt"].ActiveTime[workerTime]
+	if task.Status != InProgress || task.WorkTimeSince != cycle || log.Turn != followUp.ID ||
+		!reflect.DeepEqual(log.Open, &activeInterval{first, first + 5_000}) ||
+		!reflect.DeepEqual(log.Intervals, []activeInterval{{start, end}}) {
+		t.Fatalf("the confirmed follow-up should resume the same cycle: card %s, timing %+v", task.Status, log)
+	}
+
+	stop := first + 7_000
+	followUp.Status = "completed"
+	poll(stop, "idle", oldTurn, retry, followUp)
+	must(t, store.Close())
+	reopened, err := OpenStore(store.dataDir)
+	must(t, err)
+	t.Cleanup(func() { _ = reopened.Close() })
+	state = readState(t, reopened)
+	task, log = state.Tasks["task"], state.Runs["attempt"].ActiveTime[workerTime]
+	if task.Status != Review || task.WorkTimeSince != cycle || log.Open != nil ||
+		!reflect.DeepEqual(log.Intervals, []activeInterval{{start, end}, {first, stop}}) {
+		t.Fatalf("completion and restart should preserve 11s in the same cycle: card %s, timing %+v", task.Status, log)
+	}
+}
+
 func TestActiveTimeQuotaRetryRejectsPriorCycleActivity(t *testing.T) {
 	for _, source := range []string{"start notification", "inventory", "completion during launch", "start with delayed timestamp"} {
 		t.Run(source, func(t *testing.T) {

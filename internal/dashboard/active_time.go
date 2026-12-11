@@ -139,8 +139,22 @@ func (run *Run) needsRetryTurnTime(task *Task, previous *Session, turn string, o
 	if run.WorkTimeSince <= run.Created && len(run.ActiveTimeHistory) == 0 {
 		return false
 	}
-	if task.Status != TODO && previous != nil && (turn == "" || turn == previous.TurnID) {
-		return false
+	if task.Status != TODO && previous != nil {
+		if turn == "" || turn == previous.TurnID {
+			return false
+		}
+		// Saved turn order can confirm an untimed follow-up to work in this cycle.
+		if obs.savedTurns != nil {
+			prior := (*obs.savedTurns)[previous.TurnID]
+			if prior.completion != "" && prior.nextTurn == turn {
+				key := sessionKey(previous.Agent, previous.ID)
+				for _, role := range [...]string{workerTime, repairTime} {
+					if log := run.ActiveTime[role]; log != nil && log.Session == key && log.Turn == previous.TurnID {
+						return false
+					}
+				}
+			}
+		}
 	}
 	if turn != "" && turn == obs.confirmedTurn && obs.at >= run.WorkTimeSince {
 		return false

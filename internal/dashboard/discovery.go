@@ -442,8 +442,8 @@ func observeRun(state *State, task *Task, run *Run, session Session, projectID s
 		// Inventory can report an active thread before it identifies the new turn.
 		finished := task.Status == TODO && status == SessionActive && session.turnFinished(turn)
 		prior := run.priorWorkTimeTurn(key, turn, timing)
-		// A start receipt identifies the new turn while its saved timestamps
-		// are pending. Other observations need a saved boundary.
+		// A new retry turn needs a start receipt, a saved boundary, or saved
+		// turn order that ties it to work already recorded in this cycle.
 		unconfirmed := status != SessionUnknown && status != SessionIdle && run.needsRetryTurnTime(task, previous, turn, timing)
 		if finished || prior || unconfirmed {
 			if previous != nil {
