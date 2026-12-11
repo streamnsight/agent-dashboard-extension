@@ -462,7 +462,7 @@ func observeRun(state *State, task *Task, run *Run, session Session, projectID s
 			return nil
 		}
 	}
-	if run.Agent == CodexAgent && !run.Imported && task.Status == Review && run.Phase == phaseReview && previous != nil {
+	if run.canRecoverSavedFollowUps(task, previous) {
 		run.recordCompletedFollowUps(key, previous, &session)
 	}
 	if run.Imported && task.Source == "imported" && task.ProjectID == "" {

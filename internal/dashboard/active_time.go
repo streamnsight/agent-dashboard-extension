@@ -627,6 +627,16 @@ func (run *Run) timeLog(role string) *activeTimeLog {
 	return run.ActiveTime[role]
 }
 
+func (run *Run) canRecoverSavedFollowUps(task *Task, session *Session) bool {
+	if task == nil || task.RunID != run.ID || task.Status != Review || task.WorkTimeSince != run.WorkTimeSince ||
+		run.Agent != CodexAgent || run.Imported || session == nil || !session.Managed || !session.Owned ||
+		session.Agent != run.Agent || session.ID != run.SessionID {
+		return false
+	}
+	// A terminal failure can be recorded before its saved work is available.
+	return run.Phase == phaseReview || (run.Phase == phaseUncertain && session.turnFinished(session.TurnID))
+}
+
 func (run *Run) recordCompletedFollowUps(key string, previous, session *Session) {
 	obs := session.activeTime
 	var completed []string
@@ -1066,9 +1076,7 @@ func (state *State) recordActiveTime() {
 				if obs.at < run.WorkTimeSince || state.workTimeFrozen(run) {
 					continue
 				}
-				if savedNativeTime && obs.timestampsOnly && session.Agent == CodexAgent && session.Managed && session.Owned &&
-					run.Agent == session.Agent && run.SessionID == session.ID && !run.Imported && run.Phase == phaseReview &&
-					task != nil && task.RunID == run.ID && task.Status == Review && task.WorkTimeSince == run.WorkTimeSince {
+				if savedNativeTime && obs.timestampsOnly && run.canRecoverSavedFollowUps(task, session) {
 					run.recordCompletedFollowUps(key, session, session)
 				}
 				for role, log := range run.ActiveTime {

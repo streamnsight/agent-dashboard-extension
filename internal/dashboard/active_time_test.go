@@ -1114,6 +1114,78 @@ func TestActiveTimeQualifiesIncompleteSavedFollowUps(t *testing.T) {
 	}
 }
 
+func TestActiveTimeRecoversSavedWorkAfterTerminalNotification(t *testing.T) {
+	for _, scenario := range []struct {
+		name, status               string
+		replay, missingEnd, noWork bool
+	}{
+		{name: "failed then inventory", status: "failed"},
+		{name: "interrupted then inventory", status: "interrupted"},
+		{name: "failed then native replay", status: "failed", replay: true},
+		{name: "interrupted with missing end", status: "interrupted", missingEnd: true},
+		{name: "failed without saved work", status: "failed", noWork: true},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			ctx := context.Background()
+			store, base, poll := activeTimeInventoryFixture(t)
+			initial := codexTurn{ID: "initial", Status: "inProgress", StartedAt: base + 1}
+			poll(2, "active", initial)
+			initial.Status, initial.CompletedAt = "completed", base+5
+			poll(6, "idle", initial)
+
+			client := &rpcSocket{done: make(chan struct{})}
+			notify := func(codex *Codex, turn codexTurn) {
+				t.Helper()
+				params, err := json.Marshal(map[string]any{"threadId": "thread", "turn": turn})
+				must(t, err)
+				codex.event(client, rpcMessage{Method: "turn/completed", Params: params})
+			}
+			follow := codexTurn{ID: "follow-up", Status: scenario.status}
+			notify(NewEngine(store, ProviderConfig{}).providers[CodexAgent].(*Codex), follow)
+			state := readState(t, store)
+			if state.Runs["attempt"].Phase != phaseUncertain || !state.Sessions["codex:thread"].turnFinished(follow.ID) {
+				t.Fatal("the terminal notification should leave the current attempt in Review")
+			}
+			must(t, store.Close())
+			reopened, err := OpenStore(store.dataDir)
+			must(t, err)
+			t.Cleanup(func() { _ = reopened.Close() })
+
+			if !scenario.noWork {
+				follow.Items = []json.RawMessage{json.RawMessage(`{"id":"progress","type":"agentMessage","phase":"commentary","text":"Inspected the timing boundaries."}`)}
+			}
+			follow.StartedAt = base + 8
+			if !scenario.missingEnd && !scenario.noWork {
+				follow.CompletedAt = base + 10
+			}
+			engine := NewEngine(reopened, ProviderConfig{})
+			codex := engine.providers[CodexAgent].(*Codex)
+			for range 2 {
+				if scenario.replay {
+					notify(codex, follow)
+					continue
+				}
+				known := readState(t, reopened).Sessions["codex:thread"]
+				thread := codexThread{ID: known.ID, UpdatedAt: base + 11, Turns: []codexTurn{initial, follow}}
+				thread.Status.Type = "idle"
+				session := codex.threadSession(thread, *known)
+				must(t, engine.applySnapshot(ctx, providerSnapshot{agent: CodexAgent, sessions: []Session{session}}))
+			}
+			state = readState(t, reopened)
+			run := state.Runs["attempt"]
+			log := run.ActiveTime[workerTime]
+			want := []activeInterval{{(base + 1) * 1_000, (base + 5) * 1_000}}
+			if !scenario.missingEnd && !scenario.noWork {
+				want = append(want, activeInterval{(base + 8) * 1_000, (base + 10) * 1_000})
+			}
+			if state.Tasks["task"].Status != Review || run.Phase != phaseUncertain || log.Incomplete != scenario.missingEnd ||
+				!reflect.DeepEqual(log.Intervals, want) {
+				t.Fatalf("saved evidence should update timing within the same review: phase=%s timing=%+v, want %v", run.Phase, log, want)
+			}
+		})
+	}
+}
+
 func TestActiveTimeQuotaRetryRejectsPriorCycleActivity(t *testing.T) {
 	for _, source := range []string{"start notification", "inventory", "completion during launch", "start with delayed timestamp"} {
 		t.Run(source, func(t *testing.T) {
