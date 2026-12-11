@@ -170,6 +170,9 @@ func (c *Codex) event(client *rpcSocket, message rpcMessage) {
 		request := requestFrom(message, client)
 		request.itemID = event.ItemID
 		request.turnID = firstNonempty(event.TurnID, entry.turnID)
+		if item := request.timingApprovalItem(); item != "" {
+			observed.waitTurn, observed.waitItem = request.turnID, item
+		}
 		for id, pending := range entry.requests {
 			if request.itemID != "" && request.itemID == pending.itemID && pending.client != client {
 				delete(entry.requests, id)
@@ -289,7 +292,9 @@ func (c *Codex) event(client *rpcSocket, message rpcMessage) {
 		}
 		if requestStatus, requestReason, request := entry.requestStatus(true); observed.status != SessionFailed && requestStatus != "" {
 			status, reason = requestStatus, requestReason
-			observed.waitTurn, observed.waitItem = request.turnID, request.timingApprovalItem()
+			if observed.waitItem == "" {
+				observed.waitTurn, observed.waitItem = request.turnID, request.timingApprovalItem()
+			}
 		}
 	}
 	c.eventsMu.Unlock()

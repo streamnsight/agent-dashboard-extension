@@ -654,10 +654,15 @@ func TestActiveTimeMarksUnobservedResumeAfterWait(t *testing.T) {
 	const declinedCommand = `{"id":"approved","type":"commandExecution","status":"declined"}`
 	const executedEdit = `{"id":"approved","type":"fileChange","status":"completed"}`
 	const pendingEdit = `{"id":"approved","type":"fileChange","status":"inProgress"}`
+	const failedEdit = `{"id":"approved","type":"fileChange","status":"failed","changes":[{"path":"fixture.txt"}]}`
+	const declinedEdit = `{"id":"approved","type":"fileChange","status":"declined","changes":[{"path":"fixture.txt"}]}`
+	const secondPending = `{"id":"second","type":"commandExecution","status":"inProgress"}`
+	const secondExecuted = `{"id":"second","type":"commandExecution","status":"completed","exitCode":0}`
+	const secondDeclined = `{"id":"second","type":"commandExecution","status":"declined"}`
 	for _, scenario := range []struct {
-		name, terminal, pending, result         string
-		resume, legacy, notification, laterWait bool
-		resultDelayed, incomplete               bool
+		name, terminal, pending, result, secondResult string
+		resume, legacy, notification, laterWait       bool
+		resultDelayed, incomplete                     bool
 	}{
 		{name: "observed resume", resume: true},
 		{name: "completion while offline", incomplete: true},
@@ -667,9 +672,16 @@ func TestActiveTimeMarksUnobservedResumeAfterWait(t *testing.T) {
 		{name: "interrupted while waiting", terminal: "interrupted"},
 		{name: "offline approval executes before failure", terminal: "failed", pending: pendingCommand, result: executedCommand, incomplete: true},
 		{name: "offline approval applies an edit before interruption", terminal: "interrupted", pending: pendingEdit, result: executedEdit, incomplete: true},
+		{name: "offline approved edit fails", terminal: "failed", pending: pendingEdit, result: failedEdit, incomplete: true},
 		{name: "failure notification precedes approval result", terminal: "failed", pending: pendingCommand, result: executedCommand, resultDelayed: true, incomplete: true},
 		{name: "prior work and declined approval", terminal: "interrupted", pending: pendingCommand, result: declinedCommand},
+		{name: "declined edit still has proposed changes", terminal: "interrupted", pending: pendingEdit, result: declinedEdit},
 		{name: "observed approval resume before failure", terminal: "failed", pending: pendingCommand, result: executedCommand, resume: true},
+		{name: "second approval executes before failure", terminal: "failed", pending: pendingCommand, result: declinedCommand,
+			secondResult: secondExecuted, resultDelayed: true, incomplete: true},
+		{name: "successive approvals are declined", terminal: "interrupted", pending: pendingCommand, result: declinedCommand, secondResult: secondDeclined},
+		{name: "first approval executes before another wait and observed resume", terminal: "interrupted", pending: pendingCommand,
+			result: executedCommand, secondResult: secondDeclined, resume: true, incomplete: true},
 	} {
 		t.Run(scenario.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -724,6 +736,18 @@ func TestActiveTimeMarksUnobservedResumeAfterWait(t *testing.T) {
 				}))
 			}
 			restart()
+			if scenario.secondResult != "" {
+				work.Items[1] = json.RawMessage(scenario.result)
+				work.Items = append(work.Items, json.RawMessage(secondPending))
+				poll(10, "active", []string{"waitingOnApproval"}, work)
+				poll(11, "active", []string{"waitingOnApproval"}, work)
+				during := readState(t, store).Runs[attempt].ActiveTime[workerTime]
+				wait := during.Native[work.ID]
+				if wait == nil || wait.WaitAt != at(4) || wait.WaitItem != "approved" || !slices.Equal(wait.OtherWaitItems, []string{"second"}) {
+					t.Fatalf("repeated polls should retain both approval identities and the first wait: %+v", wait)
+				}
+				restart()
+			}
 			if scenario.resume {
 				poll(12, "active", nil, work)
 				want = append(want, span(12, 15))
@@ -747,6 +771,9 @@ func TestActiveTimeMarksUnobservedResumeAfterWait(t *testing.T) {
 			}
 			if scenario.result != "" {
 				work.Items[1] = json.RawMessage(scenario.result)
+			}
+			if scenario.secondResult != "" {
+				work.Items[2] = json.RawMessage(scenario.secondResult)
 			}
 			turns := []codexTurn{work}
 			if scenario.laterWait {
@@ -799,10 +826,11 @@ func TestActiveTimeMatchesNativeApprovalRequestAfterRestart(t *testing.T) {
 	event("turn/started", "", fmt.Sprintf(`{"threadId":"thread","turn":{"id":"work","status":"inProgress","startedAt":%d}}`, start))
 	event("thread/status/changed", "", `{"threadId":"thread","status":{"type":"active","activeFlags":["waitingOnApproval"]}}`)
 	event("item/commandExecution/requestApproval", `"permission"`, `{"threadId":"thread","turnId":"work","itemId":"approved"}`)
+	event("item/commandExecution/requestApproval", `"permission-2"`, `{"threadId":"thread","turnId":"work","itemId":"second"}`)
 	before := readState(t, store).Runs["attempt"].ActiveTime[workerTime]
 	if before == nil || before.Open != nil || len(before.Intervals) != 1 || before.Native["work"] == nil ||
-		before.Native["work"].WaitItem != "approved" {
-		t.Fatalf("approval request should identify the item even without a waiting transcript: %+v", before)
+		before.Native["work"].WaitItem != "approved" || !slices.Equal(before.Native["work"].OtherWaitItems, []string{"second"}) {
+		t.Fatalf("both approval requests should identify their items even without a waiting transcript: %+v", before)
 	}
 	must(t, store.Close())
 	reopened, err := OpenStore(store.dataDir)
@@ -812,7 +840,7 @@ func TestActiveTimeMatchesNativeApprovalRequestAfterRestart(t *testing.T) {
 	codex.store = reopened
 	codex.threadEvents("thread").costTurn = "work"
 
-	const finished = `{"threadId":"thread","turn":{"id":"work","status":"failed","items":[{"id":"approved","type":"commandExecution","status":"completed","exitCode":0}]}}`
+	const finished = `{"threadId":"thread","turn":{"id":"work","status":"failed","items":[{"id":"approved","type":"commandExecution","status":"declined"},{"id":"second","type":"commandExecution","status":"completed","exitCode":0}]}}`
 	event("turn/completed", "", finished)
 	event("turn/completed", "", finished)
 	after := readState(t, reopened).Runs["attempt"].ActiveTime[workerTime]

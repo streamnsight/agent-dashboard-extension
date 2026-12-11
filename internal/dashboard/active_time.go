@@ -47,16 +47,32 @@ type hookTimeBoundary struct {
 // The indexes are one-based. The first interval can still be open at the
 // next index while a stop recorded at receipt is already in Intervals.
 type nativeTimeBoundaries struct {
-	Session          string `json:"session"`
-	StartInterval    int    `json:"startInterval,omitempty"`
-	StartAfter       int64  `json:"startAfter,omitempty"`
-	EndInterval      int    `json:"endInterval,omitempty"`
-	EarlierEnds      []int  `json:"earlierEnds,omitempty"`
-	EndAt            int64  `json:"endAt,omitempty"`
-	WaitAt           int64  `json:"waitAt,omitempty"` // First wait since activity was last confirmed for this turn.
-	WaitItem         string `json:"waitItem,omitempty"`
-	AnswerWaitAt     int64  `json:"answerWaitAt,omitempty"`
-	ObservedFollowUp string `json:"observedFollowUp,omitempty"`
+	Session          string   `json:"session"`
+	StartInterval    int      `json:"startInterval,omitempty"`
+	StartAfter       int64    `json:"startAfter,omitempty"`
+	EndInterval      int      `json:"endInterval,omitempty"`
+	EarlierEnds      []int    `json:"earlierEnds,omitempty"`
+	EndAt            int64    `json:"endAt,omitempty"`
+	WaitAt           int64    `json:"waitAt,omitempty"` // First wait since activity was last confirmed for this turn.
+	WaitItem         string   `json:"waitItem,omitempty"`
+	OtherWaitItems   []string `json:"otherWaitItems,omitempty"`
+	AnswerWaitAt     int64    `json:"answerWaitAt,omitempty"`
+	ObservedFollowUp string   `json:"observedFollowUp,omitempty"`
+}
+
+func (bounds *nativeTimeBoundaries) rememberWaitItem(item string) {
+	if item == "" || item == bounds.WaitItem || slices.Contains(bounds.OtherWaitItems, item) {
+		return
+	}
+	if bounds.WaitItem == "" {
+		bounds.WaitItem = item
+		return
+	}
+	bounds.OtherWaitItems = append(bounds.OtherWaitItems, item)
+}
+
+func (bounds *nativeTimeBoundaries) clearWait() {
+	bounds.WaitAt, bounds.WaitItem, bounds.OtherWaitItems = 0, "", nil
 }
 
 type nativeTurnTiming struct {
@@ -396,16 +412,16 @@ func (log *activeTimeLog) refineNativeTurn(key, turn string, at int64, saved nat
 	if bounds == nil || bounds.Session != key {
 		return
 	}
-	if bounds.WaitAt > 0 && saved.completion != "" && at > bounds.WaitAt && saved.End <= at {
-		// A failed or interrupted turn can still have executed the approved item.
-		executed, resolved := saved.approvalResult(bounds.WaitItem)
+	if bounds.WaitAt > 0 && at > bounds.WaitAt && saved.End <= at {
+		// Several approvals can occur before the next confirmed active status.
+		executed, resolved := saved.approvalResults(bounds.WaitItem, bounds.OtherWaitItems)
 		afterWait := saved.End == 0 || saved.End > bounds.WaitAt
 		if afterWait && (saved.completion == "completed" || executed) {
 			log.Incomplete = true
 		}
 		// The terminal status can arrive before the saved approval outcome.
-		if bounds.WaitItem == "" || resolved || saved.completion == "completed" || !afterWait {
-			bounds.WaitAt, bounds.WaitItem = 0, ""
+		if saved.completion != "" && (resolved || saved.completion == "completed" || !afterWait) {
+			bounds.clearWait()
 		}
 	}
 	if bounds.StartInterval > 0 && saved.Start > bounds.StartAfter && saved.Start <= at {
@@ -475,13 +491,12 @@ func (run *Run) noteUnmeasuredWait(role, key string, session *Session) {
 				if bounds.WaitAt == 0 {
 					bounds.WaitAt = session.activeTime.at
 				}
-				if bounds.WaitItem == "" {
-					obs := session.activeTime
-					bounds.WaitItem = obs.waitItem
-					if bounds.WaitItem == "" && obs.waitApproval && obs.savedTurns != nil {
-						bounds.WaitItem = (*obs.savedTurns)[waitTurn].pendingApprovalItem()
-					}
+				obs := session.activeTime
+				item := obs.waitItem
+				if item == "" && obs.waitApproval && obs.savedTurns != nil {
+					item = (*obs.savedTurns)[waitTurn].pendingApprovalItem()
 				}
+				bounds.rememberWaitItem(item)
 			}
 		}
 		return
@@ -601,7 +616,7 @@ func (state *State) observeActiveTime(run *Run, role string, session *Session, e
 	log.Observed = obs.at
 	if native {
 		if bounds := log.Native[session.TurnID]; bounds != nil && obs.at >= bounds.WaitAt {
-			bounds.WaitAt, bounds.WaitItem = 0, ""
+			bounds.clearWait()
 		}
 	}
 	if obs.hookEvent != "" {

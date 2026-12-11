@@ -413,21 +413,31 @@ func (saved nativeTurnTiming) pendingApprovalItem() string {
 	return pending
 }
 
-func (saved nativeTurnTiming) approvalResult(id string) (executed, resolved bool) {
-	if id == "" {
+func (saved nativeTurnTiming) approvalResults(first string, others []string) (executed, resolved bool) {
+	if first == "" {
+		return false, true
+	}
+	if len(saved.items) == 0 {
 		return false, false
+	}
+	pending := map[string]bool{first: true}
+	for _, item := range others {
+		pending[item] = true
 	}
 	for _, raw := range saved.items {
 		item := readCodexTimingItem(raw)
-		if item.ID == id && item.canRequireApproval() {
-			if item.Status == "declined" {
-				return false, true
-			}
-			executed = item.ExitCode != nil || item.Status == "completed"
-			return executed, executed
+		if !pending[item.ID] || !item.canRequireApproval() {
+			continue
+		}
+		switch {
+		case item.Status == "declined":
+			delete(pending, item.ID)
+		case item.ExitCode != nil || item.Status == "completed" || (item.Type == "fileChange" && item.Status == "failed"):
+			// A failed file change records an attempted edit.
+			return true, true
 		}
 	}
-	return false, false
+	return false, len(pending) == 0
 }
 
 func (obs *activeTimeObservation) addSavedTurnTimes(turns []codexTurn) {
