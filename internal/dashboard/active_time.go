@@ -36,6 +36,9 @@ type activeTimeLog struct {
 	HookActiveAt     int64                            `json:"hookActiveAt,omitempty"`
 	HookStartPending bool                             `json:"hookStartPending,omitempty"`
 	HookEnds         []hookTimeBoundary               `json:"hookStops,omitempty"`
+
+	// Timing gaps that filling a saved follow-up's boundaries cannot resolve.
+	UnmeasuredActivity bool `json:"unmeasuredActivity,omitempty"`
 }
 
 type hookTimeBoundary struct {
@@ -61,6 +64,9 @@ type nativeTimeBoundaries struct {
 	OtherWaitItems   []string `json:"otherWaitItems,omitempty"`
 	AnswerWaitAt     int64    `json:"answerWaitAt,omitempty"`
 	ObservedFollowUp string   `json:"observedFollowUp,omitempty"`
+
+	// A finished turn awaiting saved boundaries.
+	FollowUp *activeInterval `json:"followUp,omitempty"`
 }
 
 func (bounds *nativeTimeBoundaries) rememberWaitItem(item string) {
@@ -438,7 +444,20 @@ func (log *activeTimeLog) insertInterval(index int, interval activeInterval) {
 func (log *activeTimeLog) loseConfirmation() {
 	log.AwaitingHook = true
 	log.close(log.Open.End)
-	log.Incomplete = true
+	log.markIncomplete()
+}
+
+func (log *activeTimeLog) markIncomplete() {
+	log.Incomplete, log.UnmeasuredActivity = true, true
+}
+
+func (log *activeTimeLog) hasUntimedFollowUps() bool {
+	for _, bounds := range log.Native {
+		if bounds.FollowUp != nil {
+			return true
+		}
+	}
+	return false
 }
 
 func (log *activeTimeLog) useSavedStart(obs activeTimeObservation) {
@@ -507,7 +526,7 @@ func (log *activeTimeLog) refineNativeTime(key string, obs activeTimeObservation
 				if (observed || followUp.hasWork) && followUp.completion != "" && obs.at > bounds.AnswerWaitAt && followUp.End <= obs.at {
 					// The answer is a separate turn. Its bounds alone cannot account for waits within it.
 					if !observed && (followUp.End == 0 || followUp.End > bounds.AnswerWaitAt) {
-						log.Incomplete = true
+						log.markIncomplete()
 						if log.Session == key {
 							log.rememberNativeTurn(key, saved.nextTurn)
 						}
@@ -525,12 +544,16 @@ func (log *activeTimeLog) refineNativeTurn(key, turn string, at int64, saved nat
 	if bounds == nil || bounds.Session != key {
 		return
 	}
+	if bounds.FollowUp != nil {
+		log.refineUntimedFollowUp(turn, bounds, at, saved.activeInterval)
+		return
+	}
 	if bounds.WaitAt > 0 && at > bounds.WaitAt && saved.End <= at {
 		// Several approvals can occur before the next confirmed active status.
 		executed, resolved := saved.approvalResults(bounds.WaitItem, bounds.OtherWaitItems)
 		afterWait := saved.End == 0 || saved.End > bounds.WaitAt
 		if afterWait && (saved.completion == "completed" || executed) {
-			log.Incomplete = true
+			log.markIncomplete()
 		}
 		// The terminal status can arrive before the saved approval outcome.
 		if saved.completion != "" && (resolved || saved.completion == "completed" || !afterWait) {
@@ -568,6 +591,29 @@ func (log *activeTimeLog) refineNativeTurn(key, turn string, at int64, saved nat
 	if bounds.StartInterval == 0 && bounds.EndInterval == 0 && bounds.WaitAt == 0 && bounds.AnswerWaitAt == 0 {
 		delete(log.Native, turn)
 	}
+}
+
+func (log *activeTimeLog) refineUntimedFollowUp(turn string, bounds *nativeTimeBoundaries, at int64, saved activeInterval) {
+	span := bounds.FollowUp
+	if saved.Start > 0 && saved.Start <= at {
+		span.Start = saved.Start
+	}
+	if saved.End > 0 && saved.End <= at {
+		span.End = saved.End
+	}
+	cutoff := bounds.StartAfter / 1_000
+	old := (span.Start > 0 && span.Start/1_000 < cutoff) || (span.End > 0 && span.End/1_000 < cutoff)
+	if !old {
+		start := max(span.Start, bounds.StartAfter)
+		if span.Start == 0 || span.End == 0 || span.End < start {
+			return
+		}
+		if span.End > start {
+			log.insertInterval(len(log.Intervals), activeInterval{Start: start, End: span.End})
+		}
+	}
+	delete(log.Native, turn)
+	log.Incomplete = log.UnmeasuredActivity || log.hasUntimedFollowUps()
 }
 
 func (run *Run) timeLog(role string) *activeTimeLog {
@@ -635,18 +681,20 @@ func (run *Run) recordCompletedFollowUp(key string, previous, session *Session, 
 		return false
 	}
 	obs := session.activeTime
-	completed := obs.nativeTurn == turn && obs.nativeCompletion == "completed"
+	finishedWork := obs.nativeTurn == turn && obs.nativeCompletion == "completed"
 	if obs.savedTurns != nil {
-		completed = completed || (*obs.savedTurns)[turn].completion == "completed"
+		saved := (*obs.savedTurns)[turn]
+		finishedWork = finishedWork || (saved.completion != "" && saved.hasWork)
 	}
-	start, end := obs.savedNativeStart(turn), obs.savedNativeEnd(turn)
-	if !completed || start <= 0 || end <= max(start, run.WorkTimeSince) || run.priorWorkTimeTurn(key, turn, obs) {
+	if !finishedWork || run.priorWorkTimeTurn(key, turn, obs) {
 		return false
 	}
-	start = max(start, run.WorkTimeSince)
 	var unobservedAnswer bool
 	for _, log := range run.ActiveTime {
 		if log.Session == key && (log.Turn == turn || log.NativeTurns[turn]) {
+			return false
+		}
+		if bounds := log.Native[turn]; bounds != nil && bounds.Session == key && (bounds.StartInterval > 0 || bounds.EndInterval > 0) {
 			return false
 		}
 		if bounds := log.Native[preceding]; bounds != nil && bounds.Session == key && bounds.AnswerWaitAt > 0 && bounds.ObservedFollowUp != turn {
@@ -669,11 +717,22 @@ func (run *Run) recordCompletedFollowUp(key string, previous, session *Session, 
 		log.Turn, log.Observed = turn, max(log.Observed, obs.at)
 	}
 	events := previous.activityEvents()
-	if unobservedAnswer || events.WaitTurns[turn] || events.LastWaitTurn == turn || (events.LastWaitTurn == "" && events.LastWaitAt >= start) {
+	savedStart, end := obs.savedNativeStart(turn), obs.savedNativeEnd(turn)
+	start := max(savedStart, run.WorkTimeSince)
+	if unobservedAnswer || events.WaitTurns[turn] || events.LastWaitTurn == turn || (events.LastWaitTurn == "" && events.LastWaitAt > 0 && events.LastWaitAt >= start) {
+		log.markIncomplete()
+	} else if savedStart == 0 || end == 0 || end < start {
+		// Preserve any known boundary so later reads can supply its counterpart.
+		if !log.hasUntimedFollowUps() {
+			log.UnmeasuredActivity = log.Incomplete
+		}
+		bounds := log.nativeBoundaries(key, turn)
+		bounds.StartAfter = run.WorkTimeSince
+		bounds.FollowUp = &activeInterval{Start: savedStart, End: end}
 		log.Incomplete = true
-		return true
+	} else if end > start {
+		log.Intervals = append(log.Intervals, activeInterval{Start: start, End: end})
 	}
-	log.Intervals = append(log.Intervals, activeInterval{Start: start, End: end})
 	return true
 }
 
@@ -688,7 +747,9 @@ func (run *Run) noteUnmeasuredWait(role, key string, session *Session) {
 	if log := run.ActiveTime[role]; log != nil {
 		measured := log.Session == key && (log.Turn == waitTurn ||
 			(log.Open != nil && (log.Turn == "" || waitTurn == "") && !session.turnFinished(log.Turn)))
-		log.Incomplete = log.Incomplete || !measured
+		if !measured {
+			log.markIncomplete()
+		}
 		if measured && waitTurn != "" && log.Turn == waitTurn && session.Agent == CodexAgent && session.Managed && session.Owned {
 			if blockingQuestion {
 				bounds := log.nativeBoundaries(key, waitTurn)
@@ -800,7 +861,9 @@ func (state *State) observeActiveTime(run *Run, role string, session *Session, e
 		if events.LastWaitAt > 0 && (events.LastWaitTurn == "" || session.TurnID == "" || events.LastWaitTurn == session.TurnID) {
 			log.StartAfter = max(log.StartAfter, events.LastWaitAt)
 			if events.LastWaitTurn != "" && session.TurnID == events.LastWaitTurn {
-				log.Incomplete = log.Incomplete || (native && !sameTurn)
+				if native && !sameTurn {
+					log.markIncomplete()
+				}
 				log.StartAfter = max(log.StartAfter, obs.at)
 			}
 		}
@@ -877,12 +940,12 @@ func (run *Run) markUnmeasuredReviewTime() {
 	if run.ActiveTime[repairTime] == nil && slices.ContainsFunc(run.ApprovalRepairs, func(repair approvalRepair) bool {
 		return repair.NativeTurn != "" && repair.ReviewUpdated >= run.WorkTimeSince
 	}) {
-		run.timeLog(repairTime).Incomplete = true
+		run.timeLog(repairTime).markIncomplete()
 	}
 	if run.ActiveTime[reviewerTime] == nil && slices.ContainsFunc(run.ProjectReviews, func(review projectReview) bool {
 		return review.NativeTurn != "" && review.RunUpdated >= run.WorkTimeSince
 	}) {
-		run.timeLog(reviewerTime).Incomplete = true
+		run.timeLog(reviewerTime).markIncomplete()
 	}
 }
 
@@ -897,11 +960,11 @@ func (state *State) resetWorkTime(task *Task) {
 	run.closeWorkTime()
 	run.markUnmeasuredReviewTime()
 	if run.WorkTimeSince == 0 && run.TokensUsed > 0 && run.ActiveTime[workerTime] == nil {
-		run.timeLog(workerTime).Incomplete = true
+		run.timeLog(workerTime).markIncomplete()
 	}
 	for role, missing := range run.ActiveTimeMissing {
 		if missing {
-			run.timeLog(role).Incomplete = true
+			run.timeLog(role).markIncomplete()
 		}
 	}
 	if len(run.ActiveTime) > 0 {
@@ -1103,7 +1166,7 @@ func (state *State) restoreActiveTime() {
 		if run.ActiveTime[workerTime] == nil && run.SessionID != "" {
 			switch run.Phase {
 			case phaseActive, phaseWaiting, phasePaused, phaseReview, phaseRepairStarting, phaseUncertain:
-				run.timeLog(workerTime).Incomplete = true
+				run.timeLog(workerTime).markIncomplete()
 			}
 		}
 		run.markUnmeasuredReviewTime()

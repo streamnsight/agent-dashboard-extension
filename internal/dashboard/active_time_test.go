@@ -1011,6 +1011,109 @@ func TestActiveTimeQuotaRetryRecordsFastFollowUp(t *testing.T) {
 	}
 }
 
+func TestActiveTimeQualifiesIncompleteSavedFollowUps(t *testing.T) {
+	for _, scenario := range []struct {
+		name, status                       string
+		noStart, noEnd, unmeasured, noWork bool
+	}{
+		{name: "failed with saved work", status: "failed"},
+		{name: "interrupted with saved work", status: "interrupted"},
+		{name: "failed without saved work", status: "failed", noWork: true},
+		{name: "missing start", noStart: true},
+		{name: "missing end", noEnd: true},
+		{name: "boundaries delivered separately across restart", noStart: true, noEnd: true},
+		{name: "other unmeasured activity remains incomplete", noStart: true, noEnd: true, unmeasured: true},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			ctx := context.Background()
+			store, base, poll := activeTimeInventoryFixture(t)
+			initial := codexTurn{ID: "initial", Status: "inProgress", StartedAt: base + 1}
+			poll(2, "active", initial)
+			initial.Status, initial.CompletedAt = "completed", base+5
+			poll(6, "idle", initial)
+			if scenario.unmeasured {
+				must(t, store.Change(ctx, func(state *State) error {
+					// Old stores may only have the aggregate incomplete flag.
+					state.Runs["attempt"].ActiveTime[workerTime].Incomplete = true
+					return nil
+				}))
+			}
+
+			follow := codexTurn{ID: "follow-up", Status: firstNonempty(scenario.status, "completed"), StartedAt: base + 8, CompletedAt: base + 10}
+			if !scenario.noWork {
+				follow.Items = []json.RawMessage{json.RawMessage(`{"id":"progress","type":"agentMessage","phase":"commentary","text":"Inspected the test results."}`)}
+			}
+			if scenario.noStart {
+				follow.StartedAt = 0
+			}
+			if scenario.noEnd {
+				follow.CompletedAt = 0
+			}
+			later := codexTurn{ID: "later", Status: "completed", StartedAt: base + 12, CompletedAt: base + 15}
+			engine := NewEngine(store, ProviderConfig{})
+			codex := engine.providers[CodexAgent].(*Codex)
+			thread := codexThread{ID: "thread", UpdatedAt: base + 16, Turns: []codexTurn{initial, follow, later}}
+			thread.Status.Type = "idle"
+			for range 2 {
+				known := readState(t, store).Sessions["codex:thread"]
+				session := codex.threadSession(thread, *known)
+				session.activeTime.at = thread.UpdatedAt * 1_000
+				must(t, engine.applySnapshot(ctx, providerSnapshot{agent: CodexAgent, sessions: []Session{session}}))
+			}
+
+			check := func(current *Store, want int64, incomplete bool) {
+				t.Helper()
+				state := readState(t, current)
+				log := state.Runs["attempt"].ActiveTime[workerTime]
+				var total int64
+				for _, span := range log.Intervals {
+					total += span.End - span.Start
+				}
+				if state.Tasks["task"].Status != Review || total != want || log.Incomplete != incomplete {
+					t.Fatalf("got %dms, incomplete=%t; want %dms, incomplete=%t", total, log.Incomplete, want, incomplete)
+				}
+			}
+			if !scenario.noStart && !scenario.noEnd {
+				want := int64(9_000)
+				if scenario.noWork {
+					want = 7_000
+				}
+				check(store, want, false)
+				return
+			}
+
+			check(store, 7_000, true)
+			deliver := func(current *Store, start, end int64) {
+				t.Helper()
+				codex := NewEngine(current, ProviderConfig{}).providers[CodexAgent].(*Codex)
+				must(t, codex.recordWorkerObservation(ctx, "thread", activeTimeObservation{
+					at: (base + 17) * 1_000, nativeTurn: follow.ID, start: start, end: end, timestampsOnly: true,
+				}, nil))
+			}
+			var start, end int64
+			if scenario.noStart {
+				start = (base + 8) * 1_000
+			}
+			if scenario.noEnd {
+				end = (base + 10) * 1_000
+			}
+			if scenario.noStart && scenario.noEnd {
+				deliver(store, 0, end)
+				check(store, 7_000, true)
+				end = 0
+			}
+			must(t, store.Close())
+			reopened, err := OpenStore(store.dataDir)
+			must(t, err)
+			t.Cleanup(func() { _ = reopened.Close() })
+			check(reopened, 7_000, true)
+			deliver(reopened, start, end)
+			deliver(reopened, start, end)
+			check(reopened, 9_000, scenario.unmeasured)
+		})
+	}
+}
+
 func TestActiveTimeQuotaRetryRejectsPriorCycleActivity(t *testing.T) {
 	for _, source := range []string{"start notification", "inventory", "completion during launch", "start with delayed timestamp"} {
 		t.Run(source, func(t *testing.T) {
