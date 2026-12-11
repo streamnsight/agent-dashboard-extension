@@ -637,9 +637,46 @@ func (run *Run) canRecoverSavedFollowUps(task *Task, session *Session) bool {
 	return run.Phase == phaseReview || (run.Phase == phaseUncertain && session.turnFinished(session.TurnID))
 }
 
+func (run *Run) savedWorkerStart(key string, session *Session) string {
+	obs := session.activeTime
+	if !run.StartRequested || run.ActiveTime[workerTime] != nil || obs.savedTurns == nil ||
+		run.Agent != CodexAgent || run.Imported || !session.Managed || !session.Owned ||
+		session.Agent != run.Agent || session.ID != run.SessionID {
+		return ""
+	}
+	// A reused thread can contain the same launch marker from an earlier cycle.
+	cutoff := max(run.Created, run.WorkTimeSince) / 1_000
+	var first string
+	var firstAt int64
+	for turn, saved := range *obs.savedTurns {
+		if saved.completion == "" || !saved.hasWork || run.priorWorkTimeTurn(key, turn, obs) {
+			continue
+		}
+		start, end := obs.savedNativeStart(turn), obs.savedNativeEnd(turn)
+		if (start > 0 && start/1_000 < cutoff) || (end > 0 && end/1_000 < cutoff) {
+			continue
+		}
+		at := start
+		if at == 0 {
+			at = end
+		}
+		if at > 0 && (first == "" || at < firstAt || (at == firstAt && turn < first)) &&
+			turnHasPrompt(codexTurn{Items: saved.items}, workerTurnMarker(run)) {
+			first, firstAt = turn, at
+		}
+	}
+	return first
+}
+
 func (run *Run) recordCompletedFollowUps(key string, previous, session *Session) {
 	obs := session.activeTime
 	var completed []string
+	if launch := run.savedWorkerStart(key, session); launch != "" && run.recordCompletedFollowUp(key, previous, session, "", launch, true) {
+		completed = append(completed, launch)
+	}
+	if run.Phase == phaseStarting && len(completed) == 0 {
+		return
+	}
 	if obs.savedTurns != nil {
 		turns := *obs.savedTurns
 		// Walk forward from recorded work, including follow-ups that are
@@ -661,7 +698,7 @@ func (run *Run) recordCompletedFollowUps(key string, previous, session *Session)
 				if next == "" {
 					break
 				}
-				if run.recordCompletedFollowUp(key, previous, session, turn, next) {
+				if run.recordCompletedFollowUp(key, previous, session, turn, next, false) {
 					completed = append(completed, next)
 				}
 				turn = next
@@ -669,7 +706,7 @@ func (run *Run) recordCompletedFollowUps(key string, previous, session *Session)
 		}
 	}
 	if turn := session.TurnID; previous.turnFinished(previous.TurnID) && !previous.supersededTurn(turn) &&
-		run.recordCompletedFollowUp(key, previous, session, previous.TurnID, turn) {
+		run.recordCompletedFollowUp(key, previous, session, previous.TurnID, turn, false) {
 		completed = append(completed, turn)
 	}
 	if len(completed) > 0 {
@@ -686,7 +723,7 @@ func (run *Run) recordCompletedFollowUps(key string, previous, session *Session)
 	}
 }
 
-func (run *Run) recordCompletedFollowUp(key string, previous, session *Session, preceding, turn string) bool {
+func (run *Run) recordCompletedFollowUp(key string, previous, session *Session, preceding, turn string, workerStart bool) bool {
 	if turn == "" {
 		return false
 	}
@@ -713,22 +750,29 @@ func (run *Run) recordCompletedFollowUp(key string, previous, session *Session, 
 	}
 	role := workerTime
 	repair := run.currentRepair()
-	if (repair != nil && repair.NativeTurn == turn) || (turn == session.TurnID && repairTimeEligible(run, session, true)) {
+	if !workerStart && ((repair != nil && repair.NativeTurn == turn) || (turn == session.TurnID && repairTimeEligible(run, session, true))) {
 		role = repairTime
 	}
 	log := run.ActiveTime[role]
+	since := run.WorkTimeSince
+	if workerStart {
+		unobservedAnswer = unobservedAnswer || run.ActiveTimeMissing[workerTime]
+		log = run.timeLog(workerTime)
+		log.Session = key
+		since = max(since, run.Created)
+	}
 	if log == nil || log.Session != key || log.Open != nil {
 		return false
 	}
 	// A turn that finished between polls can have both saved boundaries
 	// even though its untimed start could not identify the retry cycle.
 	log.rememberNativeTurn(key, turn)
-	if turn == session.TurnID {
+	if workerStart || turn == session.TurnID {
 		log.Turn, log.Observed = turn, max(log.Observed, obs.at)
 	}
 	events := previous.activityEvents()
 	savedStart, end := obs.savedNativeStart(turn), obs.savedNativeEnd(turn)
-	start := max(savedStart, run.WorkTimeSince)
+	start := max(savedStart, since)
 	if unobservedAnswer || events.WaitTurns[turn] || events.LastWaitTurn == turn || (events.LastWaitTurn == "" && events.LastWaitAt > 0 && events.LastWaitAt >= start) {
 		log.markIncomplete()
 	} else if savedStart == 0 || end == 0 || end < start {
@@ -737,7 +781,7 @@ func (run *Run) recordCompletedFollowUp(key string, previous, session *Session, 
 			log.UnmeasuredActivity = log.Incomplete
 		}
 		bounds := log.nativeBoundaries(key, turn)
-		bounds.StartAfter = run.WorkTimeSince
+		bounds.StartAfter = since
 		bounds.FollowUp = &activeInterval{Start: savedStart, End: end}
 		log.Incomplete = true
 	} else if end > start {

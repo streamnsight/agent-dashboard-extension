@@ -462,7 +462,8 @@ func observeRun(state *State, task *Task, run *Run, session Session, projectID s
 			return nil
 		}
 	}
-	if run.canRecoverSavedFollowUps(task, previous) {
+	if run.canRecoverSavedFollowUps(task, previous) || (previous != nil && task.Status == TODO && task.WorkTimeSince == run.WorkTimeSince &&
+		run.Phase == phaseStarting && run.StartRequested) {
 		run.recordCompletedFollowUps(key, previous, &session)
 	}
 	if run.Imported && task.Source == "imported" && task.ProjectID == "" {

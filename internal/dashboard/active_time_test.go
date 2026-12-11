@@ -1186,6 +1186,96 @@ func TestActiveTimeRecoversSavedWorkAfterTerminalNotification(t *testing.T) {
 	}
 }
 
+func TestActiveTimeRecoversFirstQuotaRetryAfterRestart(t *testing.T) {
+	for _, scenario := range []struct {
+		name                            string
+		unmarked, unauthorized, earlier bool
+		later, missingEnd               bool
+	}{
+		{name: "authorized saved launch"},
+		{name: "launch and follow-up completed offline", later: true},
+		{name: "authorized launch missing end", missingEnd: true},
+		{name: "unmarked turn", unmarked: true},
+		{name: "unauthorized launch", unauthorized: true},
+		{name: "late marker from the prior cycle", earlier: true},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			ctx := context.Background()
+			store, _, _, old := quotaTimingFixture(t)
+			queued := readState(t, store)
+			since := queued.Tasks["task"].WorkTimeSince
+			history := queued.Runs["attempt"].ActiveTimeHistory
+			must(t, store.Change(ctx, func(state *State) error {
+				run := state.Runs["attempt"]
+				run.Phase, run.StartRequested = phaseStarting, !scenario.unauthorized
+				return nil
+			}))
+			must(t, store.Close())
+			reopened, err := OpenStore(store.dataDir)
+			must(t, err)
+			t.Cleanup(func() { _ = reopened.Close() })
+			engine := NewEngine(reopened, ProviderConfig{})
+			engine.restoreWorkerStarts(ctx)
+			codex := engine.providers[CodexAgent].(*Codex)
+
+			start := (since/1_000 + 1) * 1_000
+			if scenario.earlier {
+				start = old + 2_000
+			}
+			end := start + 4_000
+			retry := codexTurn{ID: "retry", Status: "completed", StartedAt: start / 1_000, CompletedAt: end / 1_000}
+			if !scenario.unmarked {
+				marker := workerTurnMarker(queued.Runs["attempt"])
+				prompt, err := json.Marshal(map[string]any{"type": "userMessage",
+					"content": []map[string]string{{"type": "text", "text": marker + "\n\nRetry the task."}}})
+				must(t, err)
+				retry.Items = []json.RawMessage{prompt}
+			}
+			if scenario.missingEnd {
+				retry.CompletedAt = 0
+			}
+			thread := codexThread{ID: "thread", UpdatedAt: end / 1_000, Turns: []codexTurn{retry}}
+			thread.Status.Type = "idle"
+			want := []activeInterval{{start, end}}
+			if scenario.later {
+				thread.Turns = append(thread.Turns, codexTurn{ID: "follow-up", Status: "completed", StartedAt: end/1_000 + 2, CompletedAt: end/1_000 + 5})
+				want = append(want, activeInterval{end + 2_000, end + 5_000})
+				thread.UpdatedAt += 5
+			}
+			for i := range 2 {
+				known := readState(t, reopened).Sessions["codex:thread"]
+				observed := codex.threadSession(thread, *known)
+				observed.activeTime.at = thread.UpdatedAt*1_000 + int64(i+1)*1_000
+				must(t, engine.applySnapshot(ctx, providerSnapshot{agent: CodexAgent, sessions: []Session{observed}}))
+			}
+			state := readState(t, reopened)
+			task, run := state.Tasks["task"], state.Runs["attempt"]
+			if task.WorkTimeSince != since || !reflect.DeepEqual(run.ActiveTimeHistory, history) {
+				t.Fatal("inventory changed the timing cycle or its archived history")
+			}
+			log := run.ActiveTime[workerTime]
+			if scenario.earlier || scenario.unauthorized || scenario.unmarked {
+				if log != nil || ((scenario.earlier || scenario.unauthorized) && task.Status != TODO) {
+					t.Fatalf("the saved turn cannot seed timing: card %s, timing %+v", task.Status, log)
+				}
+				return
+			}
+			if scenario.missingEnd {
+				if log == nil || !log.Incomplete || len(log.Intervals) != 0 {
+					t.Fatalf("a missing end should leave recoverable incomplete timing: %+v", log)
+				}
+				must(t, codex.recordWorkerObservation(ctx, "thread", activeTimeObservation{
+					at: end + 3_000, nativeTurn: retry.ID, end: end, timestampsOnly: true,
+				}, nil))
+				log = readState(t, reopened).Runs["attempt"].ActiveTime[workerTime]
+			}
+			if task.Status != Review || log == nil || log.Open != nil || log.Incomplete || !reflect.DeepEqual(log.Intervals, want) {
+				t.Fatalf("saved retry should finish in Review with %v, got card %s and timing %+v", want, task.Status, log)
+			}
+		})
+	}
+}
+
 func TestActiveTimeQuotaRetryRejectsPriorCycleActivity(t *testing.T) {
 	for _, source := range []string{"start notification", "inventory", "completion during launch", "start with delayed timestamp"} {
 		t.Run(source, func(t *testing.T) {
